@@ -58,9 +58,37 @@ FILAMENT = "Anycubic PLA @Anycubic Kobra 3 0.4 nozzle"
 FILAMENT_G_PER_MM = math.pi * (1.75 / 2.0) ** 2 * 1.24 / 1000.0
 
 
+def _fallback_gcode_stats(gcode_path: Path) -> dict[str, object]:
+    """Pure-Python G-code header stats fallback when anycubic_mcp is absent (e.g. headless Linux CI)."""
+    estimate_keys = {
+        "filament used [g]": "filament_g",
+        "total filament used [g]": "filament_g",
+        "estimated printing time (normal mode)": "time_normal",
+        "total layer number": "layers",
+        "total layers count": "layers",
+    }
+    stats: dict[str, object] = {}
+    with gcode_path.open(encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            s = line.strip()
+            if s.startswith("; CONFIG_BLOCK_START"):
+                break
+            if not s.startswith(";"):
+                continue
+            body = s[1:].strip()
+            sep = "=" if "=" in body else (":" if ":" in body else None)
+            if not sep:
+                continue
+            key, value = (part.strip() for part in body.split(sep, 1))
+            mapped = estimate_keys.get(key.lower())
+            if mapped and mapped not in stats:
+                stats[mapped] = value.strip()
+    return stats
+
+
 def verify_gcode_spatial(gcode_path: Path, x_bands_mm: list[tuple[float, float]] | None = None) -> dict[str, object]:
     """Verify actual XY model extrusions (excluding prime tower/flush/retractions) per extruder & optional X bands."""
-    stats = ac_slicer.gcode_stats(gcode_path)
+    stats = ac_slicer.gcode_stats(gcode_path) if ac_slicer is not None else _fallback_gcode_stats(gcode_path)
     tool_changes = 0
     active_tool = None
     z_current = 0.0

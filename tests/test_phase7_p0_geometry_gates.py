@@ -394,6 +394,7 @@ def test_p7_r2_1_ace_slot_validation_rejects_invalid_and_duplicates() -> None:
 def test_p7_r2_1_slicer_worker_non_contiguous_ace_slots_and_module_tower(tmp_path: Path, monkeypatch) -> None:
     from desktop.workers import OfflineSlicerWorker
     from engine.slicer import anycubic_profiles as ap
+    from prototypes import phase2_color_benchmark as p2
 
     box_stl = tmp_path / "plate.stl"
     manifold_to_trimesh(m3d.Manifold.cube([80.0, 60.0, 4.0], center=True).translate([0.0, 0.0, 2.0])).export(box_stl)
@@ -439,6 +440,7 @@ def test_p7_r2_1_slicer_worker_non_contiguous_ace_slots_and_module_tower(tmp_pat
     fake_exe.write_text("stub", encoding="utf-8")
     monkeypatch.setattr(ap, "ac_slicer", _FakeSlicer)
     monkeypatch.setattr(ap, "ANYCUBIC_EXE", fake_exe)
+    monkeypatch.setattr(p2, "ac_slicer", None)
 
     sw = OfflineSlicerWorker([(p3mf, mod_meta)], proj)
     s_res: list[dict] = []
@@ -455,6 +457,7 @@ def test_p7_r2_1_slicer_worker_non_contiguous_ace_slots_and_module_tower(tmp_pat
     assert captured[0]["wipe_tower_y"] == pytest.approx(expected_wt[1], abs=1e-4)
     assert s_res[0]["modules"][0]["loaded_bay_count"] == 8
     assert s_res[0]["modules"][0]["active_color_count"] <= 3
+    assert s_res[0]["modules"][0]["total_slicer_filament_g"] == pytest.approx(1.25)
 
 
 def test_p7_r2_2_conservative_polygon_offset_rejects_slender_collision() -> None:
@@ -728,6 +731,7 @@ def test_p7_r2_4_failed_and_cancelled_run_preserve_prior_files_and_reset_ui(tmp_
 def test_p7_r2_4_offline_slicer_batches_all_modules_with_distinct_reports(tmp_path: Path, monkeypatch) -> None:
     from desktop.workers import OfflineSlicerWorker
     from engine.slicer import anycubic_profiles as ap
+    from prototypes import phase2_color_benchmark as p2
 
     mod1 = tmp_path / "mod_1.3mf"
     mod2 = tmp_path / "mod_2.3mf"
@@ -755,6 +759,7 @@ def test_p7_r2_4_offline_slicer_batches_all_modules_with_distinct_reports(tmp_pa
     fake_exe.write_text("stub", encoding="utf-8")
     monkeypatch.setattr(ap, "ac_slicer", _FakeSlicer)
     monkeypatch.setattr(ap, "ANYCUBIC_EXE", fake_exe)
+    monkeypatch.setattr(p2, "ac_slicer", None)
 
     proj = StudioProject.default_vice_city_8slot()
     proj.filaments = [
@@ -776,6 +781,8 @@ def test_p7_r2_4_offline_slicer_batches_all_modules_with_distinct_reports(tmp_pa
     assert calls[1]["wt"] == pytest.approx((5.0, 215.0))
     assert len(out[0]["modules"]) == 2
     assert out[0]["modules"][0]["threemf"] != out[0]["modules"][1]["threemf"]
+    assert out[0]["modules"][0]["total_slicer_filament_g"] == pytest.approx(1.0)
+    assert out[0]["modules"][1]["total_slicer_filament_g"] == pytest.approx(2.0)
 
 
 def test_p7_r2_5_roundtrip_rejects_tampered_3mf_files(tmp_path: Path) -> None:
