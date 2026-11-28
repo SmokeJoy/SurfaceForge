@@ -32,6 +32,8 @@ class StudioProject:
     quality_preset: str = "BALANCED"  # FAST | BALANCED | ULTRA_DETAIL
     optical_mode: str = "hybrid_adaptive_roi"  # direct | optical_conformal | hybrid | hybrid_adaptive_roi | direct_bg_optical_roi
     use_nondestructive_engine: bool = True
+    allow_destructive_preview_fallback: bool = False
+    preserve_physical_ace_slots: bool = True
     min_structural_wall_mm: float = 1.60
     protected_boxes: list[list[list[float]]] = field(default_factory=list)
     nozzle_mm: float = 0.4
