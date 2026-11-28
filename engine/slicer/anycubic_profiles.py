@@ -13,6 +13,8 @@ import json
 from pathlib import Path
 import shutil
 import sys
+import xml.etree.ElementTree as ET
+import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 _ANYCUBIC_MCP_DIR = ROOT / "research" / "repositories" / "anycubic-slicer-mcp"
@@ -132,12 +134,32 @@ def build_versioned_kobra3_8slot_profiles(
     return manifest
 
 
+def inspect_3mf_extruder_slots(threemf_path: Path) -> list[int]:
+    """Extract and validate unique 1-based physical ACE extruder slots (1..8) from Metadata/model_settings.config."""
+    with zipfile.ZipFile(threemf_path, "r") as zf:
+        if "Metadata/model_settings.config" not in zf.namelist():
+            return []
+        cfg = ET.fromstring(zf.read("Metadata/model_settings.config"))
+    slots: set[int] = set()
+    for part in cfg.findall(".//part"):
+        ext_el = part.find("./metadata[@key='extruder']")
+        if ext_el is not None:
+            val_raw = ext_el.attrib.get("value", "")
+            slot_i = int(val_raw)
+            if slot_i < 1 or slot_i > 8:
+                raise ValueError(f"3MF extruder slot {slot_i} out of valid ACE Pro range 1..8.")
+            slots.add(slot_i)
+    return sorted(slots)
+
+
 def slice_with_versioned_profile(
     threemf_path: Path,
     *,
     nozzle_mm: float = 0.4,
     layer_height_mm: float = 0.12,
     n_active_colors: int = 8,
+    physical_slots: list[int] | None = None,
+    bay_capacity: int | None = None,
     sparse_infill_density: str = "25%",
     enable_support: int = 1,
     wipe_tower_xy: tuple[float, float] = (185.0, 115.0),
@@ -150,11 +172,30 @@ def slice_with_versioned_profile(
     if not (PROFILES_DIR / "profile_manifest.json").is_file():
         build_versioned_kobra3_8slot_profiles()
 
-    cleanup = False
     if work_dir is None:
         import tempfile
         work_dir = Path(tempfile.mkdtemp(prefix="sf5_prof_slice_"))
-        cleanup = False  # caller manages or inspects gcode, unless explicitly cleaned
+    else:
+        work_dir = Path(work_dir)
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+    used_slots = inspect_3mf_extruder_slots(Path(threemf_path))
+    validated_phys: list[int] = []
+    if physical_slots is not None:
+        if not physical_slots:
+            raise ValueError("physical_slots must not be empty.")
+        seen: set[int] = set()
+        for s in physical_slots:
+            if isinstance(s, bool) or not isinstance(s, int) or s < 1 or s > 8 or s in seen:
+                raise ValueError(f"Invalid or duplicate ACE physical slot: {s!r}")
+            seen.add(s)
+            validated_phys.append(s)
+
+    active_color_count = len(used_slots) if used_slots else int(n_active_colors)
+    max_slot = max([*(used_slots or [1]), *(validated_phys or [1]), int(n_active_colors), int(bay_capacity or 1)])
+    if max_slot > 8:
+        raise ValueError(f"ACE Pro bay index {max_slot} exceeds 8-slot capacity.")
+    loaded_bay_count = 8 if max_slot > 4 else max(2, max_slot)
 
     noz_tag = "02" if abs(nozzle_mm - 0.2) < 0.05 else "04"
     m_src = PROFILES_DIR / f"machine_kobra3_dual_ace_{noz_tag}_v1.json"
@@ -177,17 +218,17 @@ def slice_with_versioned_profile(
     p_cfg["enable_support"] = str(enable_support)
     p_cfg["wipe_tower_x"] = [str(wipe_tower_xy[0])]
     p_cfg["wipe_tower_y"] = [str(wipe_tower_xy[1])]
-    p_cfg["enable_prime_tower"] = "1" if n_active_colors > 1 else "0"
+    p_cfg["enable_prime_tower"] = "1" if active_color_count > 1 else "0"
 
     (work_dir / "machine.json").write_text(json.dumps(m_cfg, indent=1), encoding="utf-8")
     (work_dir / "process.json").write_text(json.dumps(p_cfg, indent=1), encoding="utf-8")
     fil_names = []
-    for i in range(n_active_colors):
+    for i in range(loaded_bay_count):
         fname = f"filament_{noz_tag}_slot_{i+1}.json"
         shutil.copy2(PROFILES_DIR / fname, work_dir / f"filament_{i}.json")
         fil_names.append(f"filament_{i}.json")
 
-    shutil.copy2(threemf_path, work_dir / threemf_path.name)
+    shutil.copy2(threemf_path, work_dir / Path(threemf_path).name)
     (work_dir / "out").mkdir(exist_ok=True)
     code, log = ac_slicer.run_cli(
         [
@@ -197,15 +238,29 @@ def slice_with_versioned_profile(
             "--load-filaments", ";".join(fil_names),
             "--arrange", str(arrange),
             "--orient", "0",
-            threemf_path.name,
+            Path(threemf_path).name,
         ],
         cwd=work_dir,
         timeout=300,
     )
     gcodes = sorted((work_dir / "out").glob("plate_*.gcode"))
     if code != 0 or not gcodes:
-        return False, None, {"exit_code": int(code), "log_tail": log[-600:]}
-    return True, gcodes[0], {"exit_code": 0, "gcode": str(gcodes[0])}
+        return False, None, {
+            "exit_code": int(code),
+            "log_tail": log[-600:],
+            "active_color_count": active_color_count,
+            "used_physical_slots": used_slots,
+            "loaded_bay_count": loaded_bay_count,
+            "wipe_tower_xy": list(wipe_tower_xy),
+        }
+    return True, gcodes[0], {
+        "exit_code": 0,
+        "gcode": str(gcodes[0]),
+        "active_color_count": active_color_count,
+        "used_physical_slots": used_slots,
+        "loaded_bay_count": loaded_bay_count,
+        "wipe_tower_xy": list(wipe_tower_xy),
+    }
 
 
 if __name__ == "__main__":

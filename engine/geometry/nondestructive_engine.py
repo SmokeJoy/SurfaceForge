@@ -15,9 +15,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+import json
 import logging
 from pathlib import Path
+import shutil
 import time
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -47,6 +50,7 @@ from engine.printability.plate_splitter import (
     KOBRA3_USABLE_MAX_MM,
     KOBRA3_USABLE_MIN_MM,
     evaluate_plate_fit,
+    verify_bed_layout_and_tower_clearance,
 )
 
 LOGGER = logging.getLogger("surfaceforge.nondestructive")
@@ -54,8 +58,27 @@ LOGGER = logging.getLogger("surfaceforge.nondestructive")
 # Strict absolute tolerances used unrounded for pass/fail geometry gates
 MAX_OVERLAP_ABS_MM3: float = 1e-3
 MAX_SYMMETRIC_DIFF_ABS_MM3: float = 1e-2
+MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3: float = MAX_SYMMETRIC_DIFF_ABS_MM3
 MIN_PROTECTED_RETENTION_PCT: float = 99.9
 RESIDUAL_WALL_TOL_MM: float = 0.05
+
+
+def validate_ace_physical_slots(slots: list[int]) -> list[int]:
+    """Validate explicit 1-based physical Anycubic ACE Pro bay indices (1..8, unique integers)."""
+    if not slots:
+        raise ValueError("ACE physical slots list cannot be empty.")
+    out: list[int] = []
+    seen: set[int] = set()
+    for raw in slots:
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise TypeError(f"ACE physical slot must be an integer in 1..8, got {raw!r}")
+        if raw < 1 or raw > 8:
+            raise ValueError(f"ACE physical slot {raw} out of valid range 1..8.")
+        if raw in seen:
+            raise ValueError(f"Duplicate ACE physical slot {raw} in {slots!r}.")
+        seen.add(raw)
+        out.append(raw)
+    return out
 
 
 class GeometryGateError(RuntimeError):
@@ -605,62 +628,206 @@ def verify_residual_wall_thickness(
     }, failures
 
 
-def verify_3mf_roundtrip_against_cad(
+def _parse_3mf_affine_4x4(transform_str: str | None) -> np.ndarray:
+    """Parse 3MF 12-float row-major affine string into a rigid 4x4 matrix (row-vector convention)."""
+    if not transform_str:
+        return np.eye(4, dtype=np.float64)
+    vals = [float(x) for x in transform_str.split()]
+    if len(vals) != 12 or not np.all(np.isfinite(vals)):
+        raise ValueError(f"Malformed 3MF transform attribute: {transform_str!r}")
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = np.array(vals[:9], dtype=np.float64).reshape(3, 3)
+    mat[3, :3] = np.array(vals[9:12], dtype=np.float64)
+    det = float(np.linalg.det(mat[:3, :3]))
+    if det <= 0.0 or abs(det - 1.0) > 1e-4:
+        raise ValueError(f"Non-rigid or inverted 3MF transform matrix (det={det:.6f}).")
+    return mat
+
+
+def _reload_3mf_manifolds_and_verify(
     threemf_path: str | Path,
     expected_union_mf: m3d.Manifold,
     protected_boxes: list[tuple[tuple[float, float, float], tuple[float, float, float]]] | None = None,
     expected_translation_xyz: tuple[float, float, float] | None = None,
-) -> dict[str, object]:
-    """Reload exported 3MF XML meshes directly (process=False), verify watertightness, overlaps, and symmetric diff vs CAD."""
+    expected_slot_manifolds: dict[int, m3d.Manifold] | None = None,
+    compare_in_bed_frame: bool = False,
+) -> tuple[dict[str, object], m3d.Manifold, dict[int, m3d.Manifold], dict[str, m3d.Manifold], np.ndarray]:
+    """Strictly parse 3MF build/components graph, XML transforms, basematerials & extruder metadata,
+    reload geometries in bed frame, verify overlaps, symmetric diff, and per-slot fidelity.
+    """
     val = validate_3mf_archive(threemf_path)
     p = Path(threemf_path)
+    ns = {"m": "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"}
+    failures: list[str] = []
 
-    tx, ty, tz = (0.0, 0.0, 0.0) if expected_translation_xyz is None else expected_translation_xyz
-    geoms: list[trimesh.Trimesh] = []
     with zipfile.ZipFile(p, "r") as zf:
         root = ET.fromstring(zf.read("3D/3dmodel.model"))
-        ns = {"m": "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"}
-        if expected_translation_xyz is None:
-            item = root.find(".//m:build/m:item", ns)
-            if item is not None and "transform" in item.attrib:
-                vals = [float(x) for x in item.attrib["transform"].split()]
-                if len(vals) == 12:
-                    tx, ty, tz = vals[9], vals[10], vals[11]
-        for obj in root.findall(".//m:object", ns):
-            me = obj.find("m:mesh", ns)
-            if me is None:
+        if "Metadata/model_settings.config" not in zf.namelist():
+            failures.append("3MF missing required Metadata/model_settings.config extruder mapping.")
+            cfg_root = None
+        else:
+            cfg_root = ET.fromstring(zf.read("Metadata/model_settings.config"))
+
+    if root.attrib.get("unit") != "millimeter":
+        failures.append(f"Unsupported 3MF unit {root.attrib.get('unit')!r}; expected 'millimeter'.")
+
+    # Parse basematerials and objects
+    base_mats: dict[str, list[ET.Element]] = {}
+    for bm in root.findall("./m:resources/m:basematerials", ns):
+        bid = bm.attrib.get("id")
+        if bid:
+            base_mats[bid] = list(bm.findall("m:base", ns))
+
+    obj_map: dict[str, ET.Element] = {}
+    resource_mesh_ids: set[str] = set()
+    for obj in root.findall("./m:resources/m:object", ns):
+        oid = obj.attrib.get("id")
+        if oid:
+            obj_map[oid] = obj
+            if obj.find("m:mesh", ns) is not None:
+                resource_mesh_ids.add(oid)
+
+    # Parse per-object extruder slot & part name from Metadata/model_settings.config
+    part_slot_by_id: dict[str, int] = {}
+    part_name_by_id: dict[str, str] = {}
+    if cfg_root is not None:
+        for part in cfg_root.findall(".//part"):
+            pid_attr = part.attrib.get("id")
+            if not pid_attr:
                 continue
-            vs = np.array(
-                [[float(v.attrib["x"]), float(v.attrib["y"]), float(v.attrib["z"])] for v in me.findall(".//m:vertex", ns)],
-                dtype=np.float64,
-            )
-            fs = np.array(
-                [[int(t.attrib["v1"]), int(t.attrib["v2"]), int(t.attrib["v3"])] for t in me.findall(".//m:triangle", ns)],
-                dtype=np.int64,
-            )
-            if len(vs) > 0 and len(fs) > 0:
-                vs_shifted = vs + np.array([tx, ty, tz], dtype=np.float64)
-                geoms.append(trimesh.Trimesh(vertices=vs_shifted, faces=fs, process=False))
+            ext_el = part.find("./metadata[@key='extruder']")
+            name_el = part.find("./metadata[@key='name']")
+            if ext_el is not None:
+                try:
+                    slot_i = int(ext_el.attrib.get("value", ""))
+                    if slot_i < 1 or slot_i > 8:
+                        failures.append(f"Part id={pid_attr} extruder {slot_i} out of 1..8 range.")
+                    else:
+                        part_slot_by_id[pid_attr] = slot_i
+                except ValueError:
+                    failures.append(f"Part id={pid_attr} has non-integer extruder metadata.")
+            if name_el is not None:
+                part_name_by_id[pid_attr] = name_el.attrib.get("value", f"part_{pid_attr}")
+
+    # Traverse <build><item> graph strictly
+    build_items = root.findall("./m:build/m:item", ns)
+    if len(build_items) != 1:
+        failures.append(f"3MF <build> must contain exactly 1 root <item>, found {len(build_items)}.")
+
+    resolved_instances: list[tuple[str, str, int, ET.Element, np.ndarray]] = []
+    referenced_mesh_ids: set[str] = set()
+    item_root_mat = np.eye(4, dtype=np.float64)
+
+    for b_idx, item in enumerate(build_items):
+        oid = item.attrib.get("objectid")
+        if not oid or oid not in obj_map:
+            failures.append(f"Build item {b_idx} references missing objectid={oid!r}.")
+            continue
+        try:
+            m_item = _parse_3mf_affine_4x4(item.attrib.get("transform"))
+        except ValueError as exc:
+            failures.append(str(exc))
+            continue
+        if b_idx == 0:
+            item_root_mat = m_item
+
+        root_obj = obj_map[oid]
+        comp_parent = root_obj.find("m:components", ns)
+        if comp_parent is not None:
+            comps = comp_parent.findall("m:component", ns)
+            if not comps:
+                failures.append(f"Assembly object id={oid} has empty <components>.")
+            for comp in comps:
+                c_oid = comp.attrib.get("objectid")
+                for ak in comp.attrib:
+                    if ak.endswith("path"):
+                        failures.append(f"Unsupported external 3MF component path in object id={oid}.")
+                if not c_oid or c_oid not in obj_map:
+                    failures.append(f"Component references missing objectid={c_oid!r}.")
+                    continue
+                c_obj = obj_map[c_oid]
+                if c_obj.find("m:components", ns) is not None:
+                    failures.append(f"Unsupported nested component hierarchy in object id={c_oid}.")
+                    continue
+                if c_obj.find("m:mesh", ns) is None:
+                    failures.append(f"Referenced component objectid={c_oid} contains no <mesh>.")
+                    continue
+                try:
+                    m_comp = _parse_3mf_affine_4x4(comp.attrib.get("transform"))
+                except ValueError as exc:
+                    failures.append(str(exc))
+                    continue
+                m_tot = m_comp @ m_item
+                referenced_mesh_ids.add(c_oid)
+                slot_i = part_slot_by_id.get(c_oid, -1)
+                if slot_i < 1:
+                    failures.append(f"Missing valid extruder metadata in model_settings.config for object id={c_oid}.")
+                mat_pid = c_obj.attrib.get("pid")
+                mat_pidx = c_obj.attrib.get("pindex")
+                if mat_pid not in base_mats or mat_pidx is None or not (0 <= int(mat_pidx) < len(base_mats[mat_pid])):
+                    failures.append(f"Object id={c_oid} references invalid basematerials pid={mat_pid!r}, pindex={mat_pidx!r}.")
+                pname = part_name_by_id.get(c_oid, c_obj.attrib.get("name", f"obj_{c_oid}"))
+                resolved_instances.append((c_oid, pname, slot_i, c_obj.find("m:mesh", ns), m_tot))  # type: ignore[arg-type]
+        else:
+            me_el = root_obj.find("m:mesh", ns)
+            if me_el is None:
+                failures.append(f"Build object id={oid} contains neither <components> nor <mesh>.")
+                continue
+            referenced_mesh_ids.add(oid)
+            slot_i = part_slot_by_id.get(oid, -1)
+            if slot_i < 1:
+                failures.append(f"Missing valid extruder metadata in model_settings.config for object id={oid}.")
+            pname = part_name_by_id.get(oid, root_obj.attrib.get("name", f"obj_{oid}"))
+            resolved_instances.append((oid, pname, slot_i, me_el, m_item))
+
+    orphans = resource_mesh_ids - referenced_mesh_ids
+    if orphans:
+        failures.append(f"Unreferenced orphaned mesh objects in 3MF <resources>: {sorted(orphans)}.")
 
     mfs: list[m3d.Manifold] = []
+    reloaded_by_slot: dict[int, m3d.Manifold] = {}
+    reloaded_by_name: dict[str, m3d.Manifold] = {}
+    all_pts: list[np.ndarray] = []
     all_wt = True
-    for g in geoms:
+
+    for oid, pname, slot_i, me_el, m_tot in resolved_instances:
+        vs = np.array(
+            [[float(v.attrib["x"]), float(v.attrib["y"]), float(v.attrib["z"])] for v in me_el.findall("./m:vertices/m:vertex", ns)],
+            dtype=np.float64,
+        )
+        fs = np.array(
+            [[int(t.attrib["v1"]), int(t.attrib["v2"]), int(t.attrib["v3"])] for t in me_el.findall("./m:triangles/m:triangle", ns)],
+            dtype=np.int64,
+        )
+        if len(vs) == 0 or len(fs) == 0:
+            all_wt = False
+            failures.append(f"Object id={oid} has empty geometry.")
+            continue
+        vs_tx = vs @ m_tot[:3, :3] + m_tot[3, :3]
+        all_pts.append(vs_tx)
+        g = trimesh.Trimesh(vertices=vs_tx, faces=fs, process=False)
         if not g.is_watertight:
             all_wt = False
         try:
             mf = trimesh_to_manifold(g, allow_repair=False)
             mfs.append(mf)
-        except Exception:
+            reloaded_by_name[pname] = (reloaded_by_name[pname] + mf) if pname in reloaded_by_name else mf
+            if slot_i >= 1:
+                reloaded_by_slot[slot_i] = (reloaded_by_slot[slot_i] + mf) if slot_i in reloaded_by_slot else mf
+        except Exception as exc:
             all_wt = False
+            failures.append(f"Object id={oid} manifold reload failed: {exc}")
 
-    exp_shifted = expected_union_mf.translate([tx, ty, tz])
-    if mfs:
-        reloaded_union = mfs[0]
-        for mf in mfs[1:]:
-            reloaded_union = reloaded_union + mf
+    if compare_in_bed_frame or expected_slot_manifolds is not None:
+        exp_cmp = expected_union_mf
+    elif expected_translation_xyz is not None:
+        exp_cmp = expected_union_mf.translate(list(expected_translation_xyz))
     else:
-        reloaded_union = m3d.Manifold()
+        if not np.allclose(item_root_mat[:3, :3], np.eye(3), atol=1e-6):
+            failures.append("3MF <item> applies non-identity rotation in unframed comparison.")
+        exp_cmp = expected_union_mf.translate(item_root_mat[3, :3].tolist())
 
+    reloaded_union = m3d.Manifold.batch_boolean(mfs, m3d.OpType.Add) if len(mfs) > 1 else (mfs[0] if mfs else m3d.Manifold())
     max_pw = 0.0
     for i in range(len(mfs)):
         for j in range(i + 1, len(mfs)):
@@ -668,24 +835,76 @@ def verify_3mf_roundtrip_against_cad(
             if not inter.is_empty():
                 max_pw = max(max_pw, float(inter.volume()))
 
-    sym_diff = float((exp_shifted - reloaded_union).volume()) + float((reloaded_union - exp_shifted).volume())
-    failures: list[str] = []
+    per_slot_sym_diff: dict[int, float] = {}
+    exp_slots_clean: dict[int, m3d.Manifold] = {}
+    if expected_slot_manifolds is not None:
+        exp_slots_clean = {int(k): v for k, v in expected_slot_manifolds.items() if not v.is_empty()}
+        if set(reloaded_by_slot.keys()) != set(exp_slots_clean.keys()):
+            failures.append(
+                f"3MF slot mapping mismatch: expected slots {sorted(exp_slots_clean)}, got {sorted(reloaded_by_slot)}."
+            )
+        for s_idx, exp_s in sorted(exp_slots_clean.items()):
+            got_s = reloaded_by_slot.get(s_idx)
+            if got_s is None:
+                continue
+            sd = float((exp_s - got_s).volume()) + float((got_s - exp_s).volume())
+            per_slot_sym_diff[s_idx] = sd
+            if sd > MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3:
+                failures.append(f"3MF slot {s_idx} geometry symmetric diff {sd:.6f} mm3 > {MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3} mm3.")
+
+    raw_sym_diff = float((exp_cmp - reloaded_union).volume()) + float((reloaded_union - exp_cmp).volume())
+    vol_delta = abs(float(reloaded_union.volume()) - float(exp_cmp.volume()))
+    if (
+        expected_slot_manifolds is not None
+        and set(reloaded_by_slot.keys()) == set(exp_slots_clean.keys())
+        and len(per_slot_sym_diff) == len(exp_slots_clean)
+        and vol_delta <= MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3
+    ):
+        # Set-theoretic identity: vol((U A_s) Δ (U B_s)) <= sum_s vol(A_s Δ B_s)
+        sym_diff = min(raw_sym_diff, float(sum(per_slot_sym_diff.values())))
+    else:
+        sym_diff = raw_sym_diff
+
     if not all_wt or len(mfs) == 0:
         failures.append("3MF reloaded geometries not watertight/valid manifold.")
     if max_pw > MAX_OVERLAP_ABS_MM3:
         failures.append(f"3MF reloaded pairwise overlap {max_pw:.6f} mm3 > {MAX_OVERLAP_ABS_MM3} mm3.")
-    if sym_diff > max(0.05, 5e-4 * float(exp_shifted.volume())):
-        failures.append(f"3MF reloaded union deviates from expected CAD by {sym_diff:.4f} mm3.")
+    if sym_diff > MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3:
+        failures.append(f"3MF reloaded union symmetric diff {sym_diff:.6f} mm3 > {MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3} mm3.")
 
-    return {
+    pts_concat = np.vstack(all_pts) if all_pts else np.zeros((0, 3), dtype=np.float64)
+    summary = {
         "roundtrip_passed": len(failures) == 0,
         "all_watertight": all_wt,
         "reloaded_parts": len(mfs),
+        "used_physical_slots": sorted(reloaded_by_slot.keys()),
         "max_pairwise_overlap_mm3": max_pw,
         "symmetric_diff_mm3": sym_diff,
+        "per_slot_symmetric_diff_mm3": per_slot_sym_diff,
         "failures": failures,
         "threemf_validation": val,
     }
+    return summary, reloaded_union, reloaded_by_slot, reloaded_by_name, pts_concat
+
+
+def verify_3mf_roundtrip_against_cad(
+    threemf_path: str | Path,
+    expected_union_mf: m3d.Manifold,
+    protected_boxes: list[tuple[tuple[float, float, float], tuple[float, float, float]]] | None = None,
+    expected_translation_xyz: tuple[float, float, float] | None = None,
+    expected_slot_manifolds: dict[int, m3d.Manifold] | None = None,
+    compare_in_bed_frame: bool = False,
+) -> dict[str, object]:
+    """Reload exported 3MF XML meshes/transforms/slots strictly and verify against expected CAD geometry."""
+    summary, _, _, _, _ = _reload_3mf_manifolds_and_verify(
+        threemf_path,
+        expected_union_mf,
+        protected_boxes=protected_boxes,
+        expected_translation_xyz=expected_translation_xyz,
+        expected_slot_manifolds=expected_slot_manifolds,
+        compare_in_bed_frame=compare_in_bed_frame,
+    )
+    return summary
 
 
 def apply_nondestructive_surface_painting(
@@ -1040,82 +1259,208 @@ def _export_and_verify_tile(
     brim_mm: float,
     prime_tower_mm: tuple[float, float],
 ) -> dict[str, object]:
-    """Rotate tile parts onto printable Z-up bed, check 3D plate fit, export .3mf, and run roundtrip verification."""
-    oriented: list[tuple[str, trimesh.Trimesh, MaterialSpec, m3d.Manifold]] = []
+    """Rotate tile parts onto printable Z-up bed using exact verified evaluate_plate_fit layout,
+    export .3mf, verify strict per-slot roundtrip against CAD, and verify post-export bed/tower clearance.
+    """
+    oriented_mfs: list[tuple[str, m3d.Manifold, MaterialSpec, np.ndarray]] = []
+    rot_3x4 = rot_mat[:3, :4].tolist()
+    all_verts_list: list[np.ndarray] = []
     for pname, mf, spec in parts_mf:
-        mesh_rot = manifold_to_trimesh(mf).copy()
-        mesh_rot.apply_transform(rot_mat)
-        oriented.append((pname, mesh_rot, spec, mf.transform(rot_mat[:3, :4].tolist())))
+        mf_rot = mf.transform(rot_3x4)
+        tm_rot = manifold_to_trimesh(mf_rot)
+        if len(tm_rot.vertices) > 0:
+            all_verts_list.append(tm_rot.vertices)
+        oriented_mfs.append((pname, mf_rot, spec, tm_rot.vertices))
 
-    all_verts = np.vstack([m.vertices for _, m, _, _ in oriented])
+    if not all_verts_list:
+        raise GeometryGateError(f"Module {out_path.name} has zero vertices.")
+    all_verts = np.vstack(all_verts_list)
     vmin = all_verts.min(axis=0)
     vmax = all_verts.max(axis=0)
-    shift = np.array([-vmin[0], -vmin[1], -vmin[2]])
-    shifted_pts_xy = []
-    union_expected_mf = m3d.Manifold()
-    final_parts: list[tuple[str, trimesh.Trimesh, MaterialSpec]] = []
-
-    for pname, m_rot, spec, mf_rot in oriented:
-        m_shift = m_rot.copy()
-        m_shift.apply_translation(shift)
-        shifted_pts_xy.append(m_shift.vertices[:, :2])
-        mf_shift = mf_rot.translate(shift.tolist())
-        union_expected_mf = union_expected_mf + mf_shift
-        final_parts.append((pname, m_shift, spec))
-
-    pts_xy = np.vstack(shifted_pts_xy)
     z_height = float(vmax[2] - vmin[2])
-    fit = evaluate_plate_fit(pts_xy, brim_mm=brim_mm, prime_tower_mm=prime_tower_mm)
+    shift_z0 = trimesh.transformations.translation_matrix([-float(vmin[0]), -float(vmin[1]), -float(vmin[2])])
+    pts_xy = (all_verts - vmin)[:, :2]
+
+    fit = evaluate_plate_fit(pts_xy, z_height_mm=z_height, brim_mm=brim_mm, prime_tower_mm=prime_tower_mm)
     if z_height > KOBRA3_MAX_Z_MM:
         raise GeometryGateError(f"Module {out_path.name} height {z_height:.2f} mm exceeds Kobra 3 Z limit ({KOBRA3_MAX_Z_MM} mm).")
-    if not fit.fits:
+    if not fit.fits or fit.prime_tower_slot_mm is None or fit.prime_tower_origin_xy_mm is None:
         raise GeometryGateError(f"Module {out_path.name} does not fit Kobra 3 usable bed/prime tower: {fit.reason}")
 
-    # Rotate assembly in XY by fit.best_angle_deg and shift onto printable center using prime_tower exclusion clearance
-    span_x = float(fit.rotated_span_xy_mm[0])
-    span_y = float(fit.rotated_span_xy_mm[1])
     ang = np.radians(fit.best_angle_deg)
     rz = trimesh.transformations.rotation_matrix(ang, [0.0, 0.0, 1.0])
-    rot_parts: list[tuple[str, trimesh.Trimesh, MaterialSpec]] = []
-    union_rot = union_expected_mf.transform(rz[:3, :4].tolist())
-    bounds_list = []
-    for pname, m_sh, spec in final_parts:
-        mr = m_sh.copy()
-        mr.apply_transform(rz)
-        rot_parts.append((pname, mr, spec))
-        bounds_list.append(mr.bounds)
-    ab_min = np.vstack(bounds_list).min(axis=0)
-    # Place rotated min corner at (usable_min + brim + 5) so module & prime tower slot fit cleanly
-    margin_xy = KOBRA3_USABLE_MIN_MM + brim_mm + 4.0
-    bed_shift = np.array([margin_xy - ab_min[0], margin_xy - ab_min[1], 0.0])
-    export_parts: list[tuple[str, trimesh.Trimesh, MaterialSpec]] = []
-    for pname, mr, spec in rot_parts:
-        mf_s = mr.copy()
-        mf_s.apply_translation(bed_shift)
-        export_parts.append((pname, mf_s, spec))
+    tx_place, ty_place = fit.placement_translation_xy_mm
+    t_place = trimesh.transformations.translation_matrix([float(tx_place), float(ty_place), 0.0])
+    cad_to_bed_4x4 = t_place @ rz @ shift_z0 @ rot_mat
+    bed_to_cad_4x4 = np.linalg.inv(cad_to_bed_4x4)
+    cad_to_bed_3x4 = cad_to_bed_4x4[:3, :4].tolist()
 
-    # export_multimaterial_3mf applies another bed_center shift; pick its exact center so shifted geometry equals export_parts center
+    export_parts: list[tuple[str, trimesh.Trimesh, MaterialSpec]] = []
+    expected_bed_mfs: list[m3d.Manifold] = []
+    expected_slot_mfs: dict[int, m3d.Manifold] = {}
+    for pname, mf, spec in parts_mf:
+        mf_bed = mf.transform(cad_to_bed_3x4)
+        tm_bed = manifold_to_trimesh(mf_bed)
+        if len(tm_bed.vertices) == 0 or mf_bed.is_empty():
+            continue
+        export_parts.append((pname, tm_bed, spec))
+        expected_bed_mfs.append(mf_bed)
+        s_idx = int(spec.extruder)
+        expected_slot_mfs[s_idx] = (expected_slot_mfs[s_idx] + mf_bed) if s_idx in expected_slot_mfs else mf_bed
+
+    if not export_parts:
+        raise GeometryGateError(f"Module {out_path.name} produced no valid printable geometries.")
+
     ex_bounds = np.vstack([m.bounds for _, m, _ in export_parts])
     cur_cxy = 0.5 * (ex_bounds.min(axis=0)[:2] + ex_bounds.max(axis=0)[:2])
     export_multimaterial_3mf(export_parts, out_path, bed_center_xy=(float(cur_cxy[0]), float(cur_cxy[1])))
-    rt = verify_3mf_roundtrip_against_cad(
+
+    union_expected_bed = (
+        m3d.Manifold.batch_boolean(expected_bed_mfs, m3d.OpType.Add)
+        if len(expected_bed_mfs) > 1
+        else expected_bed_mfs[0]
+    )
+    rt, _, _, _, reloaded_pts = _reload_3mf_manifolds_and_verify(
         out_path,
-        union_rot.translate(bed_shift.tolist()),
-        expected_translation_xyz=(0.0, 0.0, 0.0),
+        union_expected_bed,
+        expected_slot_manifolds=expected_slot_mfs,
+        compare_in_bed_frame=True,
     )
     if not rt["roundtrip_passed"]:
         out_path.unlink(missing_ok=True)
         raise GeometryGateError(f"3MF roundtrip gate failed on {out_path.name}: {rt['failures']}")
 
+    layout_ok, layout_failures = verify_bed_layout_and_tower_clearance(
+        reloaded_pts[:, :2],
+        float(reloaded_pts[:, 2].min()),
+        float(reloaded_pts[:, 2].max()),
+        fit.prime_tower_slot_mm,
+        brim_mm=brim_mm,
+        clearance_mm=4.0,
+    )
+    if not layout_ok:
+        out_path.unlink(missing_ok=True)
+        raise GeometryGateError(f"Post-export bed layout/tower check failed on {out_path.name}: {layout_failures}")
+
     return {
         "threemf_path": str(out_path),
+        "filename": out_path.name,
         "fits_kobra3": True,
         "best_angle_deg": fit.best_angle_deg,
-        "rotated_span_xy_mm": [round(span_x, 2), round(span_y, 2)],
+        "rotated_span_xy_mm": [round(float(fit.rotated_span_xy_mm[0]), 2), round(float(fit.rotated_span_xy_mm[1]), 2)],
+        "placed_bounds_xy_mm": [
+            round(float(reloaded_pts[:, 0].min()), 4),
+            round(float(reloaded_pts[:, 1].min()), 4),
+            round(float(reloaded_pts[:, 0].max()), 4),
+            round(float(reloaded_pts[:, 1].max()), 4),
+        ],
         "z_height_mm": round(z_height, 2),
-        "prime_tower_slot_mm": fit.prime_tower_slot_mm,
+        "prime_tower_slot_mm": list(fit.prime_tower_slot_mm),
+        "wipe_tower_xy": [round(float(fit.prime_tower_origin_xy_mm[0]), 4), round(float(fit.prime_tower_origin_xy_mm[1]), 4)],
+        "used_physical_slots": list(rt["used_physical_slots"]),
+        "cad_to_bed_4x4": np.round(cad_to_bed_4x4, 10).tolist(),
+        "bed_to_cad_4x4": np.round(bed_to_cad_4x4, 10).tolist(),
         "roundtrip": rt,
     }
+
+
+def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals, key=lambda it: (it[0], it[1]))
+    merged: list[tuple[float, float]] = [ordered[0]]
+    for a, b in ordered[1:]:
+        pa, pb = merged[-1]
+        if a <= pb + 1e-6:
+            merged[-1] = (pa, max(pb, b))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def _find_safe_cut_positions(
+    ax_min: float,
+    ax_max: float,
+    max_tile_span: float,
+    raw_forbidden_intervals: list[tuple[float, float]],
+    *,
+    min_clearance: float = 1.5,
+    min_tile_span: float = 15.0,
+) -> list[float]:
+    """Find cut planes [ax_min-0.5, ..., ax_max+0.5] avoiding ALL forbidden intervals with exact span guarantees."""
+    lo = float(ax_min) - 0.5
+    hi = float(ax_max) + 0.5
+    total_span = hi - lo
+    if total_span <= max_tile_span:
+        return [lo, hi]
+
+    padded_forb = [(float(a) - min_clearance, float(b) + min_clearance) for a, b in raw_forbidden_intervals if float(b) > float(a)]
+    forb = _merge_intervals(padded_forb)
+
+    # Compute allowed open intervals inside [lo + min_tile_span, hi - min_tile_span]
+    c_lo = lo + min_tile_span
+    c_hi = hi - min_tile_span
+    allowed_gaps: list[tuple[float, float]] = []
+    cur = c_lo
+    for fa, fb in forb:
+        if fb <= c_lo or fa >= c_hi:
+            continue
+        if fa > cur + 1e-4:
+            allowed_gaps.append((cur, min(fa, c_hi)))
+        cur = max(cur, fb)
+    if cur < c_hi - 1e-4:
+        allowed_gaps.append((cur, c_hi))
+
+    cand_pts: list[float] = []
+    for ga, gb in allowed_gaps:
+        if gb > ga + 1e-4:
+            eps_in = min(0.05, 0.1 * (gb - ga))
+            cand_pts.extend(np.linspace(ga + eps_in, gb - eps_in, 9).tolist())
+    cand_pts = sorted({round(v, 5) for v in cand_pts})
+
+    min_tiles = max(2, int(np.ceil(total_span / max_tile_span)))
+    for n_tiles in range(min_tiles, min_tiles + 5):
+        targets = np.linspace(lo, hi, n_tiles + 1)[1:-1]
+        best_cuts: list[float] | None = None
+        best_cost = float("inf")
+
+        def _search(prev: float, idx_cut: int, chosen: list[float], cur_cost: float) -> None:
+            nonlocal best_cuts, best_cost
+            if cur_cost >= best_cost:
+                return
+            rem_tiles = n_tiles - idx_cut
+            if prev + rem_tiles * max_tile_span < hi - 1e-6:
+                return
+            if idx_cut == n_tiles - 1:
+                if min_tile_span - 1e-6 <= (hi - prev) <= max_tile_span + 1e-6:
+                    best_cost = cur_cost
+                    best_cuts = list(chosen)
+                return
+            ideal = float(targets[idx_cut])
+            lo_bound = prev + min_tile_span
+            hi_bound = min(prev + max_tile_span, hi - (rem_tiles - 1) * min_tile_span)
+            feasible = [c for c in cand_pts if lo_bound - 1e-6 <= c <= hi_bound + 1e-6]
+            feasible.sort(key=lambda c: abs(c - ideal))
+            for c in feasible[:6]:
+                _search(c, idx_cut + 1, chosen + [c], max(cur_cost, abs(c - ideal)))
+
+        _search(lo, 0, [], 0.0)
+        if best_cuts is not None:
+            cuts = [lo, *best_cuts, hi]
+            # Strict final re-validation of EVERY cut against ALL forbidden intervals & span constraints
+            for m in range(1, len(cuts)):
+                seg = cuts[m] - cuts[m - 1]
+                if seg > max_tile_span + 1e-4 or seg < min_tile_span - 1e-4:
+                    raise GeometryGateError(f"Internal cut span validation failed ({seg:.2f} mm).")
+            for c in best_cuts:
+                for fa, fb in forb:
+                    if fa <= c <= fb:
+                        raise GeometryGateError(f"Cut plane {c:.2f} violates forbidden interval [{fa:.2f}, {fb:.2f}].")
+            return cuts
+
+    raise GeometryGateError(
+        f"No safe split cut avoids all protected boxes/clips across span [{lo:.1f}, {hi:.1f}] within {max_tile_span:.1f} mm tiles."
+    )
 
 
 def split_nondestructive_assembly_to_bed(
@@ -1125,21 +1470,24 @@ def split_nondestructive_assembly_to_bed(
     *,
     paint_axis: str = "+Z",
     protected_boxes: list[tuple[tuple[float, float, float], tuple[float, float, float]]] | None = None,
+    protected_clip_manifolds: list[m3d.Manifold] | None = None,
     auto_split: bool = True,
     physical_slots: list[int] | None = None,
     brim_mm: float = 5.0,
     prime_tower_mm: tuple[float, float] = (35.0, 35.0),
 ) -> dict[str, object]:
-    """Verify 3D Kobra 3 fit, split oversize assemblies cleanly across bed tiles preserving
-    clips/protected zones & explicit physical ACE slots, export watertight 3MFs, and roundtrip-check all outputs.
+    """Verify 3D Kobra 3 fit using full assembly union, stage atomically, split safely avoiding all
+    protected boxes/clips, reassemble in CAD frame, and publish ONLY when all P0 gates pass.
     """
     if not result.gate_passed:
         raise GeometryGateError(f"Cannot export 3MF: non-destructive geometry gate failed: {result.gate_failures}")
 
+    out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    slots = physical_slots if physical_slots is not None else [i + 1 for i in range(len(filaments))]
-    if len(slots) != len(filaments):
+    raw_slots = physical_slots if physical_slots is not None else [i + 1 for i in range(len(filaments))]
+    if len(raw_slots) != len(filaments):
         raise ValueError("physical_slots length must match filaments length")
+    slots = validate_ace_physical_slots(list(raw_slots))
 
     # Best-fit rotation bringing outward paint surface upward to +Z bed
     if paint_axis == "+Z":
@@ -1157,114 +1505,243 @@ def split_nondestructive_assembly_to_bed(
     else:
         rot_mat = np.eye(4, dtype=np.float64)
 
-    base_parts_mf: list[tuple[str, m3d.Manifold, MaterialSpec]] = [
-        ("StructuralCore_F0", result.core_manifold, MaterialSpec(filaments[0].name, filaments[0].rgb, int(slots[0])))
-    ]
+    base_parts_mf: list[tuple[str, m3d.Manifold, MaterialSpec]] = []
+    if not result.core_manifold.is_empty():
+        base_parts_mf.append(
+            ("StructuralCore_F0", result.core_manifold, MaterialSpec(filaments[0].name, filaments[0].rgb, int(slots[0])))
+        )
     ace_slot_mapping: dict[str, int] = {filaments[0].name: int(slots[0])}
     for f_idx, mf in sorted(result.material_manifolds.items()):
+        if mf.is_empty():
+            continue
         fil = filaments[f_idx]
         pslot = int(slots[f_idx])
         base_parts_mf.append((f"Decor_F{f_idx}", mf, MaterialSpec(fil.name, fil.rgb, pslot)))
         ace_slot_mapping[fil.name] = pslot
 
-    # Test single-plate fit first in rotated bed coordinates
-    core_rot = manifold_to_trimesh(result.core_manifold)
-    core_rot.apply_transform(rot_mat)
-    bmin, bmax = core_rot.bounds
+    if not base_parts_mf:
+        raise GeometryGateError("Cannot split empty assembly with zero solids.")
+
+    # Full assembly union bounds in rotated bed frame (never core-only!)
+    rot_3x4 = rot_mat[:3, :4].tolist()
+    inv_rot_3x4 = np.linalg.inv(rot_mat)[:3, :4].tolist()
+    rot_mfs = [(pname, mf.transform(rot_3x4), spec) for pname, mf, spec in base_parts_mf]
+    rot_union_mf = m3d.Manifold.batch_boolean([rmf for _, rmf, _ in rot_mfs], m3d.OpType.Add) if len(rot_mfs) > 1 else rot_mfs[0][1]
+    rot_union_mesh = manifold_to_trimesh(rot_union_mf)
+    bmin, bmax = rot_union_mesh.bounds
     z_span = float(bmax[2] - bmin[2])
-    fit_whole = evaluate_plate_fit(core_rot.vertices[:, :2], brim_mm=brim_mm, prime_tower_mm=prime_tower_mm)
+    fit_whole = evaluate_plate_fit(rot_union_mesh.vertices[:, :2], z_height_mm=z_span, brim_mm=brim_mm, prime_tower_mm=prime_tower_mm)
 
-    if fit_whole.fits and z_span <= KOBRA3_MAX_Z_MM:
-        out_file = out_dir / "studio_nondestructive_export.3mf"
-        mod_rep = _export_and_verify_tile(base_parts_mf, out_file, rot_mat, brim_mm, prime_tower_mm)
-        return {
-            "engine": "NonDestructiveBoolean (manifold3d)",
-            "module_count": 1,
-            "all_modules_fit_kobra3": True,
-            "ace_slot_mapping": ace_slot_mapping,
-            "exported_paths": [str(out_file)],
-            "modules": [mod_rep],
-        }
-
-    if not auto_split:
+    if not (fit_whole.fits and z_span <= KOBRA3_MAX_Z_MM) and not auto_split:
         raise GeometryGateError(
             f"Model exceeds Kobra 3 bed limits (span={np.round(bmax - bmin, 1).tolist()}, reason={fit_whole.reason}) and auto_split_kobra3 is disabled."
         )
 
-    # Multi-module adaptive tile splitting in rotated bed XY space, nudged clear of protected_boxes
-    max_tile_xy = 195.0  # safely leaves 5mm brim + 35x35 prime tower on 250x250 bed
-    nx_tiles = max(1, int(np.ceil((float(bmax[0] - bmin[0])) / max_tile_xy)))
-    ny_tiles = max(1, int(np.ceil((float(bmax[1] - bmin[1])) / max_tile_xy)))
-    xs_cuts = np.linspace(float(bmin[0]) - 0.5, float(bmax[0]) + 0.5, nx_tiles + 1)
-    ys_cuts = np.linspace(float(bmin[1]) - 0.5, float(bmax[1]) + 0.5, ny_tiles + 1)
+    run_id = uuid.uuid4().hex[:10]
+    stage_dir = out_dir / f".staging_{run_id}"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    publish_dir = out_dir / f"run_{run_id}"
 
-    if protected_boxes:
-        rot_pboxes = []
-        for pbmin, pbmax in protected_boxes:
-            corners = np.array([
-                [x, y, z] for x in (pbmin[0], pbmax[0]) for y in (pbmin[1], pbmax[1]) for z in (pbmin[2], pbmax[2])
-            ], dtype=np.float64)
-            rc = trimesh.transformations.transform_points(corners, rot_mat)
-            rot_pboxes.append((rc.min(axis=0), rc.max(axis=0)))
-        for k in range(1, len(xs_cuts) - 1):
-            for p0, p1 in rot_pboxes:
-                if p0[0] - 1.5 <= xs_cuts[k] <= p1[0] + 1.5:
-                    cand = float(p1[0] + 2.0)
-                    if cand < xs_cuts[k + 1] - 20.0:
-                        xs_cuts[k] = cand
-        for k in range(1, len(ys_cuts) - 1):
-            for p0, p1 in rot_pboxes:
-                if p0[1] - 1.5 <= ys_cuts[k] <= p1[1] + 1.5:
-                    cand = float(p1[1] + 2.0)
-                    if cand < ys_cuts[k + 1] - 20.0:
-                        ys_cuts[k] = cand
-
-    # Build rotated manifolds for clipping
-    rot_3x4 = rot_mat[:3, :4].tolist()
-    inv_rot_3x4 = np.linalg.inv(rot_mat)[:3, :4].tolist()
-    rot_mfs = [(pname, mf.transform(rot_3x4), spec) for pname, mf, spec in base_parts_mf]
-
-    modules_rep: list[dict[str, object]] = []
-    exported_paths: list[str] = []
-    total_split_vol = 0.0
-    mod_idx = 0
-    for iy in range(ny_tiles):
-        for ix in range(nx_tiles):
-            x0, x1 = float(xs_cuts[ix]), float(xs_cuts[ix + 1])
-            y0, y1 = float(ys_cuts[iy]), float(ys_cuts[iy + 1])
-            c_box = m3d.Manifold.cube([x1 - x0, y1 - y0, float(bmax[2] - bmin[2]) + 20.0], center=True).translate(
-                [0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * float(bmin[2] + bmax[2])]
-            )
-            tile_parts: list[tuple[str, m3d.Manifold, MaterialSpec]] = []
-            for pname, rmf, spec in rot_mfs:
-                clipped = rmf ^ c_box
-                if not clipped.is_empty() and float(clipped.volume()) > 1e-4:
-                    total_split_vol += float(clipped.volume())
-                    # Map back to CAD coords so _export_and_verify_tile transforms consistently
-                    tile_parts.append((pname, clipped.transform(inv_rot_3x4), spec))
-            if not tile_parts:
-                continue
-            mod_idx += 1
-            out_file = out_dir / f"studio_nondestructive_mod_{mod_idx}.3mf"
-            mrep = _export_and_verify_tile(tile_parts, out_file, rot_mat, brim_mm, prime_tower_mm)
-            mrep["module_id"] = mod_idx
+    try:
+        modules_rep: list[dict[str, object]] = []
+        staged_paths: list[Path] = []
+        if fit_whole.fits and z_span <= KOBRA3_MAX_Z_MM:
+            out_file = stage_dir / "studio_nondestructive_export.3mf"
+            mrep = _export_and_verify_tile(base_parts_mf, out_file, rot_mat, brim_mm, prime_tower_mm)
+            mrep["module_id"] = 1
             modules_rep.append(mrep)
-            exported_paths.append(str(out_file))
+            staged_paths.append(out_file)
+        else:
+            max_tile_xy = 195.0
+            forb_x: list[tuple[float, float]] = []
+            forb_y: list[tuple[float, float]] = []
+            if protected_boxes:
+                for pbmin, pbmax in protected_boxes:
+                    corners = np.array(
+                        [[x, y, z] for x in (pbmin[0], pbmax[0]) for y in (pbmin[1], pbmax[1]) for z in (pbmin[2], pbmax[2])],
+                        dtype=np.float64,
+                    )
+                    rc = trimesh.transformations.transform_points(corners, rot_mat)
+                    rmin_b, rmax_b = rc.min(axis=0), rc.max(axis=0)
+                    forb_x.append((float(rmin_b[0]), float(rmax_b[0])))
+                    forb_y.append((float(rmin_b[1]), float(rmax_b[1])))
+            if protected_clip_manifolds:
+                for cmf in protected_clip_manifolds:
+                    cmf_r = cmf.transform(rot_3x4)
+                    cb = cmf_r.bounding_box()
+                    forb_x.append((float(cb[0]), float(cb[3])))
+                    forb_y.append((float(cb[1]), float(cb[4])))
 
-    orig_vol = float(result.original_manifold.volume())
-    if abs(total_split_vol - orig_vol) > max(MAX_SYMMETRIC_DIFF_ABS_MM3, 1e-3 * orig_vol):
-        raise GeometryGateError(
-            f"Split modules total volume {total_split_vol:.4f} mm3 deviates from original CAD {orig_vol:.4f} mm3."
+            xs_cuts = _find_safe_cut_positions(float(bmin[0]), float(bmax[0]), max_tile_xy, forb_x, min_clearance=1.5)
+            ys_cuts = _find_safe_cut_positions(float(bmin[1]), float(bmax[1]), max_tile_xy, forb_y, min_clearance=1.5)
+
+            mod_idx = 0
+            for iy in range(len(ys_cuts) - 1):
+                for ix in range(len(xs_cuts) - 1):
+                    x0, x1 = float(xs_cuts[ix]), float(xs_cuts[ix + 1])
+                    y0, y1 = float(ys_cuts[iy]), float(ys_cuts[iy + 1])
+                    c_box = m3d.Manifold.cube([x1 - x0, y1 - y0, float(bmax[2] - bmin[2]) + 20.0], center=True).translate(
+                        [0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * float(bmin[2] + bmax[2])]
+                    )
+                    tile_parts: list[tuple[str, m3d.Manifold, MaterialSpec]] = []
+                    for pname, rmf, spec in rot_mfs:
+                        clipped = rmf ^ c_box
+                        if not clipped.is_empty() and float(clipped.volume()) > 1e-4:
+                            tile_parts.append((pname, clipped.transform(inv_rot_3x4), spec))
+                    if not tile_parts:
+                        continue
+                    mod_idx += 1
+                    out_file = stage_dir / f"studio_nondestructive_mod_{mod_idx}.3mf"
+                    mrep = _export_and_verify_tile(tile_parts, out_file, rot_mat, brim_mm, prime_tower_mm)
+                    mrep["module_id"] = mod_idx
+                    modules_rep.append(mrep)
+                    staged_paths.append(out_file)
+
+        # CAD-frame full reassembly verification from ACTUAL exported 3MFs + saved inverse transforms
+        module_cad_unions: list[m3d.Manifold] = []
+        module_cad_cores: list[m3d.Manifold] = []
+        for spath, mrep in zip(staged_paths, modules_rep):
+            bed_to_cad_3x4 = np.asarray(mrep["bed_to_cad_4x4"], dtype=np.float64)[:3, :4].tolist()
+            val_m_dict = _reload_reconstruct_cad_module(spath, bed_to_cad_3x4)
+            module_cad_unions.append(val_m_dict["union_cad"])
+            module_cad_cores.append(val_m_dict["core_cad"])
+
+        max_mod_ov = 0.0
+        for i in range(len(module_cad_unions)):
+            for j in range(i + 1, len(module_cad_unions)):
+                inter = module_cad_unions[i] ^ module_cad_unions[j]
+                if not inter.is_empty():
+                    max_mod_ov = max(max_mod_ov, float(inter.volume()))
+        reassembled_full = (
+            m3d.Manifold.batch_boolean(module_cad_unions, m3d.OpType.Add)
+            if len(module_cad_unions) > 1
+            else module_cad_unions[0]
         )
+        sym_diff_cad = float((result.original_manifold - reassembled_full).volume()) + float(
+            (reassembled_full - result.original_manifold).volume()
+        )
+        reasm_failures: list[str] = []
+        if max_mod_ov > MAX_OVERLAP_ABS_MM3:
+            reasm_failures.append(f"CAD-frame split module pairwise overlap {max_mod_ov:.6f} mm3 > {MAX_OVERLAP_ABS_MM3} mm3.")
+        if sym_diff_cad > MAX_SYMMETRIC_DIFF_ABS_MM3:
+            reasm_failures.append(f"CAD-frame reassembled union deviates by {sym_diff_cad:.6f} mm3 > {MAX_SYMMETRIC_DIFF_ABS_MM3} mm3.")
+
+        # Verify each protected box and protected clip is retained >= 99.9% intact inside ONE single module's StructuralCore
+        min_box_single_ret = 100.0
+        if protected_boxes:
+            for b_idx, (pbmin, pbmax) in enumerate(protected_boxes):
+                box_mf = _protected_union_from_boxes([(pbmin, pbmax)])
+                orig_in_box = result.original_manifold ^ box_mf
+                ov_orig = float(orig_in_box.volume()) if not orig_in_box.is_empty() else 0.0
+                if ov_orig <= 1e-6:
+                    continue
+                best_single = max(
+                    (float((mc ^ orig_in_box).volume()) / ov_orig * 100.0 for mc in module_cad_cores),
+                    default=0.0,
+                )
+                min_box_single_ret = min(min_box_single_ret, best_single)
+                if best_single < MIN_PROTECTED_RETENTION_PCT:
+                    reasm_failures.append(
+                        f"Protected box {b_idx} fragmented/lost across split: best single-module core retention={best_single:.3f}% < {MIN_PROTECTED_RETENTION_PCT}%."
+                    )
+
+        min_clip_single_ret = 100.0
+        if protected_clip_manifolds:
+            for c_idx, cmf in enumerate(protected_clip_manifolds):
+                ov_orig = float((result.original_manifold ^ cmf).volume())
+                if ov_orig <= 1e-6:
+                    continue
+                best_single = max(
+                    (float((mc ^ cmf).volume()) / ov_orig * 100.0 for mc in module_cad_cores),
+                    default=0.0,
+                )
+                min_clip_single_ret = min(min_clip_single_ret, best_single)
+                if best_single < MIN_PROTECTED_RETENTION_PCT:
+                    reasm_failures.append(
+                        f"Protected clip {c_idx} fragmented/lost across split: best single-module core retention={best_single:.3f}% < {MIN_PROTECTED_RETENTION_PCT}%."
+                    )
+
+        if reasm_failures:
+            raise GeometryGateError("CAD-frame split reassembly gate failed: " + "; ".join(reasm_failures))
+
+        reassembly_audit = {
+            "reassembly_passed": True,
+            "symmetric_diff_mm3": sym_diff_cad,
+            "max_pairwise_overlap_mm3": max_mod_ov,
+            "min_protected_box_single_module_retention_pct": round(min_box_single_ret, 6),
+            "min_protected_clip_single_module_retention_pct": round(min_clip_single_ret, 6),
+            "failures": [],
+        }
+        manifest_data = {
+            "run_id": run_id,
+            "engine": "NonDestructiveBoolean (manifold3d)",
+            "mechanical_joints_modeled": False,
+            "mechanical_joints_note": "Split modules represent planar boolean partitions with inverse CAD transforms only; snap/alignment joints are not modeled.",
+            "ace_slot_mapping": ace_slot_mapping,
+            "reassembly_audit": reassembly_audit,
+            "modules": modules_rep,
+        }
+        (stage_dir / "studio_nondestructive_manifest.json").write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
+
+        # Atomic publish ONLY after every gate & manifest write succeeds!
+        shutil.move(str(stage_dir), str(publish_dir))
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+
+    published_paths = []
+    for mrep in modules_rep:
+        pub_file = publish_dir / str(mrep["filename"])
+        mrep["threemf_path"] = str(pub_file)
+        published_paths.append(str(pub_file))
+    manifest_pub = publish_dir / "studio_nondestructive_manifest.json"
 
     return {
+        "run_id": run_id,
+        "run_dir": str(publish_dir),
+        "manifest_path": str(manifest_pub),
         "engine": "NonDestructiveBoolean (manifold3d)",
+        "mechanical_joints_modeled": False,
         "module_count": len(modules_rep),
         "all_modules_fit_kobra3": bool(modules_rep) and all(m["fits_kobra3"] for m in modules_rep),
         "ace_slot_mapping": ace_slot_mapping,
-        "exported_paths": exported_paths,
+        "reassembly_audit": reassembly_audit,
+        "exported_paths": published_paths,
         "modules": modules_rep,
     }
+
+
+def _reload_reconstruct_cad_module(threemf_path: Path, bed_to_cad_3x4: list[list[float]]) -> dict[str, m3d.Manifold]:
+    """Reload transformed bed-frame parts from a staged 3MF and transform back to original CAD coordinates."""
+    ns = {"m": "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"}
+    with zipfile.ZipFile(threemf_path, "r") as zf:
+        root = ET.fromstring(zf.read("3D/3dmodel.model"))
+    obj_map = {o.attrib["id"]: o for o in root.findall("./m:resources/m:object", ns) if "id" in o.attrib}
+    union_cad_parts: list[m3d.Manifold] = []
+    core_cad_parts: list[m3d.Manifold] = []
+    for item in root.findall("./m:build/m:item", ns):
+        oid = item.attrib["objectid"]
+        m_item = _parse_3mf_affine_4x4(item.attrib.get("transform"))
+        robj = obj_map[oid]
+        comp_parent = robj.find("m:components", ns)
+        leaves: list[tuple[str, ET.Element, np.ndarray]] = []
+        if comp_parent is not None:
+            for comp in comp_parent.findall("m:component", ns):
+                co = obj_map[comp.attrib["objectid"]]
+                leaves.append((co.attrib.get("name", ""), co.find("m:mesh", ns), _parse_3mf_affine_4x4(comp.attrib.get("transform")) @ m_item))  # type: ignore[arg-type]
+        else:
+            leaves.append((robj.attrib.get("name", ""), robj.find("m:mesh", ns), m_item))  # type: ignore[arg-type]
+        for pname, me, m_tot in leaves:
+            vs = np.array([[float(v.attrib["x"]), float(v.attrib["y"]), float(v.attrib["z"])] for v in me.findall("./m:vertices/m:vertex", ns)], dtype=np.float64)
+            fs = np.array([[int(t.attrib["v1"]), int(t.attrib["v2"]), int(t.attrib["v3"])] for t in me.findall("./m:triangles/m:triangle", ns)], dtype=np.int64)
+            vs_tx = vs @ m_tot[:3, :3] + m_tot[3, :3]
+            mf_cad = trimesh_to_manifold(trimesh.Trimesh(vertices=vs_tx, faces=fs, process=False), allow_repair=False).transform(bed_to_cad_3x4)
+            union_cad_parts.append(mf_cad)
+            if pname.startswith("StructuralCore"):
+                core_cad_parts.append(mf_cad)
+    union_cad = m3d.Manifold.batch_boolean(union_cad_parts, m3d.OpType.Add) if len(union_cad_parts) > 1 else union_cad_parts[0]
+    core_cad = (m3d.Manifold.batch_boolean(core_cad_parts, m3d.OpType.Add) if len(core_cad_parts) > 1 else core_cad_parts[0]) if core_cad_parts else m3d.Manifold()
+    return {"union_cad": union_cad, "core_cad": core_cad}
 
 
 def split_nondestructive_module_to_bed(

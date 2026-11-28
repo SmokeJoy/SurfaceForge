@@ -71,6 +71,8 @@ class MainWindow(QMainWindow):
         self._engine_worker: EngineRunWorker | None = None
         self._slicer_worker: OfflineSlicerWorker | None = None
         self._last_exported_3mfs: list[str] = []
+        self._last_module_layouts: list[dict] = []
+        self._last_preview_3mfs: list[str] = []
         self._undo_stack: list[dict] = []
         self._redo_stack: list[dict] = []
         self._suppress_history = False
@@ -550,12 +552,15 @@ class MainWindow(QMainWindow):
     def _on_run_engine(self) -> None:
         self._push_undo_snapshot()
         self._last_exported_3mfs = []
+        self._last_module_layouts = []
+        self._last_preview_3mfs = []
         self._set_busy(True)
         self.progress.setValue(0)
         self._engine_worker = EngineRunWorker(self.project)
         self._engine_worker.progress.connect(self._on_worker_progress)
         self._engine_worker.finished_ok.connect(self._on_engine_finished)
         self._engine_worker.failed.connect(self._on_worker_error)
+        self._engine_worker.cancelled.connect(self._on_worker_cancelled)
         self._engine_worker.start()
 
     def _on_slice_offline(self) -> None:
@@ -563,22 +568,35 @@ class MainWindow(QMainWindow):
             p, _ = QFileDialog.getOpenFileName(self, "Seleziona 3MF da sliciare offline", str(ROOT / "evidence"), "3MF (*.3mf)")
             if not p:
                 return
-            target_3mf = Path(p)
+            targets: list[tuple[Path, dict | None]] = [(Path(p), None)]
         else:
-            target_3mf = Path(self._last_exported_3mfs[0])
+            targets = [
+                (Path(p), self._last_module_layouts[i] if i < len(self._last_module_layouts) else None)
+                for i, p in enumerate(self._last_exported_3mfs)
+            ]
         self._sync_project_from_ui()
         self._set_busy(True)
         self.progress.setValue(0)
-        self._slicer_worker = OfflineSlicerWorker(target_3mf, self.project)
+        self._slicer_worker = OfflineSlicerWorker(targets, self.project)
         self._slicer_worker.progress.connect(self._on_worker_progress)
         self._slicer_worker.finished_ok.connect(self._on_slicer_finished)
         self._slicer_worker.failed.connect(self._on_worker_error)
+        self._slicer_worker.cancelled.connect(self._on_worker_cancelled)
         self._slicer_worker.start()
 
     def _on_cancel(self) -> None:
         if self._engine_worker and self._engine_worker.isRunning():
             self._engine_worker.cancel()
+        if self._slicer_worker and self._slicer_worker.isRunning():
+            self._slicer_worker.cancel()
         self.statusBar().showMessage("Annullamento richiesto...")
+
+    def _on_worker_cancelled(self) -> None:
+        self._set_busy(False)
+        self._last_exported_3mfs = []
+        self._last_module_layouts = []
+        self.progress.setValue(0)
+        self.statusBar().showMessage("Operazione annullata dall'utente.")
 
     def _on_worker_progress(self, val: int, msg: str) -> None:
         self.progress.setValue(val)
@@ -586,11 +604,7 @@ class MainWindow(QMainWindow):
 
     def _on_engine_finished(self, res: dict) -> None:
         self._set_busy(False)
-        self._last_exported_3mfs = list(res["exported_3mf"])
-        self.project.last_metrics = res["metrics"]
-        self.project.last_collision_audit = res.get("collision_audit", {})
-        self.project.last_thickness_audit = res.get("thickness_audit", {})
-        self._write_autosave()
+        is_functional = bool(res.get("is_functional_printable", False))
 
         self.lbl_orig_img.setPixmap(_np_to_pixmap(res["target_srgb"]))
         self.lbl_sim_img.setPixmap(_np_to_pixmap(res["simulated_srgb"]))
@@ -602,6 +616,31 @@ class MainWindow(QMainWindow):
             info_text=f"Studio v{STUDIO_VERSION} ({res['engine_used']}) | ΔE2000={res['metrics']['mean_delta_e_2000']:.2f} | SSIM={res['metrics']['ssim']:.3f}",
         )
         self.viewport3d.set_material_layers(res.get("material_layers", {}), protected_points=res.get("protected_pts"))
+
+        if not is_functional:
+            self._last_exported_3mfs = []
+            self._last_module_layouts = []
+            self._last_preview_3mfs = list(res.get("exported_3mf", []))
+            rep_txt = (
+                f"=== ANTEPRIMA OTTICA NON-FUNZIONALE (NON VALIDATA / NON STAMPABILE) ===\n"
+                f"Engine: {res['engine_used']} ({res['elapsed_s']} s)\n"
+                f"AVVISO: Le clip posteriori e gli spessori strutturali NON sono preservati.\n"
+                f"Collisioni & Conservazione Volume:\n{json.dumps(res.get('collision_audit', {}), indent=2)}\n\n"
+                f"Metriche Ottiche (simulated):\n{json.dumps(res['metrics'], indent=2)}\n\n"
+                f"3MF Anteprima Non-Funzionale:\n" + "\n".join(self._last_preview_3mfs)
+            )
+            self.txt_report.setPlainText(rep_txt)
+            self.statusBar().showMessage("Anteprima non-funzionale completata (NON validata per stampa funzionale).")
+            return
+
+        self._last_exported_3mfs = list(res["exported_3mf"])
+        self._last_module_layouts = list(res.get("split_summary", {}).get("modules", []))
+        self._last_preview_3mfs = []
+        self.project.last_metrics = res["metrics"]
+        self.project.last_collision_audit = res.get("collision_audit", {})
+        self.project.last_thickness_audit = res.get("thickness_audit", {})
+        self._write_autosave()
+
         rep_txt = (
             f"=== REPORT VERIFICA FUNZIONALE ({res['elapsed_s']} s | {res['engine_used']}) ===\n"
             f"Collisioni & Conservazione Volume:\n{json.dumps(res.get('collision_audit', {}), indent=2)}\n\n"
@@ -621,12 +660,13 @@ class MainWindow(QMainWindow):
         self.txt_report.setPlainText(
             prev + "\n\n=== SLICING OFFLINE ANYCUBIC ===\n" + json.dumps(res, indent=2)
         )
-        LOGGER.info("Slicing offline OK: %s (%sg)", res.get("time_normal"), res.get("total_slicer_filament_g"))
-        self.statusBar().showMessage(f"Slicing offline OK: {res.get('time_normal')} | {res.get('total_slicer_filament_g')} g")
+        LOGGER.info("Slicing offline OK (%d mod): %s (%sg)", int(res.get("module_count", 1)), res.get("time_normal"), res.get("total_slicer_filament_g"))
+        self.statusBar().showMessage(f"Slicing offline OK ({int(res.get('module_count', 1))} mod): {res.get('time_normal')} | {res.get('total_slicer_filament_g')} g")
 
     def _on_worker_error(self, msg: str) -> None:
         self._set_busy(False)
         self._last_exported_3mfs = []
+        self._last_module_layouts = []
         self.progress.setValue(0)
         LOGGER.error("Errore worker: %s", msg)
         if os.environ.get("SURFACEFORGE_NO_DIALOGS") != "1":

@@ -117,7 +117,7 @@ def export_multimaterial_3mf(
         + "    </object>\n"
         + "  </resources>\n"
         + "  <build>\n"
-        + f'    <item objectid="{assembly_id}" transform="1 0 0 0 1 0 0 0 1 {shift_x:.6f} {shift_y:.6f} 0"/>\n'
+        + f'    <item objectid="{assembly_id}" transform="1 0 0 0 1 0 0 0 1 {shift_x:.8f} {shift_y:.8f} 0"/>\n'
         + "  </build>\n"
         + "</model>\n"
     )

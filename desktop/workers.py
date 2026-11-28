@@ -8,6 +8,9 @@ from pathlib import Path
 import shutil
 import tempfile
 import time
+import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 import numpy as np
 from PIL import Image
 from PySide6.QtCore import QThread, Signal
@@ -25,6 +28,7 @@ from engine.geometry.nondestructive_engine import (
     apply_nondestructive_surface_painting,
     split_nondestructive_assembly_to_bed,
     trimesh_to_manifold,
+    validate_ace_physical_slots,
 )
 from engine.geometry.wavy_fixture import WavySurfaceSpec
 from engine.optics.beer_lambert import Filament
@@ -195,6 +199,7 @@ class EngineRunWorker(QThread):
     progress = Signal(int, str)
     finished_ok = Signal(dict)
     failed = Signal(str)
+    cancelled = Signal()
 
     def __init__(self, project: StudioProject) -> None:
         super().__init__()
@@ -207,13 +212,23 @@ class EngineRunWorker(QThread):
     def run(self) -> None:
         try:
             t0 = time.perf_counter()
+            if self._cancelled:
+                self.cancelled.emit()
+                return
             self.progress.emit(8, "Inizializzazione filamenti e preset qualità...")
+            raw_fils = self.project.filaments[:8]
             filaments = [
                 Filament(f.name, tuple(int(c) for c in f.rgb), td_mm=float(f.td_mm))
-                for f in self.project.filaments[:8]
+                for f in raw_fils
             ]
             if not filaments:
                 raise ValueError("Selezionare almeno 1 filamento.")
+
+            phys_slots = (
+                validate_ace_physical_slots([int(f.slot) for f in raw_fils])
+                if getattr(self.project, "preserve_physical_ace_slots", True)
+                else list(range(1, len(filaments) + 1))
+            )
 
             preset = get_quality_preset(self.project.quality_preset or "BALANCED")
             model_p = Path(self.project.model_path)
@@ -229,9 +244,6 @@ class EngineRunWorker(QThread):
             if not out_dir.is_absolute():
                 out_dir = Path(__file__).resolve().parent.parent / out_dir
             out_dir.mkdir(parents=True, exist_ok=True)
-            # Clear prior Studio exports before running so stale files can never be reused on failure
-            for old_f in out_dir.glob("studio_nondestructive_*.3mf"):
-                old_f.unlink(missing_ok=True)
 
             # Fail-closed Non-Destructive Engine path (default & required for functional parts)
             if self.project.use_nondestructive_engine:
@@ -242,6 +254,10 @@ class EngineRunWorker(QThread):
 
                 orig_mesh = trimesh.load(model_p, force="mesh")
                 orig_mf = trimesh_to_manifold(orig_mesh, allow_repair=True)
+
+                if self._cancelled:
+                    self.cancelled.emit()
+                    return
 
                 self.progress.emit(28, "Analisi spessori locali & zone protette (Motore Non-Distruttivo)...")
                 nx = 84
@@ -281,6 +297,7 @@ class EngineRunWorker(QThread):
                 )
 
                 if self._cancelled:
+                    self.cancelled.emit()
                     return
 
                 # Block export strictly if any geometry/overlap/wall gate failed
@@ -289,12 +306,7 @@ class EngineRunWorker(QThread):
                         "Gate geometrico P0 FALLITO (export 3MF bloccato): " + "; ".join(nd_res.gate_failures)
                     )
 
-                self.progress.emit(78, "Verifica piatto Kobra 3, splitting & roundtrip 3MF...")
-                phys_slots = (
-                    [int(f.slot) for f in self.project.filaments[:8]]
-                    if getattr(self.project, "preserve_physical_ace_slots", True)
-                    else list(range(1, len(filaments) + 1))
-                )
+                self.progress.emit(78, "Verifica piatto Kobra 3, splitting atomico & roundtrip 3MF...")
                 split_info = split_nondestructive_assembly_to_bed(
                     nd_res,
                     filaments,
@@ -319,6 +331,10 @@ class EngineRunWorker(QThread):
                 if len(prot_pts) > 0:
                     z_thresh = float(np.percentile(prot_pts[:, 2], 22))
                     prot_pts = prot_pts[prot_pts[:, 2] <= z_thresh]
+
+                if self._cancelled:
+                    self.cancelled.emit()
+                    return
 
                 self.progress.emit(100, "Completato (Motore Non-Distruttivo)!")
                 self.finished_ok.emit({
@@ -361,6 +377,7 @@ class EngineRunWorker(QThread):
                 valid_nodes = np.ones((spec.ny, spec.nx), dtype=bool)
 
             if self._cancelled:
+                self.cancelled.emit()
                 return
 
             self.progress.emit(45, "Proiezione immagine e calcolo LUT ottica...")
@@ -397,46 +414,63 @@ class EngineRunWorker(QThread):
                 plans, split_info = find_optimal_split_lines(v_cells, xs_vec, ys_vec, brim_mm=5.0, prime_tower_mm=(35.0, 35.0))
                 tile_ranges = [(p.module_id, p.y_idx_range, p.z_idx_range) for p in plans]
 
-            exported_paths: list[str] = []
             normals = compute_surface_normals(xp_g, yp_g, z_top_g)
             nz_nodal = np.clip(normals[..., 2], 0.40, 1.0)
             nz_cell = 0.25 * (nz_nodal[:-1, :-1] + nz_nodal[:-1, 1:] + nz_nodal[1:, :-1] + nz_nodal[1:, 1:])
             b_cell = gamut.base_idx[state_cell]
             t_cell = gamut.top_idx[state_cell]
             mm_cell = gamut.top_mm[state_cell]
-            last_parts = []
-            for mid, (i0, i1), (j0, j1) in tile_ranges:
-                ni1, nj1 = min(i1 + 1, spec.nx), min(j1 + 1, spec.ny)
-                xg_s, yg_s, zt_s, zb_s = xp_g[j0:nj1, i0:ni1], yp_g[j0:nj1, i0:ni1], z_top_g[j0:nj1, i0:ni1], z_bot_g[j0:nj1, i0:ni1]
-                vc_s = v_cells[j0 : nj1 - 1, i0 : ni1 - 1]
-                if not np.any(vc_s):
-                    continue
-                sc_t, sc_b, sc_mm, nz_s = t_cell[j0 : nj1 - 1, i0 : ni1 - 1], b_cell[j0 : nj1 - 1, i0 : ni1 - 1], mm_cell[j0 : nj1 - 1, i0 : ni1 - 1], nz_cell[j0 : nj1 - 1, i0 : ni1 - 1]
-                max_shell_tz = max(float(min(4 * lh / 0.40, float(np.min(zt_s - zb_s)) - 1.0)), lh + 0.16)
-                z_base_top = zt_s - max_shell_tz
-                parts = [("Core_Structural", _build_cell_mask_solid(xg_s, yg_s, z_base_top, zb_s, vc_s), MaterialSpec(filaments[0].name, filaments[0].rgb, 1))]
-                surf_fil = np.where(sc_t >= 0, sc_t, sc_b)
-                tz_surf = np.where(sc_t >= 0, np.clip(sc_mm / nz_s, lh, max_shell_tz - 0.16), max_shell_tz)
-                for f_idx, fil in enumerate(filaments):
-                    sm = vc_s & (surf_fil == f_idx)
-                    if np.any(sm):
-                        tz_n = np.minimum(_cell_thickness_to_nodal(tz_surf, sm, lh), max_shell_tz)
-                        m_s = _build_cell_mask_solid(xg_s, yg_s, zt_s, zt_s - tz_n, sm)
-                        if len(m_s.vertices) > 0:
-                            parts.append((f"Surface_F{f_idx}", m_s, MaterialSpec(fil.name, fil.rgb, f_idx + 1)))
-                out_3mf = out_dir / f"studio_export_mod_{mid}.3mf"
-                span_x = float(xg_s.max() - xg_s.min())
-                export_multimaterial_3mf(parts, out_3mf, bed_center_xy=(min(127.5, 10.0 + 0.5 * span_x), 127.5))
-                validate_3mf_archive(out_3mf)
-                exported_paths.append(str(out_3mf))
-                last_parts = parts
 
+            prev_run_id = uuid.uuid4().hex[:10]
+            prev_stage = out_dir / f".staging_preview_{prev_run_id}"
+            prev_pub = out_dir / f"preview_{prev_run_id}"
+            prev_stage.mkdir(parents=True, exist_ok=True)
+            staged_prev_names: list[str] = []
+            last_parts = []
+            try:
+                for mid, (i0, i1), (j0, j1) in tile_ranges:
+                    ni1, nj1 = min(i1 + 1, spec.nx), min(j1 + 1, spec.ny)
+                    xg_s, yg_s, zt_s, zb_s = xp_g[j0:nj1, i0:ni1], yp_g[j0:nj1, i0:ni1], z_top_g[j0:nj1, i0:ni1], z_bot_g[j0:nj1, i0:ni1]
+                    vc_s = v_cells[j0 : nj1 - 1, i0 : ni1 - 1]
+                    if not np.any(vc_s):
+                        continue
+                    sc_t, sc_b, sc_mm, nz_s = t_cell[j0 : nj1 - 1, i0 : ni1 - 1], b_cell[j0 : nj1 - 1, i0 : ni1 - 1], mm_cell[j0 : nj1 - 1, i0 : ni1 - 1], nz_cell[j0 : nj1 - 1, i0 : ni1 - 1]
+                    max_shell_tz = max(float(min(4 * lh / 0.40, float(np.min(zt_s - zb_s)) - 1.0)), lh + 0.16)
+                    z_base_top = zt_s - max_shell_tz
+                    parts = [("Core_Structural", _build_cell_mask_solid(xg_s, yg_s, z_base_top, zb_s, vc_s), MaterialSpec(filaments[0].name, filaments[0].rgb, int(phys_slots[0])))]
+                    surf_fil = np.where(sc_t >= 0, sc_t, sc_b)
+                    tz_surf = np.where(sc_t >= 0, np.clip(sc_mm / nz_s, lh, max_shell_tz - 0.16), max_shell_tz)
+                    for f_idx, fil in enumerate(filaments):
+                        sm = vc_s & (surf_fil == f_idx)
+                        if np.any(sm):
+                            tz_n = np.minimum(_cell_thickness_to_nodal(tz_surf, sm, lh), max_shell_tz)
+                            m_s = _build_cell_mask_solid(xg_s, yg_s, zt_s, zt_s - tz_n, sm)
+                            if len(m_s.vertices) > 0:
+                                parts.append((f"Surface_F{f_idx}", m_s, MaterialSpec(fil.name, fil.rgb, int(phys_slots[f_idx]))))
+                    fname = f"studio_preview_mod_{mid}.3mf"
+                    out_3mf = prev_stage / fname
+                    span_x = float(xg_s.max() - xg_s.min())
+                    export_multimaterial_3mf(parts, out_3mf, bed_center_xy=(min(127.5, 10.0 + 0.5 * span_x), 127.5))
+                    validate_3mf_archive(out_3mf)
+                    staged_prev_names.append(fname)
+                    last_parts = parts
+
+                if self._cancelled:
+                    shutil.rmtree(prev_stage, ignore_errors=True)
+                    self.cancelled.emit()
+                    return
+                shutil.move(str(prev_stage), str(prev_pub))
+            except Exception:
+                shutil.rmtree(prev_stage, ignore_errors=True)
+                raise
+
+            exported_paths = [str(prev_pub / fn) for fn in staged_prev_names]
             metrics = evaluate_image_metrics(target_nodal, sim_nodal, blur_sigma_px=1.5)
             pts_3d = np.stack([xp_g[valid_nodes], yp_g[valid_nodes], z_top_g[valid_nodes]], axis=-1)
             cols_3d = sim_nodal[valid_nodes]
             nrms_3d = normals[valid_nodes]
             _, _, _, layers = _sample_parts_for_viewport(last_parts) if last_parts else (None, None, None, {})
-            self.progress.emit(100, "Completato!")
+            self.progress.emit(100, "Anteprima ottica non-funzionale completata.")
             self.finished_ok.emit({
                 "elapsed_s": round(time.perf_counter() - t0, 2),
                 "engine_used": "conformal_grid_non_functional_preview",
@@ -458,44 +492,129 @@ class EngineRunWorker(QThread):
             self.failed.emit(str(exc))
 
 
+def _infer_verified_tower_xy_from_3mf(threemf_path: Path) -> tuple[float, float]:
+    """Compute a verified collision-free prime-tower origin from the actual bed-space geometry inside a 3MF."""
+    ns = {"m": "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"}
+    with zipfile.ZipFile(threemf_path, "r") as zf:
+        root = ET.fromstring(zf.read("3D/3dmodel.model"))
+    pts_list: list[np.ndarray] = []
+    zs_list: list[np.ndarray] = []
+    tx, ty = 0.0, 0.0
+    item = root.find("./m:build/m:item", ns)
+    if item is not None and "transform" in item.attrib:
+        vals = [float(x) for x in item.attrib["transform"].split()]
+        if len(vals) == 12:
+            tx, ty = vals[9], vals[10]
+    for v in root.findall(".//m:vertex", ns):
+        pts_list.append([float(v.attrib["x"]) + tx, float(v.attrib["y"]) + ty])
+        zs_list.append(float(v.attrib["z"]))
+    if not pts_list:
+        raise GeometryGateError(f"3MF {threemf_path.name} has zero vertices for prime tower inference.")
+    pts = np.asarray(pts_list, dtype=np.float64)
+    z_span = float(max(zs_list) - min(zs_list))
+    from scipy.spatial import ConvexHull
+    from engine.printability.plate_splitter import _find_prime_tower_slot
+    hull = ConvexHull(pts)
+    slot = _find_prime_tower_slot(pts[hull.vertices], brim_mm=5.0, prime_tower_mm=(35.0, 35.0))
+    if slot is None:
+        fit = evaluate_plate_fit(pts, z_height_mm=z_span, brim_mm=5.0, prime_tower_mm=(35.0, 35.0))
+        if not fit.fits or fit.prime_tower_origin_xy_mm is None:
+            raise GeometryGateError(f"Cannot infer collision-free prime tower for {threemf_path.name}: {fit.reason}")
+        return float(fit.prime_tower_origin_xy_mm[0]), float(fit.prime_tower_origin_xy_mm[1])
+    return float(slot[0]), float(slot[1])
+
+
 class OfflineSlicerWorker(QThread):
-    """Run AnycubicSlicerNext offline 8-slot slicing without dispatching any print job."""
+    """Run AnycubicSlicerNext offline 8-slot batch slicing across all modules without dispatching any print job."""
 
     progress = Signal(int, str)
     finished_ok = Signal(dict)
     failed = Signal(str)
+    cancelled = Signal()
 
-    def __init__(self, threemf_path: Path, project: StudioProject) -> None:
+    def __init__(
+        self,
+        threemf_targets: Path | list[Path | tuple[Path, dict | None]],
+        project: StudioProject,
+    ) -> None:
         super().__init__()
-        self.threemf_path = threemf_path
+        if isinstance(threemf_targets, (str, Path)):
+            self.targets: list[tuple[Path, dict | None]] = [(Path(threemf_targets), None)]
+        else:
+            self.targets = [
+                (Path(t[0]), t[1]) if isinstance(t, tuple) else (Path(t), None)
+                for t in threemf_targets
+            ]
         self.project = project
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
 
     def run(self) -> None:
-        work = Path(tempfile.mkdtemp(prefix="sf_studio_slice_"))
+        work_root = Path(tempfile.mkdtemp(prefix="sf_studio_slice_"))
         try:
-            self.progress.emit(20, f"Slicing offline di {self.threemf_path.name} in AnycubicSlicerNext...")
-            n_col = min(8, max(2, len(self.project.filaments)))
-            ok, gcode, err = slice_with_versioned_profile(
-                self.threemf_path,
-                nozzle_mm=float(self.project.nozzle_mm),
-                layer_height_mm=float(self.project.layer_height_mm),
-                n_active_colors=n_col,
-                sparse_infill_density=self.project.infill_density,
-                enable_support=1,
-                wipe_tower_xy=(175.0, 185.0),
-                arrange=0,
-                work_dir=work,
-            )
-            if not ok or gcode is None:
-                self.failed.emit(f"Slicing fallito: {err}")
-                return
-            self.progress.emit(85, "Analisi G-code (tempi, grammi, T0..T7)...")
-            bd = analyze_gcode_breakdown(gcode)
-            bd["threemf"] = str(self.threemf_path)
-            bd["offline_only_note"] = "Slicing locale offline completato; nessuna stampa fisica avviata."
-            self.progress.emit(100, "Slicing offline completato!")
-            self.finished_ok.emit(bd)
+            if not self.targets:
+                raise ValueError("Nessun file .3mf selezionato per lo slicing offline.")
+            configured_slots = validate_ace_physical_slots([int(f.slot) for f in self.project.filaments[:8]])
+            bay_capacity = max(configured_slots)
+            mod_reports: list[dict[str, object]] = []
+
+            for idx, (t_path, mod_meta) in enumerate(self.targets):
+                if self._cancelled:
+                    self.cancelled.emit()
+                    return
+                pct = int(15 + (75 * idx) / max(1, len(self.targets)))
+                self.progress.emit(pct, f"Slicing offline ({idx + 1}/{len(self.targets)}): {t_path.name}...")
+
+                if mod_meta and "wipe_tower_xy" in mod_meta and mod_meta["wipe_tower_xy"] is not None:
+                    wt_raw = mod_meta["wipe_tower_xy"]
+                    wt_xy = (float(wt_raw[0]), float(wt_raw[1]))
+                else:
+                    wt_xy = _infer_verified_tower_xy_from_3mf(t_path)
+
+                mod_work = work_root / f"mod_{idx + 1}"
+                mod_work.mkdir(parents=True, exist_ok=True)
+                ok, gcode, info = slice_with_versioned_profile(
+                    t_path,
+                    nozzle_mm=float(self.project.nozzle_mm),
+                    layer_height_mm=float(self.project.layer_height_mm),
+                    n_active_colors=len(configured_slots),
+                    physical_slots=configured_slots,
+                    bay_capacity=bay_capacity,
+                    sparse_infill_density=self.project.infill_density,
+                    enable_support=1,
+                    wipe_tower_xy=wt_xy,
+                    arrange=0,
+                    work_dir=mod_work,
+                )
+                if not ok or gcode is None:
+                    self.failed.emit(f"Slicing fallito su {t_path.name}: {info}")
+                    return
+
+                bd = analyze_gcode_breakdown(gcode)
+                bd["module_index"] = idx + 1
+                bd["threemf"] = str(t_path)
+                bd["wipe_tower_xy"] = list(wt_xy)
+                bd["active_color_count"] = info.get("active_color_count")
+                bd["used_physical_slots"] = info.get("used_physical_slots")
+                bd["loaded_bay_count"] = info.get("loaded_bay_count")
+                bd["offline_only_note"] = "Slicing locale offline completato; nessuna stampa fisica avviata."
+                mod_reports.append(bd)
+
+            self.progress.emit(100, f"Slicing offline completato ({len(mod_reports)} moduli)!")
+            total_g = round(sum(float(m.get("total_slicer_filament_g", 0.0)) for m in mod_reports), 2)
+            total_swaps = sum(int(m.get("tool_changes", 0)) for m in mod_reports)
+            self.finished_ok.emit({
+                "module_count": len(mod_reports),
+                "modules": mod_reports,
+                "threemf": mod_reports[0]["threemf"],
+                "time_normal": mod_reports[0].get("time_normal"),
+                "total_slicer_filament_g": total_g,
+                "tool_changes": total_swaps,
+                "offline_only_note": "Slicing locale offline completato su tutti i moduli; nessuna stampa fisica avviata.",
+            })
         except Exception as exc:
             self.failed.emit(str(exc))
         finally:
-            shutil.rmtree(work, ignore_errors=True)
+            shutil.rmtree(work_root, ignore_errors=True)
