@@ -190,6 +190,13 @@ def slice_with_versioned_profile(
                 raise ValueError(f"Invalid or duplicate ACE physical slot: {s!r}")
             seen.add(s)
             validated_phys.append(s)
+        if used_slots:
+            unexpected_slots = sorted(set(used_slots) - set(validated_phys))
+            if unexpected_slots:
+                raise ValueError(
+                    f"3MF {Path(threemf_path).name} uses ACE slots {used_slots} outside configured physical_slots "
+                    f"{validated_phys} (unconfigured: {unexpected_slots})."
+                )
 
     active_color_count = len(used_slots) if used_slots else int(n_active_colors)
     max_slot = max([*(used_slots or [1]), *(validated_phys or [1]), int(n_active_colors), int(bay_capacity or 1)])
@@ -250,6 +257,7 @@ def slice_with_versioned_profile(
             "log_tail": log[-600:],
             "active_color_count": active_color_count,
             "used_physical_slots": used_slots,
+            "configured_physical_slots": list(validated_phys),
             "loaded_bay_count": loaded_bay_count,
             "wipe_tower_xy": list(wipe_tower_xy),
         }
@@ -258,8 +266,69 @@ def slice_with_versioned_profile(
         "gcode": str(gcodes[0]),
         "active_color_count": active_color_count,
         "used_physical_slots": used_slots,
+        "configured_physical_slots": list(validated_phys),
         "loaded_bay_count": loaded_bay_count,
         "wipe_tower_xy": list(wipe_tower_xy),
+    }
+
+
+def verify_gcode_model_slots(
+    gcode_breakdown: dict[str, object],
+    expected_3mf_slots: list[int],
+    configured_physical_slots: list[int],
+) -> dict[str, object]:
+    """Verify actual G-code model extrusion tool moves (T0..T7, excluding purge/prime/support)
+    against both 3MF extruder slots and configured ACE Pro physical slots (1..8).
+    """
+    active_tools_raw = list(gcode_breakdown.get("active_tools") or [])
+    actual_slots: list[int] = []
+    invalid_tools: list[str] = []
+    for tool_name in active_tools_raw:
+        s = str(tool_name).strip().upper()
+        if s.startswith("T") and s[1:].isdigit():
+            slot = int(s[1:]) + 1
+            if 1 <= slot <= 8:
+                actual_slots.append(slot)
+                continue
+        invalid_tools.append(str(tool_name))
+    actual_slots = sorted(set(actual_slots))
+
+    exp_set = sorted(set(int(s) for s in expected_3mf_slots))
+    cfg_set = sorted(set(int(s) for s in configured_physical_slots))
+
+    unexpected_vs_configured = sorted(set(actual_slots) - set(cfg_set))
+    unexpected_vs_3mf = sorted(set(actual_slots) - set(exp_set)) if exp_set else []
+    missing_vs_3mf = sorted(set(exp_set) - set(actual_slots)) if exp_set else []
+    no_model_extrusion_detected = len(actual_slots) == 0
+
+    errors: list[str] = []
+    if invalid_tools:
+        errors.append(f"tool G-code non validi: {invalid_tools}")
+    if no_model_extrusion_detected:
+        errors.append("nessuna estrusione modello (esclusi prime tower/support/purge) rilevata nel G-code")
+    if unexpected_vs_configured:
+        errors.append(
+            f"slot estrusi nel G-code modello fuori dai bay configurati {cfg_set}: {unexpected_vs_configured}"
+        )
+    if unexpected_vs_3mf:
+        errors.append(
+            f"slot estrusi nel G-code modello non dichiarati nel 3MF {exp_set}: {unexpected_vs_3mf}"
+        )
+    if missing_vs_3mf:
+        errors.append(
+            f"slot attesi dal 3MF {exp_set} mancanti dalle estrusioni modello G-code: {missing_vs_3mf}"
+        )
+
+    return {
+        "passed": len(errors) == 0,
+        "configured_physical_slots": cfg_set,
+        "expected_3mf_slots": exp_set,
+        "actual_model_extruded_slots": actual_slots,
+        "unexpected_vs_configured": unexpected_vs_configured,
+        "unexpected_vs_3mf": unexpected_vs_3mf,
+        "missing_vs_3mf": missing_vs_3mf,
+        "no_model_extrusion_detected": no_model_extrusion_detected,
+        "errors": errors,
     }
 
 

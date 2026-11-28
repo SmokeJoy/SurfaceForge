@@ -112,14 +112,22 @@ def verify_gcode_spatial(gcode_path: Path, x_bands_mm: list[tuple[float, float]]
                     z_current = round(float(s.split(":", 1)[1].strip()), 3)
                 except ValueError:
                     pass
-            elif s.startswith(";FLUSH_START"):
+            elif s.startswith(";FLUSH_START") or s.startswith("; FLUSH_START"):
                 in_flush = True
-            elif s.startswith(";FLUSH_END") or s.startswith("; CP TOOLCHANGE END"):
+            elif (
+                s.startswith(";FLUSH_END")
+                or s.startswith("; FLUSH_END")
+                or s.startswith("; CP TOOLCHANGE END")
+            ):
                 in_flush = False
             elif s.startswith(";TYPE:"):
                 tname = s.split(":", 1)[1].strip().upper()
                 in_prime_tower = "PRIME TOWER" in tname
-                in_model_feature = any(
+                excluded_type = any(
+                    k in tname
+                    for k in ("PRIME TOWER", "SUPPORT", "SKIRT", "BRIM", "WIPE", "FLUSH", "CUSTOM")
+                )
+                in_model_feature = (not excluded_type) and any(
                     k in tname for k in ("WALL", "INFILL", "SURFACE", "GAP FILL", "BRIDGE")
                 )
                 if "FLUSH" in tname:

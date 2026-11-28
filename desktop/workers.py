@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import time
@@ -40,7 +41,7 @@ from engine.optics.multifilament import (
 )
 from engine.optics.quality_presets import get_quality_preset
 from engine.printability.plate_splitter import evaluate_plate_fit, find_optimal_split_lines
-from engine.slicer.anycubic_profiles import slice_with_versioned_profile
+from engine.slicer.anycubic_profiles import slice_with_versioned_profile, verify_gcode_model_slots
 from prototypes.phase5_print_optimization import analyze_gcode_breakdown
 
 
@@ -225,7 +226,7 @@ class EngineRunWorker(QThread):
                 raise ValueError("Selezionare almeno 1 filamento.")
 
             phys_slots = (
-                validate_ace_physical_slots([int(f.slot) for f in raw_fils])
+                validate_ace_physical_slots([f.slot for f in raw_fils])
                 if getattr(self.project, "preserve_physical_ace_slots", True)
                 else list(range(1, len(filaments) + 1))
             )
@@ -524,6 +525,35 @@ def _infer_verified_tower_xy_from_3mf(threemf_path: Path) -> tuple[float, float]
     return float(slot[0]), float(slot[1])
 
 
+def _parse_slicer_duration_seconds(raw: object) -> int | None:
+    """Parse slicer estimated duration string (e.g. '1d 2h 3m 4s') into seconds, or None if missing/invalid."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text.upper() == "UNKNOWN":
+        return None
+    matches = re.findall(r"(\d+)\s*([dhms])", text.lower())
+    if not matches:
+        return None
+    unit_mult = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    return sum(int(val) * unit_mult[unit] for val, unit in matches)
+
+
+def _format_duration_hms(seconds: int) -> str:
+    """Format non-negative seconds compactly in slicer notation ('2h 06m 10s', '1d 02h 03m 04s', etc.)."""
+    sec = max(0, int(seconds))
+    days, rem = divmod(sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d {hours}h {mins:02d}m {secs:02d}s"
+    if hours > 0:
+        return f"{hours}h {mins:02d}m {secs:02d}s"
+    if mins > 0:
+        return f"{mins}m {secs:02d}s"
+    return f"{secs}s"
+
+
 class OfflineSlicerWorker(QThread):
     """Run AnycubicSlicerNext offline 8-slot batch slicing across all modules without dispatching any print job."""
 
@@ -536,6 +566,7 @@ class OfflineSlicerWorker(QThread):
         self,
         threemf_targets: Path | list[Path | tuple[Path, dict | None]],
         project: StudioProject,
+        source_kind: str = "external_diagnostic_3mf",
     ) -> None:
         super().__init__()
         if isinstance(threemf_targets, (str, Path)):
@@ -545,18 +576,25 @@ class OfflineSlicerWorker(QThread):
                 (Path(t[0]), t[1]) if isinstance(t, tuple) else (Path(t), None)
                 for t in threemf_targets
             ]
+        if source_kind not in {"verified_session_export", "external_diagnostic_3mf"}:
+            raise ValueError(f"Unsupported source_kind={source_kind!r}")
         self.project = project
+        self.source_kind = source_kind
         self._cancelled = False
 
     def cancel(self) -> None:
+        """Request cooperative cancellation (worker checks before/after each step & subprocess)."""
         self._cancelled = True
 
     def run(self) -> None:
         work_root = Path(tempfile.mkdtemp(prefix="sf_studio_slice_"))
         try:
+            if self._cancelled:
+                self.cancelled.emit()
+                return
             if not self.targets:
                 raise ValueError("Nessun file .3mf selezionato per lo slicing offline.")
-            configured_slots = validate_ace_physical_slots([int(f.slot) for f in self.project.filaments[:8]])
+            configured_slots = validate_ace_physical_slots([f.slot for f in self.project.filaments[:8]])
             bay_capacity = max(configured_slots)
             mod_reports: list[dict[str, object]] = []
 
@@ -588,31 +626,89 @@ class OfflineSlicerWorker(QThread):
                     arrange=0,
                     work_dir=mod_work,
                 )
+                if self._cancelled:
+                    self.cancelled.emit()
+                    return
                 if not ok or gcode is None:
                     self.failed.emit(f"Slicing fallito su {t_path.name}: {info}")
                     return
 
                 bd = analyze_gcode_breakdown(gcode)
+                if self._cancelled:
+                    self.cancelled.emit()
+                    return
+
+                expected_slots = list(info.get("used_physical_slots") or [])
+                slot_check = verify_gcode_model_slots(bd, expected_slots, configured_slots)
+                if not slot_check["passed"]:
+                    self.failed.emit(
+                        f"Mismatch slot estrusione modello G-code su {t_path.name}: " + "; ".join(slot_check["errors"])
+                    )
+                    return
+
+                est_sec = _parse_slicer_duration_seconds(bd.get("time_normal"))
+                bd["estimated_time_seconds"] = est_sec
+                bd["estimated_time_status"] = "ESTIMATED_SLICER_OFFLINE" if est_sec is not None else "UNKNOWN"
+                if est_sec is None:
+                    bd["time_normal"] = "UNKNOWN"
+
                 bd["module_index"] = idx + 1
                 bd["threemf"] = str(t_path)
                 bd["wipe_tower_xy"] = list(wt_xy)
                 bd["active_color_count"] = info.get("active_color_count")
-                bd["used_physical_slots"] = info.get("used_physical_slots")
+                bd["used_physical_slots"] = expected_slots
+                bd["configured_physical_slots"] = configured_slots
+                bd["actual_model_extruded_slots"] = slot_check["actual_model_extruded_slots"]
+                bd["slot_verification"] = slot_check
                 bd["loaded_bay_count"] = info.get("loaded_bay_count")
                 bd["offline_only_note"] = "Slicing locale offline completato; nessuna stampa fisica avviata."
                 mod_reports.append(bd)
 
+            if self._cancelled:
+                self.cancelled.emit()
+                return
+
+            per_module_times = [
+                {
+                    "module_index": int(m["module_index"]),
+                    "threemf_name": Path(str(m["threemf"])).name,
+                    "time_normal": m["time_normal"],
+                    "estimated_time_seconds": m["estimated_time_seconds"],
+                    "estimated_time_status": m["estimated_time_status"],
+                }
+                for m in mod_reports
+            ]
+            if all(m["estimated_time_seconds"] is not None for m in mod_reports):
+                total_time_seconds: int | None = sum(int(m["estimated_time_seconds"]) for m in mod_reports)
+                total_time_formatted = _format_duration_hms(total_time_seconds)
+                time_estimate_status = "ESTIMATED_SLICER_OFFLINE"
+            else:
+                total_time_seconds = None
+                total_time_formatted = "UNKNOWN"
+                time_estimate_status = "UNKNOWN"
+
             self.progress.emit(100, f"Slicing offline completato ({len(mod_reports)} moduli)!")
             total_g = round(sum(float(m.get("total_slicer_filament_g", 0.0)) for m in mod_reports), 2)
             total_swaps = sum(int(m.get("tool_changes", 0)) for m in mod_reports)
+            if self._cancelled:
+                self.cancelled.emit()
+                return
             self.finished_ok.emit({
                 "module_count": len(mod_reports),
                 "modules": mod_reports,
                 "threemf": mod_reports[0]["threemf"],
-                "time_normal": mod_reports[0].get("time_normal"),
+                "time_normal": total_time_formatted,
+                "total_time_normal": total_time_formatted,
+                "total_time_seconds": total_time_seconds,
+                "time_estimate_status": time_estimate_status,
+                "time_source_note": "Tempo stimato dallo slicer offline (NON misurato fisicamente)",
+                "per_module_times": per_module_times,
                 "total_slicer_filament_g": total_g,
                 "tool_changes": total_swaps,
-                "offline_only_note": "Slicing locale offline completato su tutti i moduli; nessuna stampa fisica avviata.",
+                "source_kind": self.source_kind,
+                "is_verified_session_export": self.source_kind == "verified_session_export",
+                "cancellation_mode": "cooperative",
+                "offline_only_note": "Slicing locale offline completato su tutti i moduli; nessun G-code inviato alla macchina e nessuna stampa fisica avviata.",
             })
         except Exception as exc:
             self.failed.emit(str(exc))

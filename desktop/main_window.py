@@ -569,15 +569,17 @@ class MainWindow(QMainWindow):
             if not p:
                 return
             targets: list[tuple[Path, dict | None]] = [(Path(p), None)]
+            source_kind = "external_diagnostic_3mf"
         else:
             targets = [
                 (Path(p), self._last_module_layouts[i] if i < len(self._last_module_layouts) else None)
                 for i, p in enumerate(self._last_exported_3mfs)
             ]
+            source_kind = "verified_session_export"
         self._sync_project_from_ui()
         self._set_busy(True)
         self.progress.setValue(0)
-        self._slicer_worker = OfflineSlicerWorker(targets, self.project)
+        self._slicer_worker = OfflineSlicerWorker(targets, self.project, source_kind=source_kind)
         self._slicer_worker.progress.connect(self._on_worker_progress)
         self._slicer_worker.finished_ok.connect(self._on_slicer_finished)
         self._slicer_worker.failed.connect(self._on_worker_error)
@@ -589,14 +591,18 @@ class MainWindow(QMainWindow):
             self._engine_worker.cancel()
         if self._slicer_worker and self._slicer_worker.isRunning():
             self._slicer_worker.cancel()
-        self.statusBar().showMessage("Annullamento richiesto...")
+        self.statusBar().showMessage(
+            "Annullamento cooperativo richiesto (attesa completamento passo/subprocess corrente; nessun successo verrà emesso)..."
+        )
 
     def _on_worker_cancelled(self) -> None:
         self._set_busy(False)
-        self._last_exported_3mfs = []
-        self._last_module_layouts = []
+        from desktop.workers import OfflineSlicerWorker
+        if not isinstance(self.sender(), OfflineSlicerWorker):
+            self._last_exported_3mfs = []
+            self._last_module_layouts = []
         self.progress.setValue(0)
-        self.statusBar().showMessage("Operazione annullata dall'utente.")
+        self.statusBar().showMessage("Operazione annullata cooperativamente dall'utente (nessun risultato emesso).")
 
     def _on_worker_progress(self, val: int, msg: str) -> None:
         self.progress.setValue(val)
@@ -656,12 +662,43 @@ class MainWindow(QMainWindow):
         self._set_busy(False)
         self.project.last_slicer_report = {k: v for k, v in res.items() if k != "per_extruder_model_net"}
         self._write_autosave()
+        n_mod = int(res.get("module_count", 1))
+        t_tot = str(res.get("total_time_normal", res.get("time_normal", "UNKNOWN")))
+        t_status = str(res.get("time_estimate_status", "UNKNOWN"))
+        g_tot = res.get("total_slicer_filament_g")
+        swaps_tot = res.get("tool_changes")
+        source_kind = str(res.get("source_kind", "external_diagnostic_3mf"))
+        origin_label = (
+            "EXPORT VERIFICATO SESSIONE"
+            if source_kind == "verified_session_export"
+            else "DIAGNOSTICO ESTERNO (NON VALIDATO COME EXPORT CORRENTE)"
+        )
+        per_mod_lines = [
+            f"  - Modulo {m.get('module_index')}: {Path(str(m.get('threemf', ''))).name} | "
+            f"tempo stimato={m.get('time_normal', 'UNKNOWN')} ({m.get('estimated_time_status', 'UNKNOWN')}) | "
+            f"slot modello={m.get('actual_model_extruded_slots')}"
+            for m in (res.get("modules") or [])
+        ]
+        summary_hdr = (
+            f"=== SLICING OFFLINE ANYCUBIC ({origin_label}) ===\n"
+            f"Moduli: {n_mod} | Tempo totale stimato slicer (NON misurato): {t_tot} [{t_status}]\n"
+            f"Filamento totale stimato: {g_tot} g | Cambi colore totali: {swaps_tot}\n"
+            + ("\n".join(per_mod_lines) + "\n" if per_mod_lines else "")
+        )
         prev = self.txt_report.toPlainText()
         self.txt_report.setPlainText(
-            prev + "\n\n=== SLICING OFFLINE ANYCUBIC ===\n" + json.dumps(res, indent=2)
+            prev + "\n\n" + summary_hdr + json.dumps(res, indent=2)
         )
-        LOGGER.info("Slicing offline OK (%d mod): %s (%sg)", int(res.get("module_count", 1)), res.get("time_normal"), res.get("total_slicer_filament_g"))
-        self.statusBar().showMessage(f"Slicing offline OK ({int(res.get('module_count', 1))} mod): {res.get('time_normal')} | {res.get('total_slicer_filament_g')} g")
+        LOGGER.info(
+            "Slicing offline OK [%s] (%d mod): stimato %s (%sg)",
+            source_kind,
+            n_mod,
+            t_tot,
+            g_tot,
+        )
+        self.statusBar().showMessage(
+            f"Slicing offline OK ({n_mod} mod | stimato slicer non misurato: {t_tot} | {g_tot} g)"
+        )
 
     def _on_worker_error(self, msg: str) -> None:
         self._set_busy(False)
