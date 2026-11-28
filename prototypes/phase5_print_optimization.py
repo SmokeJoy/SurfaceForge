@@ -46,7 +46,10 @@ from engine.printability.plate_splitter import find_optimal_split_lines
 from engine.slicer.anycubic_profiles import slice_with_versioned_profile
 from prototypes.phase2_color_benchmark import verify_gcode_spatial
 from prototypes.phase4_full_cover_gtavi import build_gtavi_full_cover_composition
-from anycubic_mcp import slicer as ac_slicer
+try:
+    from anycubic_mcp import slicer as ac_slicer
+except ImportError:
+    ac_slicer = None
 
 OUT_DIR = ROOT / "evidence" / "phase5_optimization"
 DOC_PATH = ROOT / "docs" / "specifications" / "PRINT_TIME_AND_SKIN_STUDY.md"

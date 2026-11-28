@@ -20,13 +20,20 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "research" / "repositories" / "anycubic-slicer-mcp"))
+_MCP_DIR = ROOT / "research" / "repositories" / "anycubic-slicer-mcp"
+if _MCP_DIR.is_dir() and str(_MCP_DIR) not in sys.path:
+    sys.path.insert(0, str(_MCP_DIR))
 
 from engine.geometry.full_cover_engine import run_full_cover_pipeline
 from engine.optics.multifilament import default_vice_city_8_palette
 from prototypes.phase2_color_benchmark import verify_gcode_spatial
-from anycubic_mcp.presets import EXE as ANYCUBIC_EXE, PresetStore
-from anycubic_mcp import slicer as ac_slicer
+try:
+    from anycubic_mcp.presets import EXE as ANYCUBIC_EXE, PresetStore
+    from anycubic_mcp import slicer as ac_slicer
+except ImportError:
+    ANYCUBIC_EXE = None
+    PresetStore = None
+    ac_slicer = None
 
 OUT_DIR = ROOT / "evidence" / "phase4_full_cover"
 JL_IMG = ROOT / "fixtures" / "SurfaceForge_Jason_Lucia_test.png"

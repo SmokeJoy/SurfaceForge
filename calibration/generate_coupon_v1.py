@@ -23,10 +23,17 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "research" / "repositories" / "anycubic-slicer-mcp"))
+_MCP_DIR = ROOT / "research" / "repositories" / "anycubic-slicer-mcp"
+if _MCP_DIR.is_dir() and str(_MCP_DIR) not in sys.path:
+    sys.path.insert(0, str(_MCP_DIR))
 
-from anycubic_mcp.presets import EXE, PresetStore
-from anycubic_mcp import slicer as ac_slicer
+try:
+    from anycubic_mcp.presets import EXE, PresetStore
+    from anycubic_mcp import slicer as ac_slicer
+except ImportError:
+    EXE = None
+    PresetStore = None
+    ac_slicer = None
 
 from engine.export.threemf import MaterialSpec, export_multimaterial_3mf, validate_3mf_archive
 from engine.geometry.conformal_layers import run_hybrid_conformal
