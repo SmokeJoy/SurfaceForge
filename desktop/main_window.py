@@ -549,6 +549,7 @@ class MainWindow(QMainWindow):
 
     def _on_run_engine(self) -> None:
         self._push_undo_snapshot()
+        self._last_exported_3mfs = []
         self._set_busy(True)
         self.progress.setValue(0)
         self._engine_worker = EngineRunWorker(self.project)
@@ -625,6 +626,7 @@ class MainWindow(QMainWindow):
 
     def _on_worker_error(self, msg: str) -> None:
         self._set_busy(False)
+        self._last_exported_3mfs = []
         self.progress.setValue(0)
         LOGGER.error("Errore worker: %s", msg)
         if os.environ.get("SURFACEFORGE_NO_DIALOGS") != "1":

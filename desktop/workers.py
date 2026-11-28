@@ -19,9 +19,11 @@ from desktop.project_io import StudioProject
 from engine.export.threemf import MaterialSpec, export_multimaterial_3mf, validate_3mf_archive
 from engine.geometry.conformal_layers import _build_cell_mask_solid, _cell_thickness_to_nodal, compute_surface_normals
 from engine.geometry.nondestructive_engine import (
+    GeometryGateError,
     PaintableSurfaceMask,
     ProtectedGeometryMask,
     apply_nondestructive_surface_painting,
+    split_nondestructive_assembly_to_bed,
     trimesh_to_manifold,
 )
 from engine.geometry.wavy_fixture import WavySurfaceSpec
@@ -227,20 +229,20 @@ class EngineRunWorker(QThread):
             if not out_dir.is_absolute():
                 out_dir = Path(__file__).resolve().parent.parent / out_dir
             out_dir.mkdir(parents=True, exist_ok=True)
+            # Clear prior Studio exports before running so stale files can never be reused on failure
+            for old_f in out_dir.glob("studio_nondestructive_*.3mf"):
+                old_f.unlink(missing_ok=True)
 
-            # Preferred path in v0.2 Alpha: Exact Boolean Non-Destructive Engine on valid 3D mesh
-            can_nondestructive = False
-            orig_mesh = None
-            orig_mf = None
-            if self.project.use_nondestructive_engine and model_p.is_file() and model_p.suffix.lower() in {".stl", ".obj", ".3mf"}:
-                try:
-                    orig_mesh = trimesh.load(model_p, force="mesh")
-                    orig_mf = trimesh_to_manifold(orig_mesh, allow_repair=True)
-                    can_nondestructive = True
-                except Exception:
-                    can_nondestructive = False
+            # Fail-closed Non-Destructive Engine path (default & required for functional parts)
+            if self.project.use_nondestructive_engine:
+                if not model_p.is_file() or model_p.suffix.lower() not in {".stl", ".obj", ".3mf"}:
+                    raise FileNotFoundError(
+                        f"Modello CAD non trovato o formato non supportato per il motore non-distruttivo: {model_p}"
+                    )
 
-            if can_nondestructive and orig_mesh is not None and orig_mf is not None:
+                orig_mesh = trimesh.load(model_p, force="mesh")
+                orig_mf = trimesh_to_manifold(orig_mesh, allow_repair=True)
+
                 self.progress.emit(28, "Analisi spessori locali & zone protette (Motore Non-Distruttivo)...")
                 nx = 84
                 ny = 64
@@ -281,45 +283,54 @@ class EngineRunWorker(QThread):
                 if self._cancelled:
                     return
 
-                self.progress.emit(80, "Esportazione 3MF watertight multi-materiale...")
-                parts: list[tuple[str, trimesh.Trimesh, MaterialSpec]] = []
-                used_indices = sorted({idx for _, idx in nd_res.meshes.values()})
-                slot_remap = {orig: (i + 1 if preset.prune_unused_module_slots else orig + 1) for i, orig in enumerate(used_indices)}
+                # Block export strictly if any geometry/overlap/wall gate failed
+                if not nd_res.gate_passed:
+                    raise GeometryGateError(
+                        "Gate geometrico P0 FALLITO (export 3MF bloccato): " + "; ".join(nd_res.gate_failures)
+                    )
+
+                self.progress.emit(78, "Verifica piatto Kobra 3, splitting & roundtrip 3MF...")
+                phys_slots = (
+                    [int(f.slot) for f in self.project.filaments[:8]]
+                    if getattr(self.project, "preserve_physical_ace_slots", True)
+                    else list(range(1, len(filaments) + 1))
+                )
+                split_info = split_nondestructive_assembly_to_bed(
+                    nd_res,
+                    filaments,
+                    out_dir,
+                    paint_axis=self.project.decorable_axis or "+Z",
+                    protected_boxes=prot_boxes,
+                    auto_split=bool(self.project.auto_split_kobra3),
+                    physical_slots=phys_slots,
+                    brim_mm=5.0,
+                    prime_tower_mm=(35.0, 35.0),
+                )
+                exported_3mfs = list(split_info["exported_paths"])
+
+                parts_preview: list[tuple[str, trimesh.Trimesh, MaterialSpec]] = []
                 for mname, (mm, f_idx) in nd_res.meshes.items():
                     fil = filaments[f_idx]
-                    parts.append((mname, mm, MaterialSpec(fil.name, fil.rgb, slot_remap[f_idx])))
+                    parts_preview.append((mname, mm, MaterialSpec(fil.name, fil.rgb, int(phys_slots[f_idx]))))
 
-                ext = orig_mesh.bounds[1] - orig_mesh.bounds[0]
-                out_3mf = out_dir / "studio_nondestructive_export.3mf"
-                span_y = float(ext[1])
-                bed_cy = min(125.0, 14.0 + 0.5 * span_y) if span_y <= 155.0 else 125.0
-                export_multimaterial_3mf(parts, out_3mf, bed_center_xy=(125.0, bed_cy))
-                val = validate_3mf_archive(out_3mf)
-
-                pts_3d, cols_3d, nrms_3d, layers = _sample_parts_for_viewport(parts)
-                # Protected point preview: rear features where core differs / protrudes below median Z
+                pts_3d, cols_3d, nrms_3d, layers = _sample_parts_for_viewport(parts_preview)
                 core_m = nd_res.meshes.get("StructuralCore_F0", next(iter(nd_res.meshes.values())))[0]
                 prot_pts = core_m.sample(min(4000, max(500, len(core_m.faces))))
                 if len(prot_pts) > 0:
                     z_thresh = float(np.percentile(prot_pts[:, 2], 22))
                     prot_pts = prot_pts[prot_pts[:, 2] <= z_thresh]
 
-                split_info = {
-                    "engine": "NonDestructiveBoolean (manifold3d)",
-                    "fits_single_kobra3_bed": bool(ext[0] <= 240.0 and ext[1] <= 240.0),
-                    "bounds_mm": [round(float(ext[0]), 2), round(float(ext[1]), 2), round(float(ext[2]), 2)],
-                    "active_colors_exported": len(set(slot_remap.values())),
-                    "threemf_validation": val,
-                }
                 self.progress.emit(100, "Completato (Motore Non-Distruttivo)!")
                 self.finished_ok.emit({
                     "elapsed_s": round(time.perf_counter() - t0, 2),
                     "engine_used": "nondestructive_boolean",
+                    "is_functional_printable": True,
                     "metrics": nd_res.metrics,
                     "collision_audit": nd_res.collision_audit,
                     "thickness_audit": nd_res.thickness_audit,
+                    "pre_repair_audit": nd_res.pre_repair_audit,
                     "split_summary": split_info,
-                    "exported_3mf": [str(out_3mf)],
+                    "exported_3mf": exported_3mfs,
                     "target_srgb": nd_res.target_srgb,
                     "simulated_srgb": nd_res.simulated_srgb,
                     "pts_3d": pts_3d,
@@ -330,8 +341,13 @@ class EngineRunWorker(QThread):
                 })
                 return
 
-            # Fallback path for abstract fixtures without STL or non-manifold raw scan
-            self.progress.emit(22, "Campionamento superficie 3D decorabile (Conformal Fallback)...")
+            # Legacy heightfield mode is ONLY permitted when explicitly selected as a NON-FUNCTIONAL preview!
+            if not getattr(self.project, "allow_destructive_preview_fallback", False):
+                raise GeometryGateError(
+                    "Motore non-distruttivo disabilitato senza autorizzazione esplicita di anteprima non-funzionale."
+                )
+
+            self.progress.emit(22, "Anteprima ottica heightfield NON-FUNZIONALE (solo preview esplicita)...")
             if model_p.is_file() and model_p.suffix.lower() in {".stl", ".obj", ".3mf"}:
                 spec, xp_g, yp_g, z_top_g, valid_nodes = sample_arbitrary_mesh_to_grid(
                     model_p, axis=self.project.decorable_axis, nx=120, ny=160
@@ -423,9 +439,10 @@ class EngineRunWorker(QThread):
             self.progress.emit(100, "Completato!")
             self.finished_ok.emit({
                 "elapsed_s": round(time.perf_counter() - t0, 2),
-                "engine_used": "conformal_grid_fallback",
+                "engine_used": "conformal_grid_non_functional_preview",
+                "is_functional_printable": False,
                 "metrics": {k: round(v, 4) for k, v in metrics.items()},
-                "collision_audit": {"note": "Conformal fallback without source manifold"},
+                "collision_audit": {"note": "Non-functional heightfield preview only; rear geometry NOT preserved"},
                 "thickness_audit": {},
                 "split_summary": split_info,
                 "exported_3mf": exported_paths,

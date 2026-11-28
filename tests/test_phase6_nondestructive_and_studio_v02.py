@@ -88,9 +88,13 @@ def test_nondestructive_engine_watertight_and_complementary(fname: str) -> None:
     assert all(m.is_watertight for m, _ in res.meshes.values())
     assert res.collision_audit["collision_free_and_complementary"] is True
     assert float(res.collision_audit["max_core_material_overlap_mm3"]) < 0.05
-    if fname in {"cylinder", "plate_with_holes"}:
-        # Both contain thin-wall zones triggering safety fallback without piercing CAD
+    if fname == "plate_with_holes":
+        # Contains 1.1 mm thin-wall recess triggering safety fallback without piercing CAD
         assert int(res.thickness_audit["thin_wall_fallback_cells"]) > 0
+    elif fname == "cylinder":
+        # Uniform 4.0 mm hollow sleeve: signed radial rays measure ~4.0 mm wall cleanly (no false thin-wall trigger)
+        assert int(res.thickness_audit["valid_surface_cells"]) > 0
+        assert 3.5 <= float(res.thickness_audit["wall_thickness_median_mm"]) <= 4.5
     if fx.protected_test_cutter is not None:
         union_mf = res.core_manifold
         for mmf in res.material_manifolds.values():
