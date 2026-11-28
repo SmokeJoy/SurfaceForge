@@ -1,0 +1,395 @@
+"""Intelligent Kobra 3 plate-fit evaluation and artwork/clip-aware splitting.
+
+Uses the true 2D convex-hull polygon footprint (never just axis-aligned bounding box),
+preserves Anycubic Kobra 3 bed exclusion margins (2.5 mm border on 255x255 mm bed ->
+250x250 mm printable area), brim clearance, and a collision-free prime-tower slot.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import numpy as np
+from scipy.spatial import ConvexHull
+
+
+KOBRA3_BED_SIZE_MM: tuple[float, float] = (255.0, 255.0)
+KOBRA3_EXCLUDE_BORDER_MM: float = 2.5
+KOBRA3_USABLE_MIN_MM: float = 2.5
+KOBRA3_USABLE_MAX_MM: float = 252.5
+KOBRA3_USABLE_SPAN_MM: float = 250.0
+KOBRA3_MAX_Z_MM: float = 260.0
+
+
+@dataclass(frozen=True)
+class PlateFitResult:
+    """Result of real 2D polygonal fit check on Kobra 3 printable bed."""
+
+    fits: bool
+    best_angle_deg: float
+    aabb_unrotated_xy_mm: tuple[float, float]
+    rotated_span_xy_mm: tuple[float, float]
+    hull_area_mm2: float
+    usable_bed_mm: tuple[float, float]
+    prime_tower_slot_mm: tuple[float, float, float, float] | None  # (x0, y0, x1, y1)
+    min_clearance_mm: float
+    reason: str
+
+
+@dataclass(frozen=True)
+class SplitPlan:
+    """One printable tile/module inside global (Y, Z) cover coordinates."""
+
+    module_id: int
+    row_z: int
+    col_y: int
+    y_idx_range: tuple[int, int]  # [i0, i1) in grid cells
+    z_idx_range: tuple[int, int]  # [j0, j1) in grid cells
+    y_bounds_mm: tuple[float, float]
+    z_bounds_mm: tuple[float, float]
+    fit: PlateFitResult
+    active_cells: int
+    clip_cells_inside: int
+    clip_cells_on_seam: int
+    seam_edge_score: float
+
+
+def _segments_intersect_or_rect_overlaps_poly(
+    rect: tuple[float, float, float, float],
+    poly: np.ndarray,
+) -> bool:
+    """Return True if axis-aligned rect (x0,y0,x1,y1) intersects or touches convex polygon."""
+    x0, y0, x1, y1 = rect
+    # Quick AABB reject
+    px_min, py_min = poly.min(axis=0)
+    px_max, py_max = poly.max(axis=0)
+    if x1 <= px_min or x0 >= px_max or y1 <= py_min or y0 >= py_max:
+        return False
+
+    # Separating Axis Theorem (SAT) for convex polygon + axis-aligned rect
+    rect_pts = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float64)
+    edges = np.roll(poly, -1, axis=0) - poly
+    axes = np.vstack([
+        np.array([[1.0, 0.0], [0.0, 1.0]]),
+        np.column_stack([-edges[:, 1], edges[:, 0]]),
+    ])
+    for ax in axes:
+        nrm = float(np.hypot(ax[0], ax[1]))
+        if nrm < 1e-12:
+            continue
+        u = ax / nrm
+        p_proj = poly @ u
+        r_proj = rect_pts @ u
+        if float(p_proj.max()) <= float(r_proj.min()) or float(r_proj.max()) <= float(p_proj.min()):
+            return False
+    return True
+
+
+def _find_prime_tower_slot(
+    placed_hull: np.ndarray,
+    brim_mm: float,
+    prime_tower_mm: tuple[float, float],
+    clearance_mm: float = 4.0,
+) -> tuple[float, float, float, float] | None:
+    """Check 4 usable bed corners for a collision-free prime-tower slot."""
+    tw, th = prime_tower_mm
+    pad = brim_mm + clearance_mm
+    umin = KOBRA3_USABLE_MIN_MM + 5.0
+    umax = KOBRA3_USABLE_MAX_MM - 5.0
+
+    # Expand hull outward from its centroid by `pad` safely via radial inflation
+    c = placed_hull.mean(axis=0)
+    vecs = placed_hull - c
+    norms = np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-6)
+    inflated = placed_hull + vecs / norms * pad
+
+    candidates = [
+        (umax - tw, umax - th, umax, umax),  # top-right
+        (umin, umax - th, umin + tw, umax),  # top-left
+        (umax - tw, umin, umax, umin + th),  # bottom-right
+        (umin, umin, umin + tw, umin + th),  # bottom-left
+    ]
+    for rect in candidates:
+        if not _segments_intersect_or_rect_overlaps_poly(rect, inflated):
+            return tuple(round(v, 2) for v in rect)
+    return None
+
+
+def evaluate_plate_fit(
+    points_xy: np.ndarray,
+    *,
+    z_height_mm: float = 4.0,
+    brim_mm: float = 5.0,
+    prime_tower_mm: tuple[float, float] = (35.0, 35.0),
+    angle_step_deg: float = 2.5,
+) -> PlateFitResult:
+    """Evaluate whether a 2D polygon footprint (+brim +prime tower) fits Kobra 3 bed."""
+    pts = np.asarray(points_xy, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 2 or len(pts) < 3:
+        return PlateFitResult(
+            fits=False,
+            best_angle_deg=0.0,
+            aabb_unrotated_xy_mm=(0.0, 0.0),
+            rotated_span_xy_mm=(0.0, 0.0),
+            hull_area_mm2=0.0,
+            usable_bed_mm=(KOBRA3_USABLE_SPAN_MM, KOBRA3_USABLE_SPAN_MM),
+            prime_tower_slot_mm=None,
+            min_clearance_mm=-1.0,
+            reason="Invalid or empty 2D point set",
+        )
+
+    aabb_span = pts.max(axis=0) - pts.min(axis=0)
+    hull = ConvexHull(pts)
+    hull_pts = pts[hull.vertices]
+    hull_area = float(hull.volume)  # in 2D scipy ConvexHull, .volume is area
+
+    if z_height_mm > KOBRA3_MAX_Z_MM:
+        return PlateFitResult(
+            fits=False,
+            best_angle_deg=0.0,
+            aabb_unrotated_xy_mm=(round(float(aabb_span[0]), 2), round(float(aabb_span[1]), 2)),
+            rotated_span_xy_mm=(round(float(aabb_span[0]), 2), round(float(aabb_span[1]), 2)),
+            hull_area_mm2=round(hull_area, 2),
+            usable_bed_mm=(KOBRA3_USABLE_SPAN_MM, KOBRA3_USABLE_SPAN_MM),
+            prime_tower_slot_mm=None,
+            min_clearance_mm=round(KOBRA3_MAX_Z_MM - z_height_mm, 2),
+            reason=f"Z height {z_height_mm:.1f} mm exceeds Kobra 3 max Z {KOBRA3_MAX_Z_MM:.1f} mm",
+        )
+
+    best_fit: PlateFitResult | None = None
+    best_fallback: PlateFitResult | None = None
+    best_max_span = 1e12
+
+    angles = np.arange(0.0, 180.0, angle_step_deg, dtype=np.float64)
+    for ang in angles:
+        rad = np.radians(float(ang))
+        c, s = np.cos(rad), np.sin(rad)
+        rot = np.column_stack([hull_pts[:, 0] * c - hull_pts[:, 1] * s, hull_pts[:, 0] * s + hull_pts[:, 1] * c])
+        rmin = rot.min(axis=0)
+        rmax = rot.max(axis=0)
+        span = rmax - rmin
+
+        # Must fit inside [KOBRA3_USABLE_MIN_MM + brim, KOBRA3_USABLE_MAX_MM - brim]
+        req = span + 2.0 * brim_mm
+        clearance = min(KOBRA3_USABLE_SPAN_MM - req[0], KOBRA3_USABLE_SPAN_MM - req[1])
+        placed_candidates = [
+            rot - rmin + np.array([KOBRA3_USABLE_MIN_MM + brim_mm, KOBRA3_USABLE_MIN_MM + brim_mm]),
+            rot - rmin + np.array([0.5 * (255.0 - span[0]), 0.5 * (255.0 - span[1])]),
+        ]
+
+        tower_slot = None
+        if clearance >= 0.0:
+            for placed in placed_candidates:
+                if (placed.min() >= KOBRA3_USABLE_MIN_MM + brim_mm - 1e-6) and (
+                    placed.max() <= KOBRA3_USABLE_MAX_MM - brim_mm + 1e-6
+                ):
+                    slot = _find_prime_tower_slot(placed, brim_mm, prime_tower_mm)
+                    if slot is not None:
+                        tower_slot = slot
+                        break
+
+        res = PlateFitResult(
+            fits=bool(clearance >= 0.0 and tower_slot is not None),
+            best_angle_deg=round(float(ang), 2),
+            aabb_unrotated_xy_mm=(round(float(aabb_span[0]), 2), round(float(aabb_span[1]), 2)),
+            rotated_span_xy_mm=(round(float(span[0]), 2), round(float(span[1]), 2)),
+            hull_area_mm2=round(hull_area, 2),
+            usable_bed_mm=(KOBRA3_USABLE_SPAN_MM, KOBRA3_USABLE_SPAN_MM),
+            prime_tower_slot_mm=tower_slot,
+            min_clearance_mm=round(float(clearance * 0.5), 2),
+            reason="Fits Kobra 3 usable bed with brim & prime tower"
+            if (clearance >= 0.0 and tower_slot is not None)
+            else (
+                "No collision-free prime-tower slot"
+                if clearance >= 0.0
+                else f"Span+brim ({req[0]:.1f}x{req[1]:.1f} mm) exceeds 250x250 mm"
+            ),
+        )
+        max_s = max(float(span[0]), float(span[1]))
+        if res.fits:
+            # Prefer larger clearance, and tie-break toward 0/90 deg clean print orientation
+            score = res.min_clearance_mm - (0.01 if ang % 90.0 == 0 else 0.25)
+            if best_fit is None or score > (best_fit.min_clearance_mm - (0.01 if best_fit.best_angle_deg % 90.0 == 0 else 0.25)):
+                best_fit = res
+        elif max_s < best_max_span:
+            best_max_span = max_s
+            best_fallback = res
+
+    assert best_fit is not None or best_fallback is not None
+    return best_fit if best_fit is not None else best_fallback  # type: ignore[return-value]
+
+
+def _choose_cut_index(
+    active_range: tuple[int, int],
+    target_frac: float,
+    coords_mm: np.ndarray,
+    clip_line_density: np.ndarray,
+    edge_line_density: np.ndarray,
+    roi_line_density: np.ndarray,
+    search_window_mm: float = 28.0,
+) -> int:
+    """Pick optimal cut line inside [i0, i1) avoiding clips & facial ROI and preferring artwork edges."""
+    i0, i1 = active_range
+    c_mid = i0 + int(round((i1 - i0) * target_frac))
+    target_mm = float(coords_mm[min(max(c_mid, i0), i1 - 1)])
+    cand = np.where((coords_mm >= target_mm - search_window_mm) & (coords_mm <= target_mm + search_window_mm))[0]
+    cand = cand[(cand > i0 + 8) & (cand < i1 - 8)]
+    if len(cand) == 0:
+        return int(c_mid)
+
+    # Cost function: heavily penalize slicing through clips (+50/cell) and facial ROI (+30/cell),
+    # gently reward high artwork edge density (-1.5) and proximity to balanced split.
+    best_idx = int(c_mid)
+    best_cost = 1e12
+    for idx in cand:
+        dist_pen = 0.04 * abs(float(coords_mm[idx]) - target_mm)
+        clip_pen = 50.0 * float(clip_line_density[idx])
+        roi_pen = 30.0 * float(roi_line_density[idx])
+        edge_bonus = 1.5 * float(edge_line_density[idx])
+        cost = dist_pen + clip_pen + roi_pen - edge_bonus
+        if cost < best_cost:
+            best_cost = cost
+            best_idx = int(idx)
+    return best_idx
+
+
+def _mask_points_xy(
+    sub_mask: np.ndarray,
+    ys_mm: np.ndarray,
+    zs_mm: np.ndarray,
+) -> np.ndarray:
+    """Collect boundary & active sample points (y, z) -> 2D bed plane coordinates."""
+    jj, ii = np.nonzero(sub_mask)
+    if len(jj) == 0:
+        return np.zeros((0, 2), dtype=np.float64)
+    return np.column_stack([ys_mm[ii], zs_mm[jj]])
+
+
+def find_optimal_split_lines(
+    mask_2d: np.ndarray,
+    ys_mm: np.ndarray,
+    zs_mm: np.ndarray,
+    *,
+    clip_mask_2d: np.ndarray | None = None,
+    artwork_edge_map: np.ndarray | None = None,
+    roi_protect_mask: np.ndarray | None = None,
+    brim_mm: float = 5.0,
+    prime_tower_mm: tuple[float, float] = (35.0, 35.0),
+) -> tuple[list[SplitPlan], dict[str, object]]:
+    """Split a full cover surface into the minimum number of Kobra-3-printable modules."""
+    ny, nx = mask_2d.shape
+    clip = np.zeros_like(mask_2d, dtype=bool) if clip_mask_2d is None else clip_mask_2d.astype(bool)
+    edges = np.zeros_like(mask_2d, dtype=np.float64) if artwork_edge_map is None else artwork_edge_map.astype(np.float64)
+    roi = np.zeros_like(mask_2d, dtype=bool) if roi_protect_mask is None else roi_protect_mask.astype(bool)
+
+    clip_z = clip.sum(axis=1).astype(np.float64)
+    clip_y = clip.sum(axis=0).astype(np.float64)
+    edge_z = edges.mean(axis=1)
+    edge_y = edges.mean(axis=0)
+    roi_z = roi.sum(axis=1).astype(np.float64)
+    roi_y = roi.sum(axis=0).astype(np.float64)
+
+    # First evaluate candidate grid splits (n_z_cuts, n_y_cuts) ordered by fewest modules
+    split_candidates = [(1, 1), (2, 1), (1, 2), (2, 2), (3, 1), (1, 3), (3, 2), (2, 3), (3, 3)]
+
+    for n_z, n_y in split_candidates:
+        z_cuts = [0]
+        for k in range(1, n_z):
+            cut_j = _choose_cut_index((0, ny), k / n_z, zs_mm, clip_z, edge_z, roi_z)
+            z_cuts.append(cut_j)
+        z_cuts.append(ny)
+
+        y_cuts = [0]
+        for k in range(1, n_y):
+            cut_i = _choose_cut_index((0, nx), k / n_y, ys_mm, clip_y, edge_y, roi_y)
+            y_cuts.append(cut_i)
+        y_cuts.append(nx)
+
+        # Ensure strictly increasing cut indices
+        if any(z_cuts[k] >= z_cuts[k + 1] for k in range(len(z_cuts) - 1)):
+            continue
+        if any(y_cuts[k] >= y_cuts[k + 1] for k in range(len(y_cuts) - 1)):
+            continue
+
+        plans: list[SplitPlan] = []
+        all_fit = True
+        mod_id = 1
+        for rz in range(n_z):
+            j0, j1 = z_cuts[rz], z_cuts[rz + 1]
+            for cy in range(n_y):
+                i0, i1 = y_cuts[cy], y_cuts[cy + 1]
+                sub = mask_2d[j0:j1, i0:i1]
+                active = int(sub.sum())
+                if active == 0:
+                    continue
+                pts = _mask_points_xy(sub, ys_mm[i0:i1], zs_mm[j0:j1])
+                fit = evaluate_plate_fit(pts, brim_mm=brim_mm, prime_tower_mm=prime_tower_mm)
+                if not fit.fits:
+                    all_fit = False
+                    break
+
+                seam_clips = 0
+                edge_score = 0.0
+                if rz > 0:
+                    seam_clips += int(clip[j0, i0:i1].sum())
+                    edge_score += float(edges[j0, i0:i1].mean())
+                if cy > 0:
+                    seam_clips += int(clip[j0:j1, i0].sum())
+                    edge_score += float(edges[j0:j1, i0].mean())
+
+                plans.append(
+                    SplitPlan(
+                        module_id=mod_id,
+                        row_z=rz,
+                        col_y=cy,
+                        y_idx_range=(i0, i1),
+                        z_idx_range=(j0, j1),
+                        y_bounds_mm=(round(float(pts[:, 0].min()), 2), round(float(pts[:, 0].max()), 2)),
+                        z_bounds_mm=(round(float(pts[:, 1].min()), 2), round(float(pts[:, 1].max()), 2)),
+                        fit=fit,
+                        active_cells=active,
+                        clip_cells_inside=int(clip[j0:j1, i0:i1].sum()),
+                        clip_cells_on_seam=seam_clips,
+                        seam_edge_score=round(edge_score, 4),
+                    )
+                )
+                mod_id += 1
+            if not all_fit:
+                break
+
+        if all_fit and plans:
+            summary = {
+                "grid": f"{n_z}x{n_y}",
+                "module_count": len(plans),
+                "z_cut_mm": [round(float(zs_mm[j]), 2) for j in z_cuts[1:-1]],
+                "y_cut_mm": [round(float(ys_mm[i]), 2) for i in y_cuts[1:-1]],
+                "total_clip_cells_on_seams": sum(p.clip_cells_on_seam for p in plans),
+                "all_modules_fit_kobra3": True,
+            }
+            return plans, summary
+
+    raise RuntimeError("Could not find a valid Kobra 3 plate splitting plan.")
+
+
+def verify_assembly_continuity(
+    mask_2d: np.ndarray,
+    plans: list[SplitPlan],
+) -> dict[str, object]:
+    """Verify exact partition of active cover cells across split modules (0 gaps, 0 overlaps)."""
+    coverage = np.zeros_like(mask_2d, dtype=np.int32)
+    for p in plans:
+        j0, j1 = p.z_idx_range
+        i0, i1 = p.y_idx_range
+        coverage[j0:j1, i0:i1] += mask_2d[j0:j1, i0:i1].astype(np.int32)
+
+    active_total = int(mask_2d.sum())
+    covered_once = int(((coverage == 1) & mask_2d).sum())
+    uncovered = int(((coverage == 0) & mask_2d).sum())
+    overlapped = int((coverage > 1).sum())
+
+    return {
+        "active_cells_total": active_total,
+        "covered_exactly_once": covered_once,
+        "uncovered_gap_cells": uncovered,
+        "overlapped_cells": overlapped,
+        "continuous_assembly_ok": bool(uncovered == 0 and overlapped == 0 and covered_once == active_total),
+    }

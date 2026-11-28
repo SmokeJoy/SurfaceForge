@@ -1,0 +1,297 @@
+{
+  "Cover_Disc_Inferiore_mm.obj": {
+    "file": "Cover_Disc_Inferiore_mm.obj",
+    "original": {
+      "vertices": 7222,
+      "faces": 14576,
+      "components": 11,
+      "boundary_edges": 0,
+      "nonmanifold_edges": 62,
+      "is_watertight": false,
+      "is_winding_consistent": true
+    },
+    "components_breakdown": [
+      {
+        "index": 0,
+        "faces": 14466,
+        "area_mm2": 143056.365,
+        "is_watertight": false,
+        "role": "main_shell"
+      },
+      {
+        "index": 1,
+        "faces": 24,
+        "area_mm2": 2.473,
+        "is_watertight": false,
+        "role": "functional_clip_or_feature"
+      },
+      {
+        "index": 2,
+        "faces": 24,
+        "area_mm2": 2.479,
+        "is_watertight": false,
+        "role": "functional_clip_or_feature"
+      },
+      {
+        "index": 3,
+        "faces": 16,
+        "area_mm2": 0.007,
+        "is_watertight": true,
+        "role": "functional_clip_or_feature"
+      },
+      {
+        "index": 4,
+        "faces": 16,
+        "area_mm2": 1.134,
+        "is_watertight": false,
+        "role": "functional_clip_or_feature"
+      },
+      {
+        "index": 5,
+        "faces": 14,
+        "area_mm2": 2.017,
+        "is_watertight": true,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 6,
+        "faces": 14,
+        "area_mm2": 1.133,
+        "is_watertight": false,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 7,
+        "faces": 1,
+        "area_mm2": 0.0,
+        "is_watertight": false,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 8,
+        "faces": 1,
+        "area_mm2": 0.0,
+        "is_watertight": false,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 9,
+        "faces": 1,
+        "area_mm2": 0.0,
+        "is_watertight": false,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 10,
+        "faces": 1,
+        "area_mm2": 0.0,
+        "is_watertight": false,
+        "role": "tiny_spurious_fragment"
+      }
+    ],
+    "conservative_repair_on_copy": {
+      "dropped_tiny_fragments": 6,
+      "kept_components": 5,
+      "vertices": 7291,
+      "faces": 14546,
+      "boundary_edges": 68,
+      "nonmanifold_edges": 10,
+      "is_watertight": false,
+      "is_winding_consistent": true,
+      "max_vertex_deviation_vs_original_mm": 0.0,
+      "mean_vertex_deviation_vs_original_mm": 0.0
+    }
+  },
+  "Cover_Disc_Superiore_mm.obj": {
+    "file": "Cover_Disc_Superiore_mm.obj",
+    "original": {
+      "vertices": 63097,
+      "faces": 126349,
+      "components": 126,
+      "boundary_edges": 119,
+      "nonmanifold_edges": 244,
+      "is_watertight": false,
+      "is_winding_consistent": false
+    },
+    "components_breakdown": [
+      {
+        "index": 0,
+        "faces": 126181,
+        "area_mm2": 105502.513,
+        "is_watertight": false,
+        "role": "main_shell"
+      },
+      {
+        "index": 1,
+        "faces": 12,
+        "area_mm2": 1.415,
+        "is_watertight": true,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 2,
+        "faces": 10,
+        "area_mm2": 0.0,
+        "is_watertight": true,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 3,
+        "faces": 3,
+        "area_mm2": 0.0,
+        "is_watertight": false,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 4,
+        "faces": 3,
+        "area_mm2": 0.0,
+        "is_watertight": false,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 5,
+        "faces": 2,
+        "area_mm2": 0.0,
+        "is_watertight": true,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 6,
+        "faces": 2,
+        "area_mm2": 0.0,
+        "is_watertight": true,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 7,
+        "faces": 2,
+        "area_mm2": 0.001,
+        "is_watertight": true,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 8,
+        "faces": 2,
+        "area_mm2": 0.0,
+        "is_watertight": true,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 9,
+        "faces": 2,
+        "area_mm2": 0.0,
+        "is_watertight": true,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 10,
+        "faces": 2,
+        "area_mm2": 0.001,
+        "is_watertight": true,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 11,
+        "faces": 2,
+        "area_mm2": 0.002,
+        "is_watertight": true,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 12,
+        "faces": 2,
+        "area_mm2": 0.0,
+        "is_watertight": true,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 13,
+        "faces": 2,
+        "area_mm2": 0.002,
+        "is_watertight": true,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 14,
+        "faces": 2,
+        "area_mm2": 0.0,
+        "is_watertight": true,
+        "role": "tiny_spurious_fragment"
+      }
+    ],
+    "conservative_repair_on_copy": {
+      "dropped_tiny_fragments": 125,
+      "kept_components": 1,
+      "vertices": 63076,
+      "faces": 126148,
+      "boundary_edges": 121,
+      "nonmanifold_edges": 15,
+      "is_watertight": false,
+      "is_winding_consistent": false,
+      "max_vertex_deviation_vs_original_mm": 0.0,
+      "mean_vertex_deviation_vs_original_mm": 0.0
+    }
+  },
+  "Cover_Opposta_Inferiore_mm.obj": {
+    "file": "Cover_Opposta_Inferiore_mm.obj",
+    "original": {
+      "vertices": 2812,
+      "faces": 5632,
+      "components": 5,
+      "boundary_edges": 0,
+      "nonmanifold_edges": 10,
+      "is_watertight": false,
+      "is_winding_consistent": true
+    },
+    "components_breakdown": [
+      {
+        "index": 0,
+        "faces": 5610,
+        "area_mm2": 109806.256,
+        "is_watertight": true,
+        "role": "main_shell"
+      },
+      {
+        "index": 1,
+        "faces": 10,
+        "area_mm2": 0.156,
+        "is_watertight": true,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 2,
+        "faces": 4,
+        "area_mm2": 0.0,
+        "is_watertight": true,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 3,
+        "faces": 4,
+        "area_mm2": 0.0,
+        "is_watertight": true,
+        "role": "tiny_spurious_fragment"
+      },
+      {
+        "index": 4,
+        "faces": 4,
+        "area_mm2": 0.0,
+        "is_watertight": true,
+        "role": "tiny_spurious_fragment"
+      }
+    ],
+    "conservative_repair_on_copy": {
+      "dropped_tiny_fragments": 4,
+      "kept_components": 1,
+      "vertices": 2807,
+      "faces": 5610,
+      "boundary_edges": 0,
+      "nonmanifold_edges": 0,
+      "is_watertight": true,
+      "is_winding_consistent": true,
+      "max_vertex_deviation_vs_original_mm": 0.0,
+      "mean_vertex_deviation_vs_original_mm": 0.0
+    }
+  }
+}

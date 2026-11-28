@@ -1,0 +1,261 @@
+{
+  "metrics": {
+    "rmse_luminance": 0.1704,
+    "mean_delta_e_76": 10.9952,
+    "p95_delta_e_76": 42.5226,
+    "mean_delta_e_2000": 8.4314,
+    "p95_delta_e_2000": 29.8406,
+    "blurred_delta_e_76": 7.2564,
+    "blurred_delta_e_2000": 5.8979,
+    "ssim": 0.7214,
+    "edge_grad_corr": 0.7371,
+    "edge_grad_rmse": 0.9622
+  },
+  "max_outer_deviation_mm": 0.0,
+  "threemf_validation": {
+    "file": "calibration\\coupon_v1\\coupon_v1.3mf",
+    "size_bytes": 1647912,
+    "unit": "millimeter",
+    "xml_mesh_objects": 4,
+    "reloaded_geometries": 4,
+    "geometries": {
+      "Black_Base": {
+        "vertices": 32000,
+        "faces": 63996,
+        "is_watertight": true,
+        "is_winding_consistent": true,
+        "volume_mm3": 9237.116994422151
+      },
+      "Black_Surface": {
+        "vertices": 14532,
+        "faces": 29052,
+        "is_watertight": true,
+        "is_winding_consistent": true,
+        "volume_mm3": 2540.3214288159566
+      },
+      "Black_Under_White": {
+        "vertices": 21040,
+        "faces": 42032,
+        "is_watertight": true,
+        "is_winding_consistent": true,
+        "volume_mm3": 2840.2399636005025
+      },
+      "White_Translucent": {
+        "vertices": 21040,
+        "faces": 42032,
+        "is_watertight": true,
+        "is_winding_consistent": true,
+        "volume_mm3": 1019.4386075835401
+      }
+    }
+  },
+  "printability": {
+    "printer": "Anycubic Kobra 3 + 2x ACE Pro",
+    "extents_mm": [
+      80.0,
+      50.0,
+      5.311276050580279
+    ],
+    "fits_build_volume": true,
+    "all_watertight": true,
+    "all_positive_volume": true,
+    "material_count": 4,
+    "within_max_colors": true,
+    "min_positive_thickness_mm": 0.08,
+    "thickness_ge_min_layer": true,
+    "meshes": {
+      "Black_Base": {
+        "vertices": 32000,
+        "faces": 63996,
+        "is_watertight": true,
+        "is_winding_consistent": true,
+        "volume_mm3": 9237.116995440667
+      },
+      "Black_Surface": {
+        "vertices": 14532,
+        "faces": 29052,
+        "is_watertight": true,
+        "is_winding_consistent": true,
+        "volume_mm3": 2540.3214535289994
+      },
+      "Black_Under_White": {
+        "vertices": 21040,
+        "faces": 42032,
+        "is_watertight": true,
+        "is_winding_consistent": true,
+        "volume_mm3": 2840.239948807121
+      },
+      "White_Translucent": {
+        "vertices": 21040,
+        "faces": 42032,
+        "is_watertight": true,
+        "is_winding_consistent": true,
+        "volume_mm3": 1019.4385976638783
+      }
+    }
+  },
+  "slicer_comparison": {
+    "lh_0.08": {
+      "ok": true,
+      "layer_height_mm": 0.08,
+      "slice_time_s": 4.34,
+      "stats": {
+        "max_z_mm": 5.28,
+        "filament_mm": "8242.55, 4920.36",
+        "filament_cm3": "19.83, 11.83",
+        "filament_g": "24.58, 14.68",
+        "filament_cost": 0.79,
+        "layers": 66,
+        "time_normal": "2h 11m 5s",
+        "time_silent": "3h 3m 55s",
+        "time_sport": "2h 0m 15s",
+        "first_layer_time": "3m 10s",
+        "filament_type": "PLA;PLA",
+        "layer_height": 0.08,
+        "nozzle_temperature": "210,210",
+        "bed_type": "Textured PEI Plate",
+        "sparse_infill_density": "100%",
+        "sparse_infill_pattern": "grid",
+        "wall_loops": 2,
+        "enable_support": 0,
+        "support_type": "tree(auto)",
+        "brim_type": "auto_brim",
+        "printer": "Anycubic Kobra 3 0.4 nozzle",
+        "process": "0.08mm Standard @Anycubic Kobra 3 0.4 nozzle",
+        "filament": "Anycubic PLA @Anycubic Kobra 3 0.4 nozzle, Anycubic PLA @Anycubic Kobra 3 0.4 nozzle",
+        "bed_temperature": 60,
+        "first_layer_time_source": "M73 progress marks",
+        "first_layer_time_header": "1s"
+      },
+      "tool_changes": 50,
+      "total_slicer_filament_g": 39.26,
+      "prime_tower_g": 2.15,
+      "firmware_flush_est_g": 17.36,
+      "total_waste_est_g": 19.51,
+      "per_extruder_model_net": {
+        "T0": {
+          "net_model_extrusion_mm": 4775.97,
+          "net_model_extrusion_g": 14.24,
+          "active_layers": 66,
+          "z_min_mm": 0.08,
+          "z_max_mm": 5.28
+        },
+        "T1": {
+          "net_model_extrusion_mm": 1545.96,
+          "net_model_extrusion_g": 4.61,
+          "active_layers": 50,
+          "z_min_mm": 1.36,
+          "z_max_mm": 5.28
+        }
+      }
+    },
+    "lh_0.12": {
+      "ok": true,
+      "layer_height_mm": 0.12,
+      "slice_time_s": 4.71,
+      "stats": {
+        "max_z_mm": 5.28,
+        "filament_mm": "7115.68, 3827.04",
+        "filament_cm3": "17.12, 9.21",
+        "filament_g": "21.22, 11.41",
+        "filament_cost": 0.65,
+        "layers": 44,
+        "time_normal": "1h 29m 53s",
+        "time_silent": "2h 7m 11s",
+        "time_sport": "1h 22m 4s",
+        "first_layer_time": "3m 38s",
+        "filament_type": "PLA;PLA",
+        "layer_height": 0.12,
+        "nozzle_temperature": "210,210",
+        "bed_type": "Textured PEI Plate",
+        "sparse_infill_density": "100%",
+        "sparse_infill_pattern": "grid",
+        "wall_loops": 2,
+        "enable_support": 0,
+        "support_type": "tree(auto)",
+        "brim_type": "auto_brim",
+        "printer": "Anycubic Kobra 3 0.4 nozzle",
+        "process": "0.12mm Standard @Anycubic Kobra 3 0.4 nozzle",
+        "filament": "Anycubic PLA @Anycubic Kobra 3 0.4 nozzle, Anycubic PLA @Anycubic Kobra 3 0.4 nozzle",
+        "bed_temperature": 60,
+        "first_layer_time_source": "M73 progress marks",
+        "first_layer_time_header": "1s"
+      },
+      "tool_changes": 34,
+      "total_slicer_filament_g": 32.63,
+      "prime_tower_g": 1.54,
+      "firmware_flush_est_g": 11.8,
+      "total_waste_est_g": 13.34,
+      "per_extruder_model_net": {
+        "T0": {
+          "net_model_extrusion_mm": 4727.32,
+          "net_model_extrusion_g": 14.1,
+          "active_layers": 44,
+          "z_min_mm": 0.12,
+          "z_max_mm": 5.28
+        },
+        "T1": {
+          "net_model_extrusion_mm": 1535.74,
+          "net_model_extrusion_g": 4.58,
+          "active_layers": 34,
+          "z_min_mm": 1.32,
+          "z_max_mm": 5.28
+        }
+      }
+    },
+    "lh_0.16": {
+      "ok": true,
+      "layer_height_mm": 0.16,
+      "slice_time_s": 3.68,
+      "stats": {
+        "max_z_mm": 5.28,
+        "filament_mm": "6446.50, 3314.23",
+        "filament_cm3": "15.51, 7.97",
+        "filament_g": "19.23, 9.88",
+        "filament_cost": 0.58,
+        "layers": 33,
+        "time_normal": "1h 12m 46s",
+        "time_silent": "1h 47m 14s",
+        "time_sport": "1h 5m 21s",
+        "first_layer_time": "3m 47s",
+        "filament_type": "PLA;PLA",
+        "layer_height": 0.16,
+        "nozzle_temperature": "210,210",
+        "bed_type": "Textured PEI Plate",
+        "sparse_infill_density": "100%",
+        "sparse_infill_pattern": "3dhoneycomb",
+        "wall_loops": 2,
+        "enable_support": 0,
+        "support_type": "tree(auto)",
+        "brim_type": "auto_brim",
+        "printer": "Anycubic Kobra 3 0.4 nozzle",
+        "process": "0.16mm Standard @Anycubic Kobra 3 0.4 nozzle",
+        "filament": "Anycubic PLA @Anycubic Kobra 3 0.4 nozzle, Anycubic PLA @Anycubic Kobra 3 0.4 nozzle",
+        "bed_temperature": 60,
+        "first_layer_time_source": "M73 progress marks",
+        "first_layer_time_header": "1s"
+      },
+      "tool_changes": 25,
+      "total_slicer_filament_g": 29.11,
+      "prime_tower_g": 1.32,
+      "firmware_flush_est_g": 8.68,
+      "total_waste_est_g": 10.0,
+      "per_extruder_model_net": {
+        "T0": {
+          "net_model_extrusion_mm": 4706.95,
+          "net_model_extrusion_g": 14.04,
+          "active_layers": 33,
+          "z_min_mm": 0.16,
+          "z_max_mm": 5.28
+        },
+        "T1": {
+          "net_model_extrusion_mm": 1552.18,
+          "net_model_extrusion_g": 4.63,
+          "active_layers": 25,
+          "z_min_mm": 1.44,
+          "z_max_mm": 5.28
+        }
+      }
+    }
+  }
+}

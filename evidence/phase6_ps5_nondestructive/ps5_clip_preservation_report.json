@@ -1,0 +1,1179 @@
+{
+  "opposta_nondestructive": {
+    "regen_time_s": 25.832,
+    "metrics": {
+      "rmse_luminance": 0.0917,
+      "mean_delta_e_76": 11.6108,
+      "p95_delta_e_76": 34.7477,
+      "mean_delta_e_2000": 7.332,
+      "p95_delta_e_2000": 23.4211,
+      "blurred_delta_e_76": 8.7784,
+      "blurred_delta_e_2000": 5.6045,
+      "ssim": 0.7432,
+      "edge_grad_corr": 0.7213,
+      "edge_grad_rmse": 0.4212
+    },
+    "collision_audit": {
+      "original_volume_cm3": 291.1687,
+      "structural_core_volume_cm3": 180.4833,
+      "decorative_materials_volume_cm3": 110.6854,
+      "volume_conservation_error_pct": 0.0,
+      "max_core_material_overlap_mm3": 0.25481,
+      "max_material_material_overlap_mm3": 0.00056,
+      "min_protected_region_retention_pct": 100.0,
+      "protected_regions": [
+        {
+          "region_id": 0,
+          "orig_volume_mm3": 2672.434,
+          "core_volume_mm3": 2672.434,
+          "retained_pct": 100.0
+        }
+      ],
+      "collision_free_and_complementary": true
+    },
+    "thickness_audit": {
+      "valid_surface_cells": 27745,
+      "thin_wall_fallback_cells": 1208,
+      "thin_wall_excluded_cells": 0,
+      "fallback_mode": "direct_color",
+      "min_structural_wall_mm": 1.6,
+      "wall_thickness_median_mm": 2.87
+    },
+    "n_rear_clips_audited": 15,
+    "rear_clips_mean_retained_pct": 100.0,
+    "rear_clips_min_retained_pct": 99.999,
+    "clips": [
+      {
+        "clip_id": "Clip_01",
+        "orig_volume_mm3": 649.785,
+        "core_retained_volume_mm3": 649.785,
+        "core_retained_pct": 100.0,
+        "total_retained_pct": 100.0,
+        "mean_surface_dev_mm": 0.1443,
+        "max_surface_dev_mm": 0.82771,
+        "centroid_mm": [
+          4.48,
+          -1.67,
+          0.53
+        ],
+        "bbox_min_mm": [
+          -10.55,
+          -127.47,
+          0.0
+        ],
+        "bbox_max_mm": [
+          9.26,
+          127.73,
+          1.0
+        ],
+        "extents_mm": [
+          19.8,
+          255.2,
+          1.0
+        ],
+        "major_axis": "Y"
+      },
+      {
+        "clip_id": "Clip_02",
+        "orig_volume_mm3": 288.821,
+        "core_retained_volume_mm3": 288.821,
+        "core_retained_pct": 100.0,
+        "total_retained_pct": 100.0,
+        "mean_surface_dev_mm": 0.08035,
+        "max_surface_dev_mm": 1.02602,
+        "centroid_mm": [
+          10.68,
+          71.44,
+          321.81
+        ],
+        "bbox_min_mm": [
+          4.69,
+          66.42,
+          306.68
+        ],
+        "bbox_max_mm": [
+          17.8,
+          76.84,
+          331.91
+        ],
+        "extents_mm": [
+          13.11,
+          10.42,
+          25.23
+        ],
+        "major_axis": "Z"
+      },
+      {
+        "clip_id": "Clip_03",
+        "orig_volume_mm3": 286.586,
+        "core_retained_volume_mm3": 286.586,
+        "core_retained_pct": 100.0,
+        "total_retained_pct": 100.0,
+        "mean_surface_dev_mm": 0.04582,
+        "max_surface_dev_mm": 0.99405,
+        "centroid_mm": [
+          2.47,
+          92.01,
+          236.13
+        ],
+        "bbox_min_mm": [
+          -2.9,
+          87.21,
+          224.07
+        ],
+        "bbox_max_mm": [
+          7.62,
+          96.49,
+          245.0
+        ],
+        "extents_mm": [
+          10.52,
+          9.28,
+          20.93
+        ],
+        "major_axis": "Z"
+      },
+      {
+        "clip_id": "Clip_04",
+        "orig_volume_mm3": 257.217,
+        "core_retained_volume_mm3": 257.217,
+        "core_retained_pct": 100.0,
+        "total_retained_pct": 100.0,
+        "mean_surface_dev_mm": 0.07431,
+        "max_surface_dev_mm": 0.94861,
+        "centroid_mm": [
+          9.87,
+          -57.29,
+          348.58
+        ],
+        "bbox_min_mm": [
+          5.15,
+          -61.62,
+          335.29
+        ],
+        "bbox_max_mm": [
+          16.35,
+          -52.28,
+          360.18
+        ],
+        "extents_mm": [
+          11.2,
+          9.34,
+          24.9
+        ],
+        "major_axis": "Z"
+      },
+      {
+        "clip_id": "Clip_05",
+        "orig_volume_mm3": 154.425,
+        "core_retained_volume_mm3": 154.425,
+        "core_retained_pct": 100.0,
+        "total_retained_pct": 100.0,
+        "mean_surface_dev_mm": 0.10064,
+        "max_surface_dev_mm": 1.21661,
+        "centroid_mm": [
+          1.04,
+          -106.39,
+          36.26
+        ],
+        "bbox_min_mm": [
+          -2.25,
+          -109.69,
+          24.74
+        ],
+        "bbox_max_mm": [
+          3.48,
+          -102.93,
+          45.17
+        ],
+        "extents_mm": [
+          5.74,
+          6.76,
+          20.44
+        ],
+        "major_axis": "Z"
+      },
+      {
+        "clip_id": "Clip_06",
+        "orig_volume_mm3": 137.212,
+        "core_retained_volume_mm3": 137.212,
+        "core_retained_pct": 100.0,
+        "total_retained_pct": 100.0,
+        "mean_surface_dev_mm": 0.12074,
+        "max_surface_dev_mm": 1.24687,
+        "centroid_mm": [
+          -0.55,
+          -107.17,
+          189.84
+        ],
+        "bbox_min_mm": [
+          -3.49,
+          -110.61,
+          178.34
+        ],
+        "bbox_max_mm": [
+          2.23,
+          -103.52,
+          198.53
+        ],
+        "extents_mm": [
+          5.72,
+          7.09,
+          20.19
+        ],
+        "major_axis": "Z"
+      },
+      {
+        "clip_id": "Clip_07",
+        "orig_volume_mm3": 136.592,
+        "core_retained_volume_mm3": 136.592,
+        "core_retained_pct": 100.0,
+        "total_retained_pct": 100.0,
+        "mean_surface_dev_mm": 0.13415,
+        "max_surface_dev_mm": 1.69349,
+        "centroid_mm": [
+          1.71,
+          4.43,
+          37.49
+        ],
+        "bbox_min_mm": [
+          -1.46,
+          0.72,
+          26.38
+        ],
+        "bbox_max_mm": [
+          4.1,
+          7.98,
+          46.13
+        ],
+        "extents_mm": [
+          5.56,
+          7.25,
+          19.75
+        ],
+        "major_axis": "Z"
+      },
+      {
+        "clip_id": "Clip_08",
+        "orig_volume_mm3": 135.109,
+        "core_retained_volume_mm3": 135.109,
+        "core_retained_pct": 100.0,
+        "total_retained_pct": 100.0,
+        "mean_surface_dev_mm": 0.09177,
+        "max_surface_dev_mm": 1.13137,
+        "centroid_mm": [
+          -9.19,
+          107.81,
+          37.42
+        ],
+        "bbox_min_mm": [
+          -12.24,
+          104.46,
+          27.13
+        ],
+        "bbox_max_mm": [
+          -6.3,
+          111.34,
+          45.39
+        ],
+        "extents_mm": [
+          5.94,
+          6.87,
+          18.26
+        ],
+        "major_axis": "Z"
+      },
+      {
+        "clip_id": "Clip_09",
+        "orig_volume_mm3": 125.336,
+        "core_retained_volume_mm3": 125.336,
+        "core_retained_pct": 100.0,
+        "total_retained_pct": 100.0,
+        "mean_surface_dev_mm": 0.10817,
+        "max_surface_dev_mm": 1.34466,
+        "centroid_mm": [
+          -3.94,
+          107.09,
+          142.13
+        ],
+        "bbox_min_mm": [
+          -7.05,
+          103.83,
+          132.12
+        ],
+        "bbox_max_mm": [
+          -1.38,
+          110.57,
+          150.07
+        ],
+        "extents_mm": [
+          5.66,
+          6.74,
+          17.95
+        ],
+        "major_axis": "Z"
+      },
+      {
+        "clip_id": "Clip_10",
+        "orig_volume_mm3": 124.219,
+        "core_retained_volume_mm3": 124.219,
+        "core_retained_pct": 100.0,
+        "total_retained_pct": 100.0,
+        "mean_surface_dev_mm": 0.13727,
+        "max_surface_dev_mm": 1.80152,
+        "centroid_mm": [
+          5.07,
+          -108.44,
+          324.56
+        ],
+        "bbox_min_mm": [
+          2.33,
+          -111.91,
+          313.9
+        ],
+        "bbox_max_mm": [
+          7.35,
+          -104.9,
+          333.12
+        ],
+        "extents_mm": [
+          5.02,
+          7.01,
+          19.22
+        ],
+        "major_axis": "Z"
+      },
+      {
+        "clip_id": "Clip_11",
+        "orig_volume_mm3": 113.417,
+        "core_retained_volume_mm3": 113.417,
+        "core_retained_pct": 100.0,
+        "total_retained_pct": 100.0,
+        "mean_surface_dev_mm": 0.09884,
+        "max_surface_dev_mm": 0.564,
+        "centroid_mm": [
+          22.61,
+          -17.7,
+          387.35
+        ],
+        "bbox_min_mm": [
+          9.79,
+          -128.4,
+          387.21
+        ],
+        "bbox_max_mm": [
+          28.24,
+          123.51,
+          388.21
+        ],
+        "extents_mm": [
+          18.44,
+          251.91,
+          1.0
+        ],
+        "major_axis": "Y"
+      },
+      {
+        "clip_id": "Clip_12",
+        "orig_volume_mm3": 97.005,
+        "core_retained_volume_mm3": 97.005,
+        "core_retained_pct": 100.0,
+        "total_retained_pct": 100.0,
+        "mean_surface_dev_mm": 0.12166,
+        "max_surface_dev_mm": 0.65579,
+        "centroid_mm": [
+          6.23,
+          -130.5,
+          321.4
+        ],
+        "bbox_min_mm": [
+          2.4,
+          -131.3,
+          227.39
+        ],
+        "bbox_max_mm": [
+          10.79,
+          -130.3,
+          385.15
+        ],
+        "extents_mm": [
+          8.38,
+          1.0,
+          157.76
+        ],
+        "major_axis": "Z"
+      },
+      {
+        "clip_id": "Clip_13",
+        "orig_volume_mm3": 89.818,
+        "core_retained_volume_mm3": 89.818,
+        "core_retained_pct": 99.999,
+        "total_retained_pct": 99.999,
+        "mean_surface_dev_mm": 0.14833,
+        "max_surface_dev_mm": 1.7084,
+        "centroid_mm": [
+          5.78,
+          -49.92,
+          237.98
+        ],
+        "bbox_min_mm": [
+          3.24,
+          -53.57,
+          226.93
+        ],
+        "bbox_max_mm": [
+          8.39,
+          -46.34,
+          246.21
+        ],
+        "extents_mm": [
+          5.15,
+          7.23,
+          19.28
+        ],
+        "major_axis": "Z"
+      },
+      {
+        "clip_id": "Clip_14",
+        "orig_volume_mm3": 68.658,
+        "core_retained_volume_mm3": 68.658,
+        "core_retained_pct": 100.0,
+        "total_retained_pct": 100.0,
+        "mean_surface_dev_mm": 0.10265,
+        "max_surface_dev_mm": 0.66689,
+        "centroid_mm": [
+          -8.03,
+          129.39,
+          49.7
+        ],
+        "bbox_min_mm": [
+          -11.25,
+          129.19,
+          2.93
+        ],
+        "bbox_max_mm": [
+          -3.92,
+          130.19,
+          118.15
+        ],
+        "extents_mm": [
+          7.33,
+          1.0,
+          115.22
+        ],
+        "major_axis": "Z"
+      },
+      {
+        "clip_id": "Clip_15",
+        "orig_volume_mm3": 62.611,
+        "core_retained_volume_mm3": 62.611,
+        "core_retained_pct": 100.0,
+        "total_retained_pct": 100.0,
+        "mean_surface_dev_mm": 0.15353,
+        "max_surface_dev_mm": 1.59877,
+        "centroid_mm": [
+          4.43,
+          28.07,
+          195.88
+        ],
+        "bbox_min_mm": [
+          2.3,
+          24.42,
+          192.15
+        ],
+        "bbox_max_mm": [
+          7.78,
+          31.47,
+          201.09
+        ],
+        "extents_mm": [
+          5.48,
+          7.05,
+          8.94
+        ],
+        "major_axis": "Z"
+      }
+    ],
+    "sample_coupons": {
+      "clip_sample_01": {
+        "threemf_path": "evidence\\phase6_ps5_nondestructive\\clip_sample_01.3mf",
+        "part_count": 6,
+        "active_colors": 5,
+        "used_orig_slots": [
+          1,
+          3,
+          4,
+          5,
+          8
+        ],
+        "tilt_deg": 1.9,
+        "bed_bounds_mm": [
+          18.61,
+          36.09,
+          3.42
+        ],
+        "all_watertight": true,
+        "threemf_validation": {
+          "file": "evidence\\phase6_ps5_nondestructive\\clip_sample_01.3mf",
+          "size_bytes": 44280,
+          "unit": "millimeter",
+          "xml_mesh_objects": 6,
+          "reloaded_geometries": 6,
+          "geometries": {
+            "StructuralCore_F0": {
+              "vertices": 521,
+              "faces": 1020,
+              "is_watertight": false,
+              "is_winding_consistent": true,
+              "volume_mm3": 1160.7314109783733
+            },
+            "Decor_F0": {
+              "vertices": 362,
+              "faces": 720,
+              "is_watertight": false,
+              "is_winding_consistent": true,
+              "volume_mm3": 134.54623885043097
+            },
+            "Decor_F2": {
+              "vertices": 160,
+              "faces": 292,
+              "is_watertight": true,
+              "is_winding_consistent": true,
+              "volume_mm3": 70.37132884893641
+            },
+            "Decor_F3": {
+              "vertices": 413,
+              "faces": 822,
+              "is_watertight": true,
+              "is_winding_consistent": true,
+              "volume_mm3": 487.7666509429507
+            },
+            "Decor_F4": {
+              "vertices": 74,
+              "faces": 130,
+              "is_watertight": false,
+              "is_winding_consistent": true,
+              "volume_mm3": 12.902459889292354
+            },
+            "Decor_F7": {
+              "vertices": 42,
+              "faces": 72,
+              "is_watertight": false,
+              "is_winding_consistent": true,
+              "volume_mm3": 2.147338344025274
+            }
+          }
+        }
+      },
+      "seam_joint_sample": {
+        "threemf_path": "evidence\\phase6_ps5_nondestructive\\seam_joint_sample.3mf",
+        "part_count": 7,
+        "active_colors": 6,
+        "used_orig_slots": [
+          1,
+          2,
+          3,
+          5,
+          7,
+          8
+        ],
+        "tilt_deg": 2.03,
+        "bed_bounds_mm": [
+          44.16,
+          40.02,
+          3.77
+        ],
+        "all_watertight": true,
+        "threemf_validation": {
+          "file": "evidence\\phase6_ps5_nondestructive\\seam_joint_sample.3mf",
+          "size_bytes": 129514,
+          "unit": "millimeter",
+          "xml_mesh_objects": 7,
+          "reloaded_geometries": 7,
+          "geometries": {
+            "StructuralCore_F0": {
+              "vertices": 1586,
+              "faces": 3292,
+              "is_watertight": false,
+              "is_winding_consistent": true,
+              "volume_mm3": 3228.3339488447564
+            },
+            "Decor_F0": {
+              "vertices": 1121,
+              "faces": 2252,
+              "is_watertight": false,
+              "is_winding_consistent": true,
+              "volume_mm3": 861.386131613693
+            },
+            "Decor_F1": {
+              "vertices": 1074,
+              "faces": 2110,
+              "is_watertight": false,
+              "is_winding_consistent": true,
+              "volume_mm3": 710.6332333373799
+            },
+            "Decor_F2": {
+              "vertices": 249,
+              "faces": 436,
+              "is_watertight": false,
+              "is_winding_consistent": true,
+              "volume_mm3": 29.44355290126713
+            },
+            "Decor_F4": {
+              "vertices": 162,
+              "faces": 274,
+              "is_watertight": false,
+              "is_winding_consistent": true,
+              "volume_mm3": 6.77258477716055
+            },
+            "Decor_F6": {
+              "vertices": 182,
+              "faces": 320,
+              "is_watertight": true,
+              "is_winding_consistent": true,
+              "volume_mm3": 56.288423313497496
+            },
+            "Decor_F7": {
+              "vertices": 222,
+              "faces": 372,
+              "is_watertight": false,
+              "is_winding_consistent": true,
+              "volume_mm3": 49.24891843096899
+            }
+          }
+        }
+      }
+    },
+    "clip_sample_01_anycubic_slice": {
+      "time_normal": "51m 57s",
+      "time_seconds": 3117,
+      "layers": 21,
+      "tool_changes": 35,
+      "total_slicer_filament_g": 4.43,
+      "model_net_g": 1.63,
+      "support_and_brim_g": 0.15,
+      "prime_tower_g": 2.01,
+      "firmware_flush_est_g": 12.15,
+      "waste_total_g": 14.32,
+      "extrude_path_m": 47.8,
+      "travel_path_m": 17.1,
+      "est_swap_overhead_s": 1925,
+      "est_motion_and_extrusion_s": 1192,
+      "active_tools": [
+        "T0",
+        "T1",
+        "T2",
+        "T3",
+        "T4"
+      ],
+      "slicer_ok": true
+    },
+    "modules": [
+      {
+        "module": "Opposta_M1_BotLeft",
+        "split_info": {
+          "threemf_path": "evidence\\phase6_ps5_nondestructive\\Opposta_M1_BotLeft_nondestructive.3mf",
+          "part_count": 9,
+          "active_colors": 8,
+          "used_orig_slots": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "tilt_deg": 0.61,
+          "bed_bounds_mm": [
+            205.04,
+            129.71,
+            14.75
+          ],
+          "all_watertight": true,
+          "threemf_validation": {
+            "file": "evidence\\phase6_ps5_nondestructive\\Opposta_M1_BotLeft_nondestructive.3mf",
+            "size_bytes": 2294069,
+            "unit": "millimeter",
+            "xml_mesh_objects": 9,
+            "reloaded_geometries": 9,
+            "geometries": {
+              "StructuralCore_F0": {
+                "vertices": 26019,
+                "faces": 54698,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 46638.26307581986
+              },
+              "Decor_F0": {
+                "vertices": 13437,
+                "faces": 26496,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 7342.566342721631
+              },
+              "Decor_F1": {
+                "vertices": 4132,
+                "faces": 8144,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 2499.11711583039
+              },
+              "Decor_F2": {
+                "vertices": 10588,
+                "faces": 20268,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 4942.969835060649
+              },
+              "Decor_F3": {
+                "vertices": 10431,
+                "faces": 20168,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 7534.369045195478
+              },
+              "Decor_F4": {
+                "vertices": 3540,
+                "faces": 6640,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 1386.0426635183078
+              },
+              "Decor_F5": {
+                "vertices": 5274,
+                "faces": 10096,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 2961.6008493484564
+              },
+              "Decor_F6": {
+                "vertices": 4565,
+                "faces": 8514,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 1685.7195986048355
+              },
+              "Decor_F7": {
+                "vertices": 3186,
+                "faces": 5926,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 867.0694221281736
+              }
+            }
+          }
+        },
+        "slicer_ok": true,
+        "slicer_error": "",
+        "gcode_metrics": {
+          "time_normal": "17h 44m 20s",
+          "time_seconds": 63860,
+          "layers": 92,
+          "tool_changes": 357,
+          "total_slicer_filament_g": 146.44,
+          "model_net_g": 60.62,
+          "support_and_brim_g": 63.58,
+          "prime_tower_g": 15.85,
+          "firmware_flush_est_g": 123.95,
+          "waste_total_g": 203.38,
+          "extrude_path_m": 1968.4,
+          "travel_path_m": 835.5,
+          "est_swap_overhead_s": 19635,
+          "est_motion_and_extrusion_s": 44225,
+          "active_tools": [
+            "T0",
+            "T1",
+            "T2",
+            "T3",
+            "T4",
+            "T5",
+            "T6",
+            "T7"
+          ]
+        }
+      },
+      {
+        "module": "Opposta_M2_BotRight",
+        "split_info": {
+          "threemf_path": "evidence\\phase6_ps5_nondestructive\\Opposta_M2_BotRight_nondestructive.3mf",
+          "part_count": 9,
+          "active_colors": 8,
+          "used_orig_slots": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "tilt_deg": 1.97,
+          "bed_bounds_mm": [
+            205.34,
+            131.26,
+            18.98
+          ],
+          "all_watertight": true,
+          "threemf_validation": {
+            "file": "evidence\\phase6_ps5_nondestructive\\Opposta_M2_BotRight_nondestructive.3mf",
+            "size_bytes": 2230881,
+            "unit": "millimeter",
+            "xml_mesh_objects": 9,
+            "reloaded_geometries": 9,
+            "geometries": {
+              "StructuralCore_F0": {
+                "vertices": 25603,
+                "faces": 54090,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 48194.65725024146
+              },
+              "Decor_F0": {
+                "vertices": 11786,
+                "faces": 23102,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 6812.116675545738
+              },
+              "Decor_F1": {
+                "vertices": 4026,
+                "faces": 7918,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 2628.4775324817947
+              },
+              "Decor_F2": {
+                "vertices": 10723,
+                "faces": 20508,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 4938.8621075066885
+              },
+              "Decor_F3": {
+                "vertices": 10663,
+                "faces": 20658,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 7930.661325498349
+              },
+              "Decor_F4": {
+                "vertices": 3545,
+                "faces": 6596,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 1384.3278386403424
+              },
+              "Decor_F5": {
+                "vertices": 4649,
+                "faces": 8864,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 3336.9105622145235
+              },
+              "Decor_F6": {
+                "vertices": 4056,
+                "faces": 7572,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 1620.8449938479644
+              },
+              "Decor_F7": {
+                "vertices": 2442,
+                "faces": 4452,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 778.8898575560694
+              }
+            }
+          }
+        },
+        "slicer_ok": true,
+        "slicer_error": "",
+        "gcode_metrics": {
+          "time_normal": "22h 30m 6s",
+          "time_seconds": 81006,
+          "layers": 119,
+          "tool_changes": 538,
+          "total_slicer_filament_g": 168.25,
+          "model_net_g": 63.9,
+          "support_and_brim_g": 72.2,
+          "prime_tower_g": 22.53,
+          "firmware_flush_est_g": 186.79,
+          "waste_total_g": 281.52,
+          "extrude_path_m": 2182.8,
+          "travel_path_m": 1034.1,
+          "est_swap_overhead_s": 29590,
+          "est_motion_and_extrusion_s": 51416,
+          "active_tools": [
+            "T0",
+            "T1",
+            "T2",
+            "T3",
+            "T4",
+            "T5",
+            "T6",
+            "T7"
+          ]
+        }
+      },
+      {
+        "module": "Opposta_M3_TopLeft",
+        "split_info": {
+          "threemf_path": "evidence\\phase6_ps5_nondestructive\\Opposta_M3_TopLeft_nondestructive.3mf",
+          "part_count": 9,
+          "active_colors": 8,
+          "used_orig_slots": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "tilt_deg": 6.75,
+          "bed_bounds_mm": [
+            183.64,
+            131.64,
+            19.6
+          ],
+          "all_watertight": true,
+          "threemf_validation": {
+            "file": "evidence\\phase6_ps5_nondestructive\\Opposta_M3_TopLeft_nondestructive.3mf",
+            "size_bytes": 1620189,
+            "unit": "millimeter",
+            "xml_mesh_objects": 9,
+            "reloaded_geometries": 9,
+            "geometries": {
+              "StructuralCore_F0": {
+                "vertices": 17713,
+                "faces": 36686,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 43473.79276417383
+              },
+              "Decor_F0": {
+                "vertices": 6553,
+                "faces": 12614,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 3467.4233811370905
+              },
+              "Decor_F1": {
+                "vertices": 3551,
+                "faces": 7030,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 2175.2870666371964
+              },
+              "Decor_F2": {
+                "vertices": 8993,
+                "faces": 17828,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 8129.251873336816
+              },
+              "Decor_F3": {
+                "vertices": 5926,
+                "faces": 11786,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 4444.680889200755
+              },
+              "Decor_F4": {
+                "vertices": 2224,
+                "faces": 4276,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 922.785097291986
+              },
+              "Decor_F5": {
+                "vertices": 2293,
+                "faces": 4184,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 774.4373762724026
+              },
+              "Decor_F6": {
+                "vertices": 2193,
+                "faces": 4188,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 814.7608097399852
+              },
+              "Decor_F7": {
+                "vertices": 6205,
+                "faces": 12112,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 5488.992446728885
+              }
+            }
+          }
+        },
+        "slicer_ok": true,
+        "slicer_error": "",
+        "gcode_metrics": {
+          "time_normal": "18h 15m 41s",
+          "time_seconds": 65741,
+          "layers": 122,
+          "tool_changes": 384,
+          "total_slicer_filament_g": 148.06,
+          "model_net_g": 56.14,
+          "support_and_brim_g": 66.67,
+          "prime_tower_g": 18.38,
+          "firmware_flush_est_g": 133.32,
+          "waste_total_g": 218.37,
+          "extrude_path_m": 1961.3,
+          "travel_path_m": 854.3,
+          "est_swap_overhead_s": 21120,
+          "est_motion_and_extrusion_s": 44621,
+          "active_tools": [
+            "T0",
+            "T1",
+            "T2",
+            "T3",
+            "T4",
+            "T5",
+            "T6",
+            "T7"
+          ]
+        }
+      },
+      {
+        "module": "Opposta_M4_TopRight",
+        "split_info": {
+          "threemf_path": "evidence\\phase6_ps5_nondestructive\\Opposta_M4_TopRight_nondestructive.3mf",
+          "part_count": 9,
+          "active_colors": 8,
+          "used_orig_slots": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "tilt_deg": 7.11,
+          "bed_bounds_mm": [
+            184.29,
+            129.29,
+            23.4
+          ],
+          "all_watertight": true,
+          "threemf_validation": {
+            "file": "evidence\\phase6_ps5_nondestructive\\Opposta_M4_TopRight_nondestructive.3mf",
+            "size_bytes": 1598035,
+            "unit": "millimeter",
+            "xml_mesh_objects": 9,
+            "reloaded_geometries": 9,
+            "geometries": {
+              "StructuralCore_F0": {
+                "vertices": 17583,
+                "faces": 36076,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 42176.59956582451
+              },
+              "Decor_F0": {
+                "vertices": 6665,
+                "faces": 13164,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 3358.9303307849477
+              },
+              "Decor_F1": {
+                "vertices": 3807,
+                "faces": 7704,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 2626.4020982414913
+              },
+              "Decor_F2": {
+                "vertices": 9263,
+                "faces": 18322,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 7990.382444223033
+              },
+              "Decor_F3": {
+                "vertices": 5597,
+                "faces": 11082,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 3893.309049330857
+              },
+              "Decor_F4": {
+                "vertices": 2520,
+                "faces": 4782,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 1121.5412011747464
+              },
+              "Decor_F5": {
+                "vertices": 2735,
+                "faces": 4996,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 930.8294052278148
+              },
+              "Decor_F6": {
+                "vertices": 2053,
+                "faces": 3870,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 767.8405096457224
+              },
+              "Decor_F7": {
+                "vertices": 5747,
+                "faces": 11262,
+                "is_watertight": false,
+                "is_winding_consistent": true,
+                "volume_mm3": 5127.959693183853
+              }
+            }
+          }
+        },
+        "slicer_ok": true,
+        "slicer_error": "",
+        "gcode_metrics": {
+          "time_normal": "16h 58m 46s",
+          "time_seconds": 61126,
+          "layers": 146,
+          "tool_changes": 329,
+          "total_slicer_filament_g": 142.39,
+          "model_net_g": 54.74,
+          "support_and_brim_g": 63.71,
+          "prime_tower_g": 18.05,
+          "firmware_flush_est_g": 114.23,
+          "waste_total_g": 196.0,
+          "extrude_path_m": 1902.1,
+          "travel_path_m": 854.6,
+          "est_swap_overhead_s": 18095,
+          "est_motion_and_extrusion_s": 43031,
+          "active_tools": [
+            "T0",
+            "T1",
+            "T2",
+            "T3",
+            "T4",
+            "T5",
+            "T6",
+            "T7"
+          ]
+        }
+      }
+    ]
+  },
+  "disc_manifold_status": {
+    "disc_inferiore_manifold_direct": true,
+    "disc_superiore_manifold_direct": false,
+    "disc_superiore_note": "Raw CAD has non-manifold seams; voxel remesh or Blender bmesh cleanup available with tracked deviation"
+  }
+}

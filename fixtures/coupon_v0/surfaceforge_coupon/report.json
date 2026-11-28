@@ -1,0 +1,37 @@
+{
+  "dimensions_mm": [
+    48.0,
+    20.0,
+    4.0
+  ],
+  "white_vertical_thickness_mm": [
+    0.12,
+    0.24,
+    0.36,
+    0.48,
+    0.6,
+    0.72,
+    0.84,
+    0.96
+  ],
+  "black_min_vertical_thickness_mm": 1.5610963721963413,
+  "mesh_watertight": [
+    true,
+    true
+  ],
+  "winding_consistent": [
+    true,
+    true
+  ],
+  "volumes_mm3": [
+    2553.6,
+    518.4000000000002
+  ],
+  "whole_volume_mm3": 3072.0,
+  "volume_residual_mm3": 0.0,
+  "matching_interface_vertices": 6171,
+  "zip_xml": "PASS basic integrity; not schema validated",
+  "slicer": "NOT RUN",
+  "physical_print": "NOT RUN",
+  "optical_calibration": "NOT RUN"
+}

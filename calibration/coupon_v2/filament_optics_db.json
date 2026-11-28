@@ -1,0 +1,135 @@
+{
+  "schema_version": "1.0",
+  "calibration_status": "simulated",
+  "warning": "Tutti i valori TD/K/S correnti sono SIMULATI (literature priors). Aggiornare a 'measured' solo dopo misure fisiche reali su Coupon V1/V2.",
+  "filaments": [
+    {
+      "id": "slot_1_pla_black",
+      "slot_default": 1,
+      "brand": "Generic/Unmeasured",
+      "material": "PLA",
+      "color_name": "PLA Black",
+      "srgb_255": [
+        24,
+        24,
+        26
+      ],
+      "beer_lambert_td_mm": 0.35,
+      "calibration_source": "simulated",
+      "holdout_rmse_de76": null,
+      "measured_date": null
+    },
+    {
+      "id": "slot_2_pla_white",
+      "slot_default": 2,
+      "brand": "Generic/Unmeasured",
+      "material": "PLA",
+      "color_name": "PLA White",
+      "srgb_255": [
+        242,
+        240,
+        234
+      ],
+      "beer_lambert_td_mm": 2.2,
+      "calibration_source": "simulated",
+      "holdout_rmse_de76": null,
+      "measured_date": null
+    },
+    {
+      "id": "slot_3_pla_purple",
+      "slot_default": 3,
+      "brand": "Generic/Unmeasured",
+      "material": "PLA",
+      "color_name": "PLA Purple",
+      "srgb_255": [
+        91,
+        44,
+        142
+      ],
+      "beer_lambert_td_mm": 1.6,
+      "calibration_source": "simulated",
+      "holdout_rmse_de76": null,
+      "measured_date": null
+    },
+    {
+      "id": "slot_4_pla_fuchsia",
+      "slot_default": 4,
+      "brand": "Generic/Unmeasured",
+      "material": "PLA",
+      "color_name": "PLA Fuchsia",
+      "srgb_255": [
+        216,
+        27,
+        122
+      ],
+      "beer_lambert_td_mm": 1.9,
+      "calibration_source": "simulated",
+      "holdout_rmse_de76": null,
+      "measured_date": null
+    },
+    {
+      "id": "slot_5_pla_pink",
+      "slot_default": 5,
+      "brand": "Generic/Unmeasured",
+      "material": "PLA",
+      "color_name": "PLA Pink",
+      "srgb_255": [
+        244,
+        143,
+        177
+      ],
+      "beer_lambert_td_mm": 2.6,
+      "calibration_source": "simulated",
+      "holdout_rmse_de76": null,
+      "measured_date": null
+    },
+    {
+      "id": "slot_6_pla_orange",
+      "slot_default": 6,
+      "brand": "Generic/Unmeasured",
+      "material": "PLA",
+      "color_name": "PLA Orange",
+      "srgb_255": [
+        245,
+        124,
+        0
+      ],
+      "beer_lambert_td_mm": 2.4,
+      "calibration_source": "simulated",
+      "holdout_rmse_de76": null,
+      "measured_date": null
+    },
+    {
+      "id": "slot_7_pla_yellow",
+      "slot_default": 7,
+      "brand": "Generic/Unmeasured",
+      "material": "PLA",
+      "color_name": "PLA Yellow",
+      "srgb_255": [
+        253,
+        216,
+        53
+      ],
+      "beer_lambert_td_mm": 3.2,
+      "calibration_source": "simulated",
+      "holdout_rmse_de76": null,
+      "measured_date": null
+    },
+    {
+      "id": "slot_8_pla_turquoise",
+      "slot_default": 8,
+      "brand": "Generic/Unmeasured",
+      "material": "PLA",
+      "color_name": "PLA Turquoise",
+      "srgb_255": [
+        0,
+        172,
+        193
+      ],
+      "beer_lambert_td_mm": 2.1,
+      "calibration_source": "simulated",
+      "holdout_rmse_de76": null,
+      "measured_date": null
+    }
+  ]
+}

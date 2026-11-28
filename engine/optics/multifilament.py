@@ -1,0 +1,471 @@
+"""Multi-filament (up to 8 slots) optical LUT, CIEDE2000 solver, and conformal geometry engine.
+
+Supports:
+- Direct solid colors (1 filament)
+- 2-material optical stacks (substrate filament + 1..N quantized layers of top filament)
+- Models: Beer-Lambert double-pass, Kubelka-Munk two-flux, and Empirical LUT
+- Color matching in CIELAB via vectorized cKDTree + CIEDE2000 refinement
+- Selective dithering on out-of-gamut / high-DeltaE regions
+- Watertight multi-material 3D conformal mesh generation (<= 8 extruders)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import time
+import numpy as np
+from PIL import Image
+from scipy.spatial import cKDTree
+import trimesh
+
+from engine.geometry.conformal_layers import (
+    _build_cell_mask_solid,
+    _cell_thickness_to_nodal,
+    compute_surface_normals,
+)
+from engine.geometry.wavy_fixture import WavySurfaceSpec, build_solid_between_surfaces
+from engine.optics.beer_lambert import (
+    Filament,
+    linear_rgb_to_lab,
+    linear_to_srgb,
+    predict_stack_linear_rgb,
+    srgb_to_linear,
+)
+from engine.optics.kubelka_munk import KMFilament, predict_stack_km
+from engine.optics.metrics import delta_e_2000, evaluate_image_metrics
+
+
+def default_vice_city_8_palette() -> list[Filament]:
+    """Experimental 8-filament palette for PS5 Vice City / GTA VI."""
+    return [
+        Filament("PLA Black", (24, 24, 26), td_mm=0.35),
+        Filament("PLA White", (242, 240, 234), td_mm=2.20),
+        Filament("PLA Purple", (91, 44, 142), td_mm=1.60),
+        Filament("PLA Fuchsia", (216, 27, 122), td_mm=1.90),
+        Filament("PLA Pink", (244, 143, 177), td_mm=2.60),
+        Filament("PLA Orange", (245, 124, 0), td_mm=2.40),
+        Filament("PLA Yellow", (253, 216, 53), td_mm=3.20),
+        Filament("PLA Turquoise", (0, 172, 193), td_mm=2.10),
+    ]
+
+
+@dataclass
+class MultiFilamentGamut:
+    """Precomputed optical LUT of 1-filament solid + 2-filament layered combinations."""
+
+    filaments: list[Filament]
+    model: str
+    layer_height_mm: float
+    base_idx: np.ndarray     # (M,) int
+    top_idx: np.ndarray      # (M,) int (-1 if solid base only)
+    top_mm: np.ndarray       # (M,) float
+    srgb: np.ndarray         # (M, 3) float in [0, 1]
+    lab: np.ndarray          # (M, 3) float
+    tree: cKDTree
+    build_time_s: float
+
+
+def build_multifilament_gamut(
+    filaments: list[Filament],
+    model: str = "beer_lambert",
+    layer_height_mm: float = 0.08,
+    max_top_layers: int = 10,
+    empirical_lut: dict[tuple[int, int, int], tuple[float, float, float]] | None = None,
+) -> MultiFilamentGamut:
+    """Build a cached optical LUT of up to 8 filaments (solid + 2-filament stacks).
+
+    Supports ``model`` in ``{"beer_lambert", "kubelka_munk", "empirical_lut"}``.
+    """
+    if not 1 <= len(filaments) <= 8:
+        raise ValueError(f"SurfaceForge supports 1..8 filaments, got {len(filaments)}")
+
+    t0 = time.perf_counter()
+    km_fils = [KMFilament.from_filament(f) for f in filaments] if model == "kubelka_munk" else []
+
+    base_ids: list[int] = []
+    top_ids: list[int] = []
+    top_mms: list[float] = []
+    lin_rgbs: list[np.ndarray] = []
+
+    # 1. Pure solid states (t_top = 0)
+    for b_i, f_b in enumerate(filaments):
+        base_ids.append(b_i)
+        top_ids.append(-1)
+        top_mms.append(0.0)
+        lin_rgbs.append(f_b.linear_rgb)
+
+    # 2. Two-filament translucent overlays (1 .. max_top_layers)
+    if max_top_layers > 0:
+        t_levels = np.arange(1, max_top_layers + 1, dtype=np.float64) * layer_height_mm
+        for b_i, f_b in enumerate(filaments):
+            for t_i, f_t in enumerate(filaments):
+                if t_i == b_i:
+                    continue
+                if model == "empirical_lut" and empirical_lut is not None:
+                    for k_idx, t_mm in enumerate(t_levels, 1):
+                        key = (b_i, t_i, k_idx)
+                        if key in empirical_lut:
+                            base_ids.append(b_i)
+                            top_ids.append(t_i)
+                            top_mms.append(float(t_mm))
+                            lin_rgbs.append(srgb_to_linear(np.asarray(empirical_lut[key], dtype=np.float64)))
+                elif model == "kubelka_munk":
+                    stack_lin = predict_stack_km([(km_fils[t_i], t_levels)], km_fils[b_i])
+                    for t_mm, lrgb in zip(t_levels, stack_lin):
+                        base_ids.append(b_i)
+                        top_ids.append(t_i)
+                        top_mms.append(float(t_mm))
+                        lin_rgbs.append(lrgb)
+                else:
+                    stack_lin = predict_stack_linear_rgb([(f_t, t_levels)], f_b)
+                    for t_mm, lrgb in zip(t_levels, stack_lin):
+                        base_ids.append(b_i)
+                        top_ids.append(t_i)
+                        top_mms.append(float(t_mm))
+                        lin_rgbs.append(lrgb)
+
+    lin_arr = np.asarray(lin_rgbs, dtype=np.float64)
+    srgb_arr = linear_to_srgb(lin_arr)
+    lab_arr = linear_rgb_to_lab(lin_arr)
+    tree = cKDTree(lab_arr)
+
+    return MultiFilamentGamut(
+        filaments=list(filaments),
+        model=model,
+        layer_height_mm=layer_height_mm,
+        base_idx=np.asarray(base_ids, dtype=np.int64),
+        top_idx=np.asarray(top_ids, dtype=np.int64),
+        top_mm=np.asarray(top_mms, dtype=np.float64),
+        srgb=srgb_arr,
+        lab=lab_arr,
+        tree=tree,
+        build_time_s=round(time.perf_counter() - t0, 4),
+    )
+
+
+def match_image_to_gamut(
+    target_srgb: np.ndarray,
+    gamut: MultiFilamentGamut,
+    top_k_ciede2000: int = 8,
+    selective_dither_de_threshold: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Match an (H, W, 3) sRGB image to the optical LUT using CIELAB k-NN + CIEDE2000 refinement.
+
+    If ``selective_dither_de_threshold > 0``, applies ordered Bayer 4x4 micro-dithering
+    between the 1st and 2nd best states ONLY where Delta E2000 exceeds the threshold.
+    Returns ``(state_indices (H, W), simulated_srgb (H, W, 3))``.
+    """
+    h, w, _ = target_srgb.shape
+    t_lin = srgb_to_linear(np.clip(target_srgb, 0.0, 1.0))
+    t_lab = linear_rgb_to_lab(t_lin).reshape(-1, 3)
+
+    k = min(top_k_ciede2000, len(gamut.lab))
+    _, cand_idx = gamut.tree.query(t_lab, k=k, workers=-1)
+    if k == 1:
+        cand_idx = cand_idx[:, None]
+
+    # Refine with exact CIEDE2000 across top-K candidates
+    cand_lab = gamut.lab[cand_idx]  # (N, K, 3)
+    de00 = delta_e_2000(t_lab[:, None, :], cand_lab)  # (N, K)
+    order = np.argsort(de00, axis=1)
+    best_pos = order[:, 0]
+    best_state = cand_idx[np.arange(len(t_lab)), best_pos]
+    best_de = de00[np.arange(len(t_lab)), best_pos]
+
+    if selective_dither_de_threshold > 0.0 and k >= 2:
+        second_pos = order[:, 1]
+        second_state = cand_idx[np.arange(len(t_lab)), second_pos]
+        # Compute projection blend weight alpha along Lab segment [best, second]
+        lab_a = gamut.lab[best_state]
+        lab_b = gamut.lab[second_state]
+        ab = lab_b - lab_a
+        ab_norm2 = np.sum(ab * ab, axis=-1)
+        alpha = np.where(
+            ab_norm2 > 1e-6,
+            np.clip(np.sum((t_lab - lab_a) * ab, axis=-1) / np.maximum(ab_norm2, 1e-6), 0.0, 1.0),
+            0.0,
+        )
+        bayer = (
+            np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]], dtype=np.float64) + 0.5
+        ) / 16.0
+        thr = np.tile(bayer, (h // 4 + 1, w // 4 + 1))[:h, :w].ravel()
+        use_dither = (best_de > selective_dither_de_threshold) & (alpha > thr)
+        best_state = np.where(use_dither, second_state, best_state)
+
+    state_grid = best_state.reshape(h, w)
+    sim_srgb = gamut.srgb[state_grid]
+    return state_grid, sim_srgb
+
+
+@dataclass
+class MultiColorResult:
+    """Result bundle from 1..8 filament conformal surface painting."""
+
+    model: str
+    meshes: dict[str, tuple[trimesh.Trimesh, int]]  # name -> (mesh, 0-based filament_idx)
+    simulated_srgb: np.ndarray
+    target_srgb: np.ndarray
+    metrics: dict[str, float]
+    max_outer_deviation_mm: float
+    used_filament_indices: list[int]
+    solve_time_s: float
+
+
+def run_multicolor_hybrid_conformal(
+    spec: WavySurfaceSpec,
+    image: Image.Image,
+    filaments: list[Filament],
+    model: str = "beer_lambert",
+    layer_height_mm: float = 0.08,
+    max_top_layers: int = 10,
+    min_base_mm: float = 1.0,
+    structural_filament_idx: int = 0,
+    selective_dither_de: float = 4.0,
+) -> MultiColorResult:
+    """Apply 1..8 filament hybrid optical stratification onto a curved surface spec.
+
+    Every cell ``(j, i)`` selects either a pure solid filament ``b`` (exposed on outer
+    surface from ``z_base_top`` to ``z_top``) or an optical stack ``b`` beneath
+    ``t_z`` mm of translucent top filament ``t`` (from ``z_int`` to ``z_top``).
+    All generated solids are non-overlapping, watertight, 2-manifold, and mapped
+    to <= 8 extruder slots.
+    """
+    t0 = time.perf_counter()
+    gamut = build_multifilament_gamut(
+        filaments=filaments,
+        model=model,
+        layer_height_mm=layer_height_mm,
+        max_top_layers=max_top_layers,
+    )
+
+    x_grid, y_grid = spec.grid_xy()
+    z_top = spec.eval_z_top(x_grid, y_grid)
+    z_bot = spec.eval_z_bottom(x_grid, y_grid)
+
+    rgb_img = image.convert("RGB").resize((spec.nx, spec.ny), Image.Resampling.BILINEAR)
+    target_nodal = np.flipud(np.asarray(rgb_img, dtype=np.float64) / 255.0)
+    target_cell = 0.25 * (
+        target_nodal[:-1, :-1]
+        + target_nodal[:-1, 1:]
+        + target_nodal[1:, :-1]
+        + target_nodal[1:, 1:]
+    )
+
+    state_cell, sim_cell = match_image_to_gamut(
+        target_cell,
+        gamut,
+        top_k_ciede2000=8,
+        selective_dither_de_threshold=selective_dither_de,
+    )
+
+    b_cell = gamut.base_idx[state_cell]
+    t_cell = gamut.top_idx[state_cell]
+    mm_cell = gamut.top_mm[state_cell]
+
+    normals = compute_surface_normals(x_grid, y_grid, z_top)
+    nz_nodal = np.clip(normals[..., 2], 0.40, 1.0)
+    nz_cell = 0.25 * (nz_nodal[:-1, :-1] + nz_nodal[:-1, 1:] + nz_nodal[1:, :-1] + nz_nodal[1:, 1:])
+
+    max_shell_tz = float(min(max_top_layers * layer_height_mm / 0.40, float(np.min(z_top - z_bot)) - min_base_mm))
+    max_shell_tz = max(max_shell_tz, layer_height_mm + 0.16)
+    z_base_top = z_top - max_shell_tz
+
+    meshes: dict[str, tuple[trimesh.Trimesh, int]] = {}
+    meshes[f"Core_F{structural_filament_idx}"] = (
+        build_solid_between_surfaces(x_grid, y_grid, z_base_top, z_bot),
+        structural_filament_idx,
+    )
+
+    used_fils = {structural_filament_idx}
+
+    # Build consolidated watertight surface meshes grouped by top filament (<= 8 parts)
+    surface_fil = np.where(t_cell >= 0, t_cell, b_cell)
+    t_z_surface = np.where(
+        t_cell >= 0,
+        np.clip(mm_cell / nz_cell, layer_height_mm, max_shell_tz - 0.16),
+        max_shell_tz,
+    )
+    for f_idx in range(len(filaments)):
+        surf_mask = surface_fil == f_idx
+        if not np.any(surf_mask):
+            continue
+        t_z_nodal = np.minimum(_cell_thickness_to_nodal(t_z_surface, surf_mask, layer_height_mm), max_shell_tz)
+        z_bot_surf = z_top - t_z_nodal
+        m_surf = _build_cell_mask_solid(x_grid, y_grid, z_top, z_bot_surf, surf_mask)
+        meshes[f"Surface_F{f_idx}"] = (m_surf, f_idx)
+        used_fils.add(f_idx)
+
+    # Build consolidated watertight substrate meshes grouped by base filament where top overlay exists (<= 8 parts)
+    for b_idx in range(len(filaments)):
+        sub_mask = (t_cell >= 0) & (b_cell == b_idx)
+        if not np.any(sub_mask):
+            continue
+        t_z_nodal = np.minimum(_cell_thickness_to_nodal(t_z_surface, sub_mask, layer_height_mm), max_shell_tz - 0.16)
+        z_int_sub = z_top - t_z_nodal
+        m_sub = _build_cell_mask_solid(x_grid, y_grid, z_int_sub, z_base_top, sub_mask)
+        meshes[f"Sub_F{b_idx}"] = (m_sub, b_idx)
+        used_fils.add(b_idx)
+
+    # Evaluate outer surface deviation
+    outer_dev = 0.0
+    for mname, (mesh, _) in meshes.items():
+        if mname.startswith("Surface_") and len(mesh.vertices) > 0:
+            tv = mesh.vertices[0::2]
+            z_exp = spec.eval_z_top(tv[:, 0], tv[:, 1])
+            outer_dev = max(outer_dev, float(np.max(np.abs(tv[:, 2] - z_exp))))
+
+    sim_nodal = np.zeros_like(target_nodal)
+    sim_nodal[:-1, :-1] = sim_cell
+    sim_nodal[-1, :-1] = sim_cell[-1, :]
+    sim_nodal[:-1, -1] = sim_cell[:, -1]
+    sim_nodal[-1, -1] = sim_cell[-1, -1]
+
+    metrics = evaluate_image_metrics(target_nodal, sim_nodal, blur_sigma_px=1.5)
+    solve_s = round(time.perf_counter() - t0, 4)
+
+    return MultiColorResult(
+        model=model,
+        meshes=meshes,
+        simulated_srgb=sim_nodal,
+        target_srgb=target_nodal,
+        metrics={k: round(v, 4) for k, v in metrics.items()},
+        max_outer_deviation_mm=round(outer_dev, 6),
+        used_filament_indices=sorted(used_fils),
+        solve_time_s=solve_s,
+    )
+
+
+def match_image_adaptive_swap_budget(
+    target_srgb: np.ndarray,
+    gamut: MultiFilamentGamut,
+    *,
+    roi_mask: np.ndarray | None = None,
+    top_k_ciede2000: int = 8,
+    roi_dither_de_threshold: float = 4.0,
+    bg_dither_de_threshold: float = 0.0,
+    bg_max_top_layers: int = 3,
+    bg_swap_budget_penalty: float = 2.2,
+    max_bg_active_states: int = 24,
+) -> tuple[np.ndarray, np.ndarray, dict[str, object]]:
+    """Adaptive hybrid color matcher (Strategy D): protects facial/subject ROI at full precision
+    while aggressively pruning rare optical states outside the ROI to reduce filament swaps.
+
+    Returns ``(state_grid (H, W), simulated_srgb (H, W, 3), debug_stats)``.
+    """
+    h, w, _ = target_srgb.shape
+    roi = np.ones((h, w), dtype=bool) if roi_mask is None else roi_mask.astype(bool)
+
+    t_lin = srgb_to_linear(np.clip(target_srgb, 0.0, 1.0))
+    t_lab = linear_rgb_to_lab(t_lin).reshape(-1, 3)
+
+    # Full-precision match everywhere first
+    full_state, full_sim = match_image_to_gamut(
+        target_srgb,
+        gamut,
+        top_k_ciede2000=top_k_ciede2000,
+        selective_dither_de_threshold=roi_dither_de_threshold,
+    )
+    if np.all(roi):
+        return full_state, full_sim, {"roi_fraction": 1.0, "unique_states_total": int(len(np.unique(full_state))), "unique_states_bg": 0}
+
+    # Build pruned state set for background: solid base states + shallow overlays (<= bg_max_top_layers)
+    # capped to the most common background states + solid anchors
+    bg_flat = (~roi).ravel()
+    layer_counts = np.round(gamut.top_mm / max(gamut.layer_height_mm, 1e-6)).astype(int)
+    bg_allowed = (gamut.top_idx < 0) | (layer_counts <= bg_max_top_layers)
+    allowed_ids = np.where(bg_allowed)[0]
+
+    # Select top background states by frequency among non-ROI pixels, always keeping pure solid states
+    bg_states_raw = full_state.ravel()[bg_flat]
+    uniq, counts = np.unique(bg_states_raw, return_counts=True)
+    # Keep all solid anchors + top most frequent allowed overlay states
+    solid_ids = np.where(gamut.top_idx < 0)[0]
+    freq_order = uniq[np.argsort(-counts)]
+    kept = list(solid_ids.tolist())
+    for sid in freq_order:
+        if sid in allowed_ids and sid not in kept:
+            kept.append(int(sid))
+        if len(kept) >= max_bg_active_states + len(solid_ids):
+            break
+    kept_arr = np.asarray(sorted(set(kept)), dtype=np.int64)
+
+    # Evaluate CIEDE2000 on the compact background state palette + swap complexity penalty
+    bg_lab = t_lab[bg_flat]
+    cand_lab = gamut.lab[kept_arr]  # (M_bg, 3)
+    de00_bg = delta_e_2000(bg_lab[:, None, :], cand_lab[None, :, :])
+    # Penalize multi-layer overlays mildly outside ROI so smooth/flat gradients use cleaner swaps
+    state_penalty = np.where(gamut.top_idx[kept_arr] >= 0, bg_swap_budget_penalty * 0.35, 0.0)
+    adj_cost = de00_bg + state_penalty[None, :]
+    best_bg_pos = np.argmin(adj_cost, axis=1)
+    best_bg_state = kept_arr[best_bg_pos]
+
+    if bg_dither_de_threshold > 0.0 and len(kept_arr) >= 2:
+        order = np.argsort(adj_cost, axis=1)
+        s1 = kept_arr[order[:, 0]]
+        s2 = kept_arr[order[:, 1]]
+        de_best = de00_bg[np.arange(len(bg_lab)), order[:, 0]]
+        bayer = (
+            np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]], dtype=np.float64) + 0.5
+        ) / 16.0
+        thr_full = np.tile(bayer, (h // 4 + 1, w // 4 + 1))[:h, :w].ravel()[bg_flat]
+        best_bg_state = np.where((de_best > bg_dither_de_threshold) & (thr_full < 0.35), s2, s1)
+
+    out_flat = full_state.ravel().copy()
+    out_flat[bg_flat] = best_bg_state
+    state_grid = out_flat.reshape(h, w)
+    sim_srgb = gamut.srgb[state_grid]
+
+    stats = {
+        "roi_fraction": round(float(np.mean(roi)), 4),
+        "unique_states_total": int(len(np.unique(state_grid))),
+        "unique_states_bg": int(len(np.unique(best_bg_state))),
+        "unique_states_full_unpruned": int(len(np.unique(full_state))),
+    }
+    return state_grid, sim_srgb, stats
+
+
+def match_image_direct_bg_optical_roi(
+    target_srgb: np.ndarray,
+    gamut: MultiFilamentGamut,
+    *,
+    roi_mask: np.ndarray | None = None,
+    top_k_ciede2000: int = 8,
+    roi_dither_de_threshold: float = 4.0,
+) -> tuple[np.ndarray, np.ndarray, dict[str, object]]:
+    """Hybrid ROI + Direct-Color Background (Phase 5 Strategy D):
+
+    Uses full Kubelka-Munk / Beer-Lambert optical stacking inside ``roi_mask`` (characters/faces)
+    and collapses the background cleanly onto direct solid filament slots (top_idx < 0) so
+    background gradient layers require zero translucent multi-layer transitions.
+    """
+    h, w, _ = target_srgb.shape
+    roi = np.ones((h, w), dtype=bool) if roi_mask is None else roi_mask.astype(bool)
+
+    full_state, _ = match_image_to_gamut(
+        target_srgb,
+        gamut,
+        top_k_ciede2000=top_k_ciede2000,
+        selective_dither_de_threshold=roi_dither_de_threshold,
+    )
+    solid_ids = np.where(gamut.top_idx < 0)[0]
+    t_lin = srgb_to_linear(np.clip(target_srgb, 0.0, 1.0))
+    t_lab = linear_rgb_to_lab(t_lin).reshape(-1, 3)
+    bg_flat = (~roi).ravel()
+    if np.any(bg_flat):
+        de_bg = delta_e_2000(t_lab[bg_flat][:, None, :], gamut.lab[solid_ids][None, :, :])
+        bg_states = solid_ids[np.argmin(de_bg, axis=1)]
+    else:
+        bg_states = np.empty(0, dtype=np.int64)
+
+    out_flat = full_state.ravel().copy()
+    if np.any(bg_flat):
+        out_flat[bg_flat] = bg_states
+    state_grid = out_flat.reshape(h, w)
+    sim_srgb = gamut.srgb[state_grid]
+
+    return state_grid, sim_srgb, {
+        "roi_fraction": round(float(np.mean(roi)), 4),
+        "unique_states_total": int(len(np.unique(state_grid))),
+        "unique_states_bg": int(len(np.unique(bg_states))) if len(bg_states) else 0,
+        "bg_mode": "direct_solid_only",
+    }

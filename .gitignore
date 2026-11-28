@@ -1,0 +1,46 @@
+# Python, Environments & Build Artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+dist_release/
+ci_artifacts/
+*.log
+.DS_Store
+Thumbs.db
+
+# Local Research Checkouts & Release Archives (never tracked in public repo)
+research/
+SurfaceForge_Phase6_Review_Bundle.zip
+fixtures/SurfaceForge_coupon_v0.zip
+*.gcode
+*.bgcode
+_slice_*/
+evidence/**/_slice_*/
+
+# Private Local PS5 CAD, Commercial Artwork & Generated Private 3MFs
+# Kept exclusively in owner workstation workspace
+local_private_cad/
+fixtures/SurfaceForge_Jason_Lucia_test.png
+examples/ps5-gta-vi/
+examples/demo_ps5_gtavi.sfproj.json
+examples/demo_ps5_dual_cover_gtavi.sfproj.json
+evidence/phase3_multicolor/
+evidence/phase3_ps5_jason_lucia/
+evidence/phase3_print_time/*.3mf
+evidence/phase4_full_cover/
+evidence/phase4_disc_study/
+evidence/phase4_slicer_audit/*.gcode
+evidence/phase5_disc_cover/
+evidence/prototype_02_portrait/
+evidence/phase6_ps5_nondestructive/*.3mf
+evidence/phase6_disc_optimization/*.3mf
+evidence/phase6_gui_screenshots/_e2e_exports/
+evidence/studio_exports/

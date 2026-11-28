@@ -1,0 +1,271 @@
+{
+  "fixture": {
+    "wavy_panel_stl": "fixtures\\wavy_panel.stl",
+    "calibration_gray_png": "fixtures\\calibration_gray.png",
+    "panel_dimensions_mm": [
+      100.0,
+      100.0,
+      3.2
+    ],
+    "grid_resolution": [
+      128,
+      128
+    ],
+    "panel_is_watertight": true,
+    "panel_volume_mm3": 32000.000000000004
+  },
+  "filaments": {
+    "base": {
+      "name": "PLA Matte Black",
+      "rgb": [
+        24,
+        24,
+        26
+      ],
+      "td_mm": 0.35
+    },
+    "top": {
+      "name": "PLA Ivory White",
+      "rgb": [
+        242,
+        240,
+        234
+      ],
+      "td_mm": 2.2
+    }
+  },
+  "approaches": {
+    "A_direct_color": {
+      "runtime_s": 1.2304,
+      "peak_ram_mb": 37.02,
+      "total_triangles": 133808,
+      "total_volume_mm3": 32000.0,
+      "volume_diff_vs_panel_mm3": 0.0,
+      "max_outer_deviation_mm": 0.0,
+      "mean_delta_e_76": 17.315,
+      "p95_delta_e_76": 38.997,
+      "blurred_mean_delta_e_76": 15.382,
+      "rmse_luminance": 0.2406,
+      "threemf_file": "evidence\\prototype_01\\direct_color.3mf",
+      "threemf_size_kb": 1391.4,
+      "threemf_validation": {
+        "file": "evidence\\prototype_01\\direct_color.3mf",
+        "size_bytes": 1424786,
+        "unit": "millimeter",
+        "xml_mesh_objects": 3,
+        "reloaded_geometries": 3,
+        "geometries": {
+          "Black_Base": {
+            "vertices": 32768,
+            "faces": 65532,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 25600.0
+          },
+          "Black_Surface": {
+            "vertices": 20884,
+            "faces": 41768,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 3925.5502495609176
+          },
+          "White_Surface": {
+            "vertices": 13258,
+            "faces": 26508,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 2474.449750439082
+          }
+        }
+      },
+      "printability": {
+        "printer": "Anycubic Kobra 3 + 2x ACE Pro",
+        "extents_mm": [
+          100.0,
+          100.0,
+          16.198623234236845
+        ],
+        "fits_build_volume": true,
+        "all_watertight": true,
+        "all_positive_volume": true,
+        "material_count": 3,
+        "within_max_colors": true,
+        "min_positive_thickness_mm": 0.64,
+        "thickness_ge_min_layer": true,
+        "meshes": {
+          "Black_Base": {
+            "vertices": 32768,
+            "faces": 65532,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 25600.000000000004
+          },
+          "Black_Surface": {
+            "vertices": 20884,
+            "faces": 41768,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 3925.5502511005047
+          },
+          "White_Surface": {
+            "vertices": 13258,
+            "faces": 26508,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 2474.449748899499
+          }
+        }
+      }
+    },
+    "B_dithering_fs": {
+      "runtime_s": 2.7181,
+      "peak_ram_mb": 44.31,
+      "total_triangles": 186020,
+      "total_volume_mm3": 31983.976,
+      "volume_diff_vs_panel_mm3": -16.0243,
+      "max_outer_deviation_mm": 0.0,
+      "mean_delta_e_76": 26.342,
+      "p95_delta_e_76": 74.455,
+      "blurred_mean_delta_e_76": 18.21,
+      "rmse_luminance": 0.3786,
+      "threemf_file": "evidence\\prototype_01\\dithering.3mf",
+      "threemf_size_kb": 1927.8,
+      "threemf_validation": {
+        "file": "evidence\\prototype_01\\dithering.3mf",
+        "size_bytes": 1974062,
+        "unit": "millimeter",
+        "xml_mesh_objects": 3,
+        "reloaded_geometries": 3,
+        "geometries": {
+          "Black_Base": {
+            "vertices": 32768,
+            "faces": 65532,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 25600.0
+          },
+          "Black_Surface": {
+            "vertices": 33212,
+            "faces": 64700,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 3605.652660428857
+          },
+          "White_Surface": {
+            "vertices": 31170,
+            "faces": 55788,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 2778.32301026676
+          }
+        }
+      },
+      "printability": {
+        "printer": "Anycubic Kobra 3 + 2x ACE Pro",
+        "extents_mm": [
+          100.0,
+          100.0,
+          16.198623234236845
+        ],
+        "fits_build_volume": true,
+        "all_watertight": true,
+        "all_positive_volume": true,
+        "material_count": 3,
+        "within_max_colors": true,
+        "min_positive_thickness_mm": 0.64,
+        "thickness_ge_min_layer": true,
+        "meshes": {
+          "Black_Base": {
+            "vertices": 32768,
+            "faces": 65532,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 25600.000000000004
+          },
+          "Black_Surface": {
+            "vertices": 33212,
+            "faces": 64700,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 3605.652655465314
+          },
+          "White_Surface": {
+            "vertices": 31170,
+            "faces": 55788,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 2778.323000806004
+          }
+        }
+      }
+    },
+    "C_optical_conformal": {
+      "runtime_s": 0.1296,
+      "peak_ram_mb": 37.64,
+      "total_triangles": 131064,
+      "total_volume_mm3": 32000.0,
+      "volume_diff_vs_panel_mm3": 0.0,
+      "max_outer_deviation_mm": 0.0,
+      "mean_delta_e_76": 22.192,
+      "p95_delta_e_76": 53.24,
+      "blurred_mean_delta_e_76": 20.779,
+      "rmse_luminance": 0.164,
+      "threemf_file": "evidence\\prototype_01\\optical_conformal.3mf",
+      "threemf_size_kb": 1468.9,
+      "threemf_validation": {
+        "file": "evidence\\prototype_01\\optical_conformal.3mf",
+        "size_bytes": 1504166,
+        "unit": "millimeter",
+        "xml_mesh_objects": 2,
+        "reloaded_geometries": 2,
+        "geometries": {
+          "Black_Substrate": {
+            "vertices": 32768,
+            "faces": 65532,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 29774.823041523316
+          },
+          "White_Translucent": {
+            "vertices": 32768,
+            "faces": 65532,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 2225.1769584766776
+          }
+        }
+      },
+      "printability": {
+        "printer": "Anycubic Kobra 3 + 2x ACE Pro",
+        "extents_mm": [
+          100.0,
+          100.0,
+          16.198623234236845
+        ],
+        "fits_build_volume": true,
+        "all_watertight": true,
+        "all_positive_volume": true,
+        "material_count": 2,
+        "within_max_colors": true,
+        "min_positive_thickness_mm": 0.08,
+        "thickness_ge_min_layer": true,
+        "meshes": {
+          "Black_Substrate": {
+            "vertices": 32768,
+            "faces": 65532,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 29774.822943462306
+          },
+          "White_Translucent": {
+            "vertices": 32768,
+            "faces": 65532,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 2225.1770565376987
+          }
+        }
+      }
+    }
+  }
+}

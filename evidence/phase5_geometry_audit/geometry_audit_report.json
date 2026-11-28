@@ -1,0 +1,35 @@
+{
+  "evaluated_grid": [
+    320,
+    220
+  ],
+  "eval_pitch_mm": [
+    1.211,
+    1.185
+  ],
+  "phase4_generation_pitch_mm": 1.447,
+  "footprint_coverage_pct": 99.38,
+  "missed_perimeter_boundary_pct": 0.62,
+  "outer_surface_deviation_mm": {
+    "mean": 0.0015,
+    "p95": 0.0045,
+    "max": 1.2005,
+    "std_dev": 0.0156
+  },
+  "wall_zone_2hit_thickness_mm": {
+    "orig_median": 2.869,
+    "gen_median": 2.869,
+    "rear_deviation_p95_mm": 0.0152
+  },
+  "rear_clips_and_ribs_audit": {
+    "multi_hit_clip_area_pct": 0.47,
+    "orig_clip_protrusion_volume_cm3": 3.254,
+    "gen_clip_protrusion_volume_cm3": 0.089,
+    "clip_protrusion_retained_pct": 2.7,
+    "honest_finding": "Phase 4 modules preserve the structural 2.88 mm curved shell and avoid cutting through clip zones, BUT the protruding rear mounting hooks (>3.2 mm depth from +X outer skin, ~3.25 cm3 in CAD) were truncated at the structural wall depth because heightfield sampling captured only the 2nd ray hit. Integrating original rear hook/clip meshes into Core_Structural is required before physical snap-fit testing on PS5."
+  },
+  "seam_step_continuity_mm": {
+    "z_seam_p95_step_mm": 0.2366,
+    "y_seam_p95_step_mm": 0.0981
+  }
+}

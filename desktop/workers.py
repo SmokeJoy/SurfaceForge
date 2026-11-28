@@ -1,0 +1,484 @@
+"""Asynchronous QThread workers for SurfaceForge Studio v0.2 Alpha (Non-Destructive Engine + offline slicer)."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+import shutil
+import tempfile
+import time
+import numpy as np
+from PIL import Image
+from PySide6.QtCore import QThread, Signal
+from scipy.interpolate import RegularGridInterpolator
+from scipy.ndimage import distance_transform_edt
+import trimesh
+
+from desktop.project_io import StudioProject
+from engine.export.threemf import MaterialSpec, export_multimaterial_3mf, validate_3mf_archive
+from engine.geometry.conformal_layers import _build_cell_mask_solid, _cell_thickness_to_nodal, compute_surface_normals
+from engine.geometry.nondestructive_engine import (
+    PaintableSurfaceMask,
+    ProtectedGeometryMask,
+    apply_nondestructive_surface_painting,
+    trimesh_to_manifold,
+)
+from engine.geometry.wavy_fixture import WavySurfaceSpec
+from engine.optics.beer_lambert import Filament
+from engine.optics.metrics import evaluate_image_metrics
+from engine.optics.multifilament import (
+    build_multifilament_gamut,
+    match_image_adaptive_swap_budget,
+    match_image_to_gamut,
+)
+from engine.optics.quality_presets import get_quality_preset
+from engine.printability.plate_splitter import evaluate_plate_fit, find_optimal_split_lines
+from engine.slicer.anycubic_profiles import slice_with_versioned_profile
+from prototypes.phase5_print_optimization import analyze_gcode_breakdown
+
+
+@dataclass(frozen=True)
+class MeshSurfaceSpec(WavySurfaceSpec):
+    """Arbitrary STL/OBJ/3MF surface sampled along user-selected axis (+Z or +X)."""
+
+    _z_top_grid: np.ndarray | None = None
+    _z_bot_grid: np.ndarray | None = None
+    _top_interp: RegularGridInterpolator | None = None
+    _bot_interp: RegularGridInterpolator | None = None
+
+    def eval_z_top(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        assert self._top_interp is not None
+        pts = np.column_stack([np.clip(y.ravel(), 0.0, self.height_mm), np.clip(x.ravel(), 0.0, self.width_mm)])
+        return self._top_interp(pts).reshape(x.shape)
+
+    def eval_z_bottom(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        assert self._bot_interp is not None
+        pts = np.column_stack([np.clip(y.ravel(), 0.0, self.height_mm), np.clip(x.ravel(), 0.0, self.width_mm)])
+        return self._bot_interp(pts).reshape(x.shape)
+
+
+def sample_arbitrary_mesh_to_grid(
+    mesh_path: Path,
+    axis: str = "+Z",
+    nx: int = 120,
+    ny: int = 160,
+) -> tuple[MeshSurfaceSpec, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Load STL/OBJ/3MF and sample outer/inner shell along '+Z' or '+X' into bed coords."""
+    loaded = trimesh.load(mesh_path, force="mesh")
+    bmin, bmax = loaded.bounds
+
+    if axis == "+X":
+        ys = np.linspace(float(bmin[1]), float(bmax[1]), nx, dtype=np.float64)
+        zs = np.linspace(float(bmin[2]), float(bmax[2]), ny, dtype=np.float64)
+        u_grid, v_grid = np.meshgrid(ys, zs)
+        origins = np.column_stack([np.full(u_grid.size, float(bmax[0]) + 15.0), u_grid.ravel(), v_grid.ravel()])
+        dirs = np.tile([-1.0, 0.0, 0.0], (u_grid.size, 1))
+        width = float(bmax[1] - bmin[1])
+        height = float(bmax[2] - bmin[2])
+        depth_idx = 0
+    else:
+        xs = np.linspace(float(bmin[0]), float(bmax[0]), nx, dtype=np.float64)
+        ys = np.linspace(float(bmin[1]), float(bmax[1]), ny, dtype=np.float64)
+        u_grid, v_grid = np.meshgrid(xs, ys)
+        origins = np.column_stack([u_grid.ravel(), v_grid.ravel(), np.full(u_grid.size, float(bmax[2]) + 15.0)])
+        dirs = np.tile([0.0, 0.0, -1.0], (u_grid.size, 1))
+        width = float(bmax[0] - bmin[0])
+        height = float(bmax[1] - bmin[1])
+        depth_idx = 2
+
+    locs, rids, _ = loaded.ray.intersects_location(origins, dirs, multiple_hits=True)
+    buckets: dict[int, list[float]] = defaultdict(list)
+    for loc, rid in zip(locs, rids):
+        buckets[int(rid)].append(float(loc[depth_idx]))
+
+    d_top = np.full(u_grid.size, np.nan)
+    d_bot = np.full(u_grid.size, np.nan)
+    for rid, hits in buckets.items():
+        hs = sorted(hits, reverse=True)
+        d_top[rid] = hs[0]
+        d_bot[rid] = hs[1] if len(hs) >= 2 else (hs[0] - 2.6)
+
+    valid = np.isfinite(d_top).reshape(ny, nx)
+    d_top_g = d_top.reshape(ny, nx)
+    d_bot_g = d_bot.reshape(ny, nx)
+    if not np.all(valid) and np.any(valid):
+        _, idx = distance_transform_edt(~valid, return_indices=True)
+        d_top_f = d_top_g[tuple(idx)]
+        d_bot_f = d_bot_g[tuple(idx)]
+    else:
+        d_top_f = np.nan_to_num(d_top_g, nan=2.6)
+        d_bot_f = np.nan_to_num(d_bot_g, nan=0.0)
+
+    wall = np.clip(d_top_f - d_bot_f, 1.8, 12.0)
+    xs_p = np.linspace(0.0, width, nx, dtype=np.float64)
+    ys_p = np.linspace(0.0, height, ny, dtype=np.float64)
+    xp_g, yp_g = np.meshgrid(xs_p, ys_p)
+    A = np.column_stack([xp_g[valid], yp_g[valid], np.ones(int(valid.sum()))])
+    coef, _, _, _ = np.linalg.lstsq(A, d_top_f[valid], rcond=None)
+    curv = d_top_f - (coef[0] * xp_g + coef[1] * yp_g + coef[2])
+    z_bot_raw = curv - wall
+    z_shift = -float(np.min(z_bot_raw[valid])) if np.any(valid) else 0.0
+    z_top_g = curv + z_shift
+    z_bot_g = z_top_g - wall
+
+    top_i = RegularGridInterpolator((ys_p, xs_p), z_top_g, bounds_error=False, fill_value=None)
+    bot_i = RegularGridInterpolator((ys_p, xs_p), z_bot_g, bounds_error=False, fill_value=None)
+    spec = MeshSurfaceSpec(
+        width_mm=width,
+        height_mm=height,
+        base_thickness_mm=float(np.median(wall[valid])) if np.any(valid) else 2.6,
+        amp_x_mm=0.0,
+        amp_y_mm=0.0,
+        nx=nx,
+        ny=ny,
+        _z_top_grid=z_top_g,
+        _z_bot_grid=z_bot_g,
+        _top_interp=top_i,
+        _bot_interp=bot_i,
+    )
+    return spec, xp_g, yp_g, z_top_g, valid
+
+
+def apply_image_transform_to_grid(
+    img_path: Path,
+    nx: int,
+    ny: int,
+    offset_xy: tuple[float, float] = (0.0, 0.0),
+    scale: float = 1.0,
+    rotation_deg: float = 0.0,
+) -> np.ndarray:
+    """Place, scale, and rotate PNG/JPEG artwork onto (ny, nx) nodal array preserving aspect ratio."""
+    src = Image.open(img_path).convert("RGB")
+    if abs(rotation_deg) > 1e-3:
+        src = src.rotate(-rotation_deg, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=(24, 24, 26))
+    sw, sh = src.size
+    canvas = Image.new("RGB", (nx, ny), (24, 24, 26))
+    fit_ratio = min(nx / max(sw, 1), ny / max(sh, 1)) * max(scale, 0.05)
+    nw = max(4, int(round(sw * fit_ratio)))
+    nh = max(4, int(round(sh * fit_ratio)))
+    resized = src.resize((nw, nh), Image.Resampling.LANCZOS)
+    px = int(round((nx - nw) * 0.5 + offset_xy[0] * nx * 0.5))
+    py = int(round((ny - nh) * 0.5 + offset_xy[1] * ny * 0.5))
+    canvas.paste(resized, (px, py))
+    return np.flipud(np.asarray(canvas, dtype=np.float64) / 255.0)
+
+
+def _sample_parts_for_viewport(
+    parts: list[tuple[str, trimesh.Trimesh, MaterialSpec]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]]:
+    """Create per-material & combined point clouds for interactive Studio 3D viewport filtering."""
+    all_p, all_c, all_n = [], [], []
+    layers: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    for pname, mesh, spec in parts:
+        if len(mesh.faces) == 0:
+            continue
+        n_samp = max(1200, min(14000, len(mesh.faces) * 3))
+        pts, f_idx = mesh.sample(n_samp, return_index=True)
+        nrms = mesh.face_normals[f_idx]
+        rgb01 = np.array([spec.rgb[0] / 255.0, spec.rgb[1] / 255.0, spec.rgb[2] / 255.0], dtype=np.float64)
+        cols = np.tile(rgb01, (len(pts), 1))
+        layers[pname] = (pts, cols, nrms)
+        all_p.append(pts)
+        all_c.append(cols)
+        all_n.append(nrms)
+    if not all_p:
+        return np.zeros((0, 3)), np.zeros((0, 3)), np.zeros((0, 3)), {}
+    return np.vstack(all_p), np.vstack(all_c), np.vstack(all_n), layers
+
+
+class EngineRunWorker(QThread):
+    """Run SurfaceForge Non-Destructive or Conformal engine, splitting, and multi-part 3MF export off GUI thread."""
+
+    progress = Signal(int, str)
+    finished_ok = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, project: StudioProject) -> None:
+        super().__init__()
+        self.project = project
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        try:
+            t0 = time.perf_counter()
+            self.progress.emit(8, "Inizializzazione filamenti e preset qualità...")
+            filaments = [
+                Filament(f.name, tuple(int(c) for c in f.rgb), td_mm=float(f.td_mm))
+                for f in self.project.filaments[:8]
+            ]
+            if not filaments:
+                raise ValueError("Selezionare almeno 1 filamento.")
+
+            preset = get_quality_preset(self.project.quality_preset or "BALANCED")
+            model_p = Path(self.project.model_path)
+            if not model_p.is_absolute():
+                model_p = Path(__file__).resolve().parent.parent / model_p
+            img_p = Path(self.project.image_path)
+            if not img_p.is_absolute():
+                img_p = Path(__file__).resolve().parent.parent / img_p
+            if not img_p.is_file():
+                raise FileNotFoundError(f"Immagine non trovata: {img_p}")
+
+            out_dir = Path(self.project.output_dir)
+            if not out_dir.is_absolute():
+                out_dir = Path(__file__).resolve().parent.parent / out_dir
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            # Preferred path in v0.2 Alpha: Exact Boolean Non-Destructive Engine on valid 3D mesh
+            can_nondestructive = False
+            orig_mesh = None
+            orig_mf = None
+            if self.project.use_nondestructive_engine and model_p.is_file() and model_p.suffix.lower() in {".stl", ".obj", ".3mf"}:
+                try:
+                    orig_mesh = trimesh.load(model_p, force="mesh")
+                    orig_mf = trimesh_to_manifold(orig_mesh, allow_repair=True)
+                    can_nondestructive = True
+                except Exception:
+                    can_nondestructive = False
+
+            if can_nondestructive and orig_mesh is not None and orig_mf is not None:
+                self.progress.emit(28, "Analisi spessori locali & zone protette (Motore Non-Distruttivo)...")
+                nx = 84
+                ny = 64
+                transformed = apply_image_transform_to_grid(
+                    img_p, 240, 180,
+                    offset_xy=(float(self.project.image_offset_xy[0]), float(self.project.image_offset_xy[1])),
+                    scale=float(self.project.image_scale),
+                    rotation_deg=float(self.project.image_rotation_deg),
+                )
+                pil_img = Image.fromarray(np.round(np.flipud(transformed) * 255.0).astype(np.uint8))
+
+                prot_boxes = [((float(b[0][0]), float(b[0][1]), float(b[0][2])), (float(b[1][0]), float(b[1][1]), float(b[1][2]))) for b in self.project.protected_boxes]
+                pmask = PaintableSurfaceMask(mode=self.project.decorable_axis or "+Z", min_normal_cos=0.25)
+                prot_mask = ProtectedGeometryMask(
+                    protected_boxes_min_max=prot_boxes,
+                    min_structural_wall_mm=float(self.project.min_structural_wall_mm),
+                    protect_multi_hit_rear=True,
+                    protect_low_thickness_fallback="direct_color",
+                )
+
+                self.progress.emit(52, "Esecuzione booleane esatte manifold3d + ottica Kubelka-Munk...")
+                nd_res = apply_nondestructive_surface_painting(
+                    orig_mesh,
+                    pil_img,
+                    filaments,
+                    paint_mask=pmask,
+                    protected_mask=prot_mask,
+                    optical_model="kubelka_munk",
+                    matching_mode=self.project.optical_mode or preset.optical_mode,
+                    layer_height_mm=float(self.project.layer_height_mm),
+                    max_top_layers=preset.max_top_layers,
+                    selective_dither_de=preset.selective_dither_de,
+                    nx=nx,
+                    ny=ny,
+                    orig_manifold=orig_mf,
+                )
+
+                if self._cancelled:
+                    return
+
+                self.progress.emit(80, "Esportazione 3MF watertight multi-materiale...")
+                parts: list[tuple[str, trimesh.Trimesh, MaterialSpec]] = []
+                used_indices = sorted({idx for _, idx in nd_res.meshes.values()})
+                slot_remap = {orig: (i + 1 if preset.prune_unused_module_slots else orig + 1) for i, orig in enumerate(used_indices)}
+                for mname, (mm, f_idx) in nd_res.meshes.items():
+                    fil = filaments[f_idx]
+                    parts.append((mname, mm, MaterialSpec(fil.name, fil.rgb, slot_remap[f_idx])))
+
+                ext = orig_mesh.bounds[1] - orig_mesh.bounds[0]
+                out_3mf = out_dir / "studio_nondestructive_export.3mf"
+                span_y = float(ext[1])
+                bed_cy = min(125.0, 14.0 + 0.5 * span_y) if span_y <= 155.0 else 125.0
+                export_multimaterial_3mf(parts, out_3mf, bed_center_xy=(125.0, bed_cy))
+                val = validate_3mf_archive(out_3mf)
+
+                pts_3d, cols_3d, nrms_3d, layers = _sample_parts_for_viewport(parts)
+                # Protected point preview: rear features where core differs / protrudes below median Z
+                core_m = nd_res.meshes.get("StructuralCore_F0", next(iter(nd_res.meshes.values())))[0]
+                prot_pts = core_m.sample(min(4000, max(500, len(core_m.faces))))
+                if len(prot_pts) > 0:
+                    z_thresh = float(np.percentile(prot_pts[:, 2], 22))
+                    prot_pts = prot_pts[prot_pts[:, 2] <= z_thresh]
+
+                split_info = {
+                    "engine": "NonDestructiveBoolean (manifold3d)",
+                    "fits_single_kobra3_bed": bool(ext[0] <= 240.0 and ext[1] <= 240.0),
+                    "bounds_mm": [round(float(ext[0]), 2), round(float(ext[1]), 2), round(float(ext[2]), 2)],
+                    "active_colors_exported": len(set(slot_remap.values())),
+                    "threemf_validation": val,
+                }
+                self.progress.emit(100, "Completato (Motore Non-Distruttivo)!")
+                self.finished_ok.emit({
+                    "elapsed_s": round(time.perf_counter() - t0, 2),
+                    "engine_used": "nondestructive_boolean",
+                    "metrics": nd_res.metrics,
+                    "collision_audit": nd_res.collision_audit,
+                    "thickness_audit": nd_res.thickness_audit,
+                    "split_summary": split_info,
+                    "exported_3mf": [str(out_3mf)],
+                    "target_srgb": nd_res.target_srgb,
+                    "simulated_srgb": nd_res.simulated_srgb,
+                    "pts_3d": pts_3d,
+                    "cols_3d": cols_3d,
+                    "nrms_3d": nrms_3d,
+                    "material_layers": layers,
+                    "protected_pts": prot_pts,
+                })
+                return
+
+            # Fallback path for abstract fixtures without STL or non-manifold raw scan
+            self.progress.emit(22, "Campionamento superficie 3D decorabile (Conformal Fallback)...")
+            if model_p.is_file() and model_p.suffix.lower() in {".stl", ".obj", ".3mf"}:
+                spec, xp_g, yp_g, z_top_g, valid_nodes = sample_arbitrary_mesh_to_grid(
+                    model_p, axis=self.project.decorable_axis, nx=120, ny=160
+                )
+                z_bot_g = spec._z_bot_grid
+            else:
+                spec = WavySurfaceSpec(width_mm=130.0, height_mm=180.0, base_thickness_mm=2.8, amp_x_mm=2.2, amp_y_mm=1.2, nx=120, ny=160)
+                xp_g, yp_g = spec.grid_xy()
+                z_top_g = spec.eval_z_top(xp_g, yp_g)
+                z_bot_g = spec.eval_z_bottom(xp_g, yp_g)
+                valid_nodes = np.ones((spec.ny, spec.nx), dtype=bool)
+
+            if self._cancelled:
+                return
+
+            self.progress.emit(45, "Proiezione immagine e calcolo LUT ottica...")
+            target_nodal = apply_image_transform_to_grid(
+                img_p,
+                spec.nx,
+                spec.ny,
+                offset_xy=(float(self.project.image_offset_xy[0]), float(self.project.image_offset_xy[1])),
+                scale=float(self.project.image_scale),
+                rotation_deg=float(self.project.image_rotation_deg),
+            )
+            target_cell = 0.25 * (target_nodal[:-1, :-1] + target_nodal[:-1, 1:] + target_nodal[1:, :-1] + target_nodal[1:, 1:])
+            lh = float(self.project.layer_height_mm)
+            gamut = build_multifilament_gamut(filaments, model="kubelka_munk", layer_height_mm=lh, max_top_layers=preset.max_top_layers)
+            yy_c, xx_c = np.mgrid[0 : spec.ny - 1, 0 : spec.nx - 1]
+            roi_c = (np.abs(xx_c / (spec.nx - 2) - 0.5) < 0.30) & (np.abs(yy_c / (spec.ny - 2) - 0.5) < 0.32)
+            state_cell, sim_cell, _ = match_image_adaptive_swap_budget(target_cell, gamut, roi_mask=roi_c)
+
+            sim_nodal = np.zeros_like(target_nodal)
+            sim_nodal[:-1, :-1] = sim_cell
+            sim_nodal[-1, :-1] = sim_cell[-1, :]
+            sim_nodal[:-1, -1] = sim_cell[:, -1]
+            sim_nodal[-1, -1] = sim_cell[-1, -1]
+
+            v_cells = valid_nodes[:-1, :-1] & valid_nodes[:-1, 1:] & valid_nodes[1:, :-1] & valid_nodes[1:, 1:]
+            xs_vec = xp_g[0, :-1]
+            ys_vec = yp_g[:-1, 0]
+            pts_xy = np.column_stack([xp_g[valid_nodes], yp_g[valid_nodes]])
+            fit_single = evaluate_plate_fit(pts_xy, brim_mm=5.0, prime_tower_mm=(35.0, 35.0))
+            if fit_single.fits or not self.project.auto_split_kobra3:
+                split_info = {"module_count": 1, "all_modules_fit_kobra3": fit_single.fits}
+                tile_ranges = [(1, (0, spec.nx - 1), (0, spec.ny - 1))]
+            else:
+                plans, split_info = find_optimal_split_lines(v_cells, xs_vec, ys_vec, brim_mm=5.0, prime_tower_mm=(35.0, 35.0))
+                tile_ranges = [(p.module_id, p.y_idx_range, p.z_idx_range) for p in plans]
+
+            exported_paths: list[str] = []
+            normals = compute_surface_normals(xp_g, yp_g, z_top_g)
+            nz_nodal = np.clip(normals[..., 2], 0.40, 1.0)
+            nz_cell = 0.25 * (nz_nodal[:-1, :-1] + nz_nodal[:-1, 1:] + nz_nodal[1:, :-1] + nz_nodal[1:, 1:])
+            b_cell = gamut.base_idx[state_cell]
+            t_cell = gamut.top_idx[state_cell]
+            mm_cell = gamut.top_mm[state_cell]
+            last_parts = []
+            for mid, (i0, i1), (j0, j1) in tile_ranges:
+                ni1, nj1 = min(i1 + 1, spec.nx), min(j1 + 1, spec.ny)
+                xg_s, yg_s, zt_s, zb_s = xp_g[j0:nj1, i0:ni1], yp_g[j0:nj1, i0:ni1], z_top_g[j0:nj1, i0:ni1], z_bot_g[j0:nj1, i0:ni1]
+                vc_s = v_cells[j0 : nj1 - 1, i0 : ni1 - 1]
+                if not np.any(vc_s):
+                    continue
+                sc_t, sc_b, sc_mm, nz_s = t_cell[j0 : nj1 - 1, i0 : ni1 - 1], b_cell[j0 : nj1 - 1, i0 : ni1 - 1], mm_cell[j0 : nj1 - 1, i0 : ni1 - 1], nz_cell[j0 : nj1 - 1, i0 : ni1 - 1]
+                max_shell_tz = max(float(min(4 * lh / 0.40, float(np.min(zt_s - zb_s)) - 1.0)), lh + 0.16)
+                z_base_top = zt_s - max_shell_tz
+                parts = [("Core_Structural", _build_cell_mask_solid(xg_s, yg_s, z_base_top, zb_s, vc_s), MaterialSpec(filaments[0].name, filaments[0].rgb, 1))]
+                surf_fil = np.where(sc_t >= 0, sc_t, sc_b)
+                tz_surf = np.where(sc_t >= 0, np.clip(sc_mm / nz_s, lh, max_shell_tz - 0.16), max_shell_tz)
+                for f_idx, fil in enumerate(filaments):
+                    sm = vc_s & (surf_fil == f_idx)
+                    if np.any(sm):
+                        tz_n = np.minimum(_cell_thickness_to_nodal(tz_surf, sm, lh), max_shell_tz)
+                        m_s = _build_cell_mask_solid(xg_s, yg_s, zt_s, zt_s - tz_n, sm)
+                        if len(m_s.vertices) > 0:
+                            parts.append((f"Surface_F{f_idx}", m_s, MaterialSpec(fil.name, fil.rgb, f_idx + 1)))
+                out_3mf = out_dir / f"studio_export_mod_{mid}.3mf"
+                span_x = float(xg_s.max() - xg_s.min())
+                export_multimaterial_3mf(parts, out_3mf, bed_center_xy=(min(127.5, 10.0 + 0.5 * span_x), 127.5))
+                validate_3mf_archive(out_3mf)
+                exported_paths.append(str(out_3mf))
+                last_parts = parts
+
+            metrics = evaluate_image_metrics(target_nodal, sim_nodal, blur_sigma_px=1.5)
+            pts_3d = np.stack([xp_g[valid_nodes], yp_g[valid_nodes], z_top_g[valid_nodes]], axis=-1)
+            cols_3d = sim_nodal[valid_nodes]
+            nrms_3d = normals[valid_nodes]
+            _, _, _, layers = _sample_parts_for_viewport(last_parts) if last_parts else (None, None, None, {})
+            self.progress.emit(100, "Completato!")
+            self.finished_ok.emit({
+                "elapsed_s": round(time.perf_counter() - t0, 2),
+                "engine_used": "conformal_grid_fallback",
+                "metrics": {k: round(v, 4) for k, v in metrics.items()},
+                "collision_audit": {"note": "Conformal fallback without source manifold"},
+                "thickness_audit": {},
+                "split_summary": split_info,
+                "exported_3mf": exported_paths,
+                "target_srgb": target_nodal,
+                "simulated_srgb": sim_nodal,
+                "pts_3d": pts_3d,
+                "cols_3d": cols_3d,
+                "nrms_3d": nrms_3d,
+                "material_layers": layers,
+                "protected_pts": None,
+            })
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class OfflineSlicerWorker(QThread):
+    """Run AnycubicSlicerNext offline 8-slot slicing without dispatching any print job."""
+
+    progress = Signal(int, str)
+    finished_ok = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, threemf_path: Path, project: StudioProject) -> None:
+        super().__init__()
+        self.threemf_path = threemf_path
+        self.project = project
+
+    def run(self) -> None:
+        work = Path(tempfile.mkdtemp(prefix="sf_studio_slice_"))
+        try:
+            self.progress.emit(20, f"Slicing offline di {self.threemf_path.name} in AnycubicSlicerNext...")
+            n_col = min(8, max(2, len(self.project.filaments)))
+            ok, gcode, err = slice_with_versioned_profile(
+                self.threemf_path,
+                nozzle_mm=float(self.project.nozzle_mm),
+                layer_height_mm=float(self.project.layer_height_mm),
+                n_active_colors=n_col,
+                sparse_infill_density=self.project.infill_density,
+                enable_support=1,
+                wipe_tower_xy=(175.0, 185.0),
+                arrange=0,
+                work_dir=work,
+            )
+            if not ok or gcode is None:
+                self.failed.emit(f"Slicing fallito: {err}")
+                return
+            self.progress.emit(85, "Analisi G-code (tempi, grammi, T0..T7)...")
+            bd = analyze_gcode_breakdown(gcode)
+            bd["threemf"] = str(self.threemf_path)
+            bd["offline_only_note"] = "Slicing locale offline completato; nessuna stampa fisica avviata."
+            self.progress.emit(100, "Slicing offline completato!")
+            self.finished_ok.emit(bd)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)

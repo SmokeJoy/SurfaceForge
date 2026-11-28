@@ -1,0 +1,53 @@
+{
+  "protocol": {
+    "image": "fixtures\\SurfaceForge_Jason_Lucia_test.png",
+    "dimensions_mm": [
+      90.0,
+      90.0
+    ],
+    "nozzle_mm": 0.4,
+    "layer_height_mm": 0.08,
+    "filaments": [
+      "PLA Black (#18181A)",
+      "PLA White (#F2F0EA)"
+    ],
+    "optical_params_source": "simulated (uncalibrated literature priors)"
+  },
+  "surfaceforge_beer_lambert": {
+    "metrics": {
+      "rmse_luminance": 0.1352,
+      "mean_delta_e_76": 9.0944,
+      "p95_delta_e_76": 26.1341,
+      "mean_delta_e_2000": 7.2553,
+      "p95_delta_e_2000": 21.9143,
+      "blurred_delta_e_76": 5.7591,
+      "blurred_delta_e_2000": 4.6956,
+      "ssim": 0.791,
+      "edge_grad_corr": 0.7665,
+      "edge_grad_rmse": 0.5185
+    },
+    "min_thickness_mm": 0.08,
+    "max_thickness_mm": 0.96
+  },
+  "surfaceforge_kubelka_munk": {
+    "metrics": {
+      "rmse_luminance": 0.1608,
+      "mean_delta_e_76": 9.9078,
+      "p95_delta_e_76": 27.019,
+      "mean_delta_e_2000": 7.5833,
+      "p95_delta_e_2000": 23.4913,
+      "blurred_delta_e_76": 6.2555,
+      "blurred_delta_e_2000": 4.743,
+      "ssim": 0.7724,
+      "edge_grad_corr": 0.7431,
+      "edge_grad_rmse": 0.5473
+    },
+    "min_thickness_mm": 0.08,
+    "max_thickness_mm": 0.96,
+    "preview_path": "benchmarks\\hueforge_comparison\\surfaceforge_monochrome_008mm_preview.png"
+  },
+  "hueforge_comparison": {
+    "status": "NOT_RUN_NO_HUEFORGE_ARTIFACT",
+    "note": "No legitimate HueForge reference output provided yet; cannot claim superiority or parity vs HueForge."
+  }
+}

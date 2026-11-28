@@ -1,0 +1,228 @@
+{
+  "source_dir": "<SURFACEFORGE_LOCAL_CAD_DIR>",
+  "kobra3_volume_mm": [
+    250.0,
+    250.0,
+    260.0
+  ],
+  "parts": {
+    "Cover_Disc_Inferiore_mm.obj": {
+      "exists": true,
+      "vertices": 7222,
+      "faces": 14576,
+      "components": 11,
+      "is_watertight": false,
+      "is_winding_consistent": true,
+      "volume_cm3": null,
+      "bounds_min_mm": [
+        -22.26,
+        -130.14,
+        0.0
+      ],
+      "bounds_max_mm": [
+        22.26,
+        130.14,
+        205.0
+      ],
+      "extents_mm": [
+        44.53,
+        260.27,
+        205.0
+      ],
+      "fits_kobra3_part_alone": false,
+      "ray_along_X": {
+        "axis": "X",
+        "rays_cast": 285,
+        "hit_rays": 285,
+        "simple_2_hit_pct": 86.0,
+        "multi_hit_overhang_pct": 14.0,
+        "outer_normal_cos_min": 0.206,
+        "outer_normal_cos_median": 0.992,
+        "wall_thickness_p10_mm": 2.21,
+        "wall_thickness_median_mm": 2.86,
+        "wall_thickness_p90_mm": 4.72
+      },
+      "ray_along_Y": {
+        "axis": "Y",
+        "rays_cast": 45,
+        "hit_rays": 40,
+        "simple_2_hit_pct": 20.0,
+        "multi_hit_overhang_pct": 80.0,
+        "outer_normal_cos_min": 0.315,
+        "outer_normal_cos_median": 0.773,
+        "wall_thickness_p10_mm": 2.34,
+        "wall_thickness_median_mm": 3.67,
+        "wall_thickness_p90_mm": 7.31
+      }
+    },
+    "Cover_Disc_Superiore_mm.obj": {
+      "exists": true,
+      "vertices": 63097,
+      "faces": 126349,
+      "components": 126,
+      "is_watertight": false,
+      "is_winding_consistent": false,
+      "volume_cm3": null,
+      "bounds_min_mm": [
+        -12.29,
+        -130.88,
+        205.0
+      ],
+      "bounds_max_mm": [
+        14.63,
+        128.99,
+        387.9
+      ],
+      "extents_mm": [
+        26.92,
+        259.87,
+        182.9
+      ],
+      "fits_kobra3_part_alone": true,
+      "ray_along_X": {
+        "axis": "X",
+        "rays_cast": 234,
+        "hit_rays": 234,
+        "simple_2_hit_pct": 94.0,
+        "multi_hit_overhang_pct": 6.0,
+        "outer_normal_cos_min": 0.233,
+        "outer_normal_cos_median": 0.995,
+        "wall_thickness_p10_mm": 2.77,
+        "wall_thickness_median_mm": 2.93,
+        "wall_thickness_p90_mm": 3.98
+      },
+      "ray_along_Y": {
+        "axis": "Y",
+        "rays_cast": 26,
+        "hit_rays": 20,
+        "simple_2_hit_pct": 65.0,
+        "multi_hit_overhang_pct": 35.0,
+        "outer_normal_cos_min": 0.009,
+        "outer_normal_cos_median": 0.186,
+        "wall_thickness_p10_mm": 5.4,
+        "wall_thickness_median_mm": 15.2,
+        "wall_thickness_p90_mm": 17.18
+      }
+    },
+    "Cover_Opposta_Inferiore_mm.obj": {
+      "exists": true,
+      "vertices": 2812,
+      "faces": 5632,
+      "components": 5,
+      "is_watertight": false,
+      "is_winding_consistent": true,
+      "volume_cm3": null,
+      "bounds_min_mm": [
+        -12.24,
+        -130.19,
+        0.0
+      ],
+      "bounds_max_mm": [
+        12.24,
+        130.19,
+        205.0
+      ],
+      "extents_mm": [
+        24.49,
+        260.37,
+        205.0
+      ],
+      "fits_kobra3_part_alone": false,
+      "ray_along_X": {
+        "axis": "X",
+        "rays_cast": 285,
+        "hit_rays": 285,
+        "simple_2_hit_pct": 99.6,
+        "multi_hit_overhang_pct": 0.4,
+        "outer_normal_cos_min": 0.956,
+        "outer_normal_cos_median": 0.998,
+        "wall_thickness_p10_mm": 2.81,
+        "wall_thickness_median_mm": 2.87,
+        "wall_thickness_p90_mm": 2.99
+      },
+      "ray_along_Y": {
+        "axis": "Y",
+        "rays_cast": 30,
+        "hit_rays": 21,
+        "simple_2_hit_pct": 33.3,
+        "multi_hit_overhang_pct": 66.7,
+        "outer_normal_cos_min": 0.072,
+        "outer_normal_cos_median": 0.101,
+        "wall_thickness_p10_mm": 5.06,
+        "wall_thickness_median_mm": 10.94,
+        "wall_thickness_p90_mm": 26.42
+      }
+    },
+    "Cover_Opposta_Superiore_mm.obj": {
+      "exists": true,
+      "vertices": 3762,
+      "faces": 7540,
+      "components": 2,
+      "is_watertight": true,
+      "is_winding_consistent": true,
+      "volume_cm3": 137.69,
+      "bounds_min_mm": [
+        -2.9,
+        -131.3,
+        205.0
+      ],
+      "bounds_max_mm": [
+        28.42,
+        128.76,
+        388.21
+      ],
+      "extents_mm": [
+        31.32,
+        260.06,
+        183.22
+      ],
+      "fits_kobra3_part_alone": false,
+      "ray_along_X": {
+        "axis": "X",
+        "rays_cast": 247,
+        "hit_rays": 247,
+        "simple_2_hit_pct": 99.6,
+        "multi_hit_overhang_pct": 0.4,
+        "outer_normal_cos_min": 0.965,
+        "outer_normal_cos_median": 0.994,
+        "wall_thickness_p10_mm": 2.81,
+        "wall_thickness_median_mm": 2.88,
+        "wall_thickness_p90_mm": 3.0
+      },
+      "ray_along_Y": {
+        "axis": "Y",
+        "rays_cast": 26,
+        "hit_rays": 12,
+        "simple_2_hit_pct": 41.7,
+        "multi_hit_overhang_pct": 58.3,
+        "outer_normal_cos_min": 0.047,
+        "outer_normal_cos_median": 0.309,
+        "wall_thickness_p10_mm": 1.94,
+        "wall_thickness_median_mm": 2.32,
+        "wall_thickness_p90_mm": 18.28
+      }
+    }
+  },
+  "assembly_summary": [
+    {
+      "name": "Cover_Disc",
+      "dimensions_mm": [
+        44.53,
+        261.02,
+        387.9
+      ],
+      "fused_decoration_present": true,
+      "fit_rms_seam_mm": 0.0505
+    },
+    {
+      "name": "Cover_Opposta",
+      "dimensions_mm": [
+        40.67,
+        261.49,
+        388.21
+      ],
+      "fused_decoration_present": false,
+      "fit_rms_seam_mm": 0.093
+    }
+  ]
+}

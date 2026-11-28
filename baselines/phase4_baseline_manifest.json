@@ -1,0 +1,207 @@
+{
+  "baseline_tag": "0.4.0-phase4-baseline",
+  "frozen_at": "2026-11-27T11:43:10.600657+00:00",
+  "python_version": "3.12.3",
+  "verified_pytest_phase4": "21/21 PASS in 5.02s",
+  "reference_outputs": {
+    "full_cover_report": "evidence/phase4_full_cover/full_cover_report.json",
+    "slicer_8color_audit": "evidence/phase4_slicer_audit/slicer_8color_audit.json",
+    "strategy_benchmark": "evidence/phase4_strategies/strategy_benchmark.json",
+    "disc_study": "evidence/phase4_disc_study/disc_study.json"
+  },
+  "file_count": 48,
+  "files": {
+    "engine/__init__.py": {
+      "sha256": "0419e0a87cbc160f8996e77be16604060e0211a6d905ed245067de283402b81d",
+      "size_bytes": 74
+    },
+    "engine/export/threemf.py": {
+      "sha256": "87203d1cf42a346e089158f9637ffd2750b5d1ab729ee10b557fa4306eb86a7b",
+      "size_bytes": 7101
+    },
+    "engine/geometry/conformal_layers.py": {
+      "sha256": "73b9762c893ad124a2c24f04f65ab96dac27fdcd4dd39431516250ce16251f96",
+      "size_bytes": 22893
+    },
+    "engine/geometry/full_cover_engine.py": {
+      "sha256": "da1c1bebaf2d7dfb1175741fc6b81f9c7145ef34435905a2d48956c62cbfd976",
+      "size_bytes": 31104
+    },
+    "engine/geometry/ps5_patch.py": {
+      "sha256": "3ae865b4eb29a2e7f747b2944115d6452f288692f701bf3d7eb9f26d0b179fa9",
+      "size_bytes": 6281
+    },
+    "engine/geometry/slope_analysis.py": {
+      "sha256": "51cb3625e18e34080c49b3575212b2dbfbed40c61c488e4b4b486c15dfc1bb0f",
+      "size_bytes": 4329
+    },
+    "engine/geometry/wavy_fixture.py": {
+      "sha256": "bd87a4d8e93a4477cda236d7b49f5b54f084160802e06b173ea1ec56ad96871a",
+      "size_bytes": 6495
+    },
+    "engine/materials/ace_optimizer.py": {
+      "sha256": "6960d084b8a6a314958dd08fe5e3c0681bdd0b62c47d27f120e156f8bec1f604",
+      "size_bytes": 8289
+    },
+    "engine/optics/beer_lambert.py": {
+      "sha256": "368ecde8b16b6abb40c3ad05051cfd97711771f0a3333a73264412490d7703de",
+      "size_bytes": 6862
+    },
+    "engine/optics/kubelka_munk.py": {
+      "sha256": "fc9489440bda75cd251864d67a4504a4cccbe9fc6f99273f6b5c92c3c59c89b0",
+      "size_bytes": 6596
+    },
+    "engine/optics/metrics.py": {
+      "sha256": "e380e6a7472b178f04ae167e715726bc9770178e064e3ad32dc3b049d9b0c895",
+      "size_bytes": 6686
+    },
+    "engine/optics/multifilament.py": {
+      "sha256": "50fb850b986b548870e548b463866e0664d4cd877f5a6b6cde789b0ef0bf4ff8",
+      "size_bytes": 16944
+    },
+    "engine/printability/checks.py": {
+      "sha256": "0261881d7919eaf65dc76e330cc016703b5b269ea338d57df8c7a1eda03f53c6",
+      "size_bytes": 2452
+    },
+    "engine/printability/plate_splitter.py": {
+      "sha256": "6f376e59ca0efa9f46d30d63738e1a0ffb6dd72cf3444c2434cd2e1e85d6b7bc",
+      "size_bytes": 15528
+    },
+    "calibration/coupon_v1/CALIBRATION_PROCEDURE.md": {
+      "sha256": "8f72983363e989af154986c6bf83e161e708b9bff0ff7a66bacc6ada4c2ec58a",
+      "size_bytes": 2208
+    },
+    "calibration/coupon_v1/coupon_v1.3mf": {
+      "sha256": "edb249ec758bfbb3432f31933c10808d1fe4834a5218027a474f8fe6b2291adb",
+      "size_bytes": 1647912
+    },
+    "calibration/coupon_v1/measurement_template.csv": {
+      "sha256": "8014a1ca018671fad3276e603f080b3476507d1c8666389091aa82ae52480aec",
+      "size_bytes": 412
+    },
+    "calibration/coupon_v1/slicer_comparison.json": {
+      "sha256": "67a417ab9ae607eebb83998fc1e939f107e517de5eb0f38d4fbde80240443c04",
+      "size_bytes": 8247
+    },
+    "calibration/coupon_v2/CALIBRATION_V2_PROCEDURE.md": {
+      "sha256": "c58b3990336f754abbeef677b921b220be279b64bc0d243aa71b321453fe458b",
+      "size_bytes": 1581
+    },
+    "calibration/coupon_v2/coupon_v2_8color.3mf": {
+      "sha256": "dcdbed1daec0dbb184b6b5402e6fc8ec9e0412d85b3c5c88c7f37d3ded5bfa88",
+      "size_bytes": 6974
+    },
+    "calibration/coupon_v2/coupon_v2_slicer_report.json": {
+      "sha256": "50e3d90677a6b0a5a92c459224aad77278636504646206f3018d93b10e996910",
+      "size_bytes": 3058
+    },
+    "calibration/coupon_v2/filament_optics_db.json": {
+      "sha256": "2c3795fe4602118d9b7d0e9617ece708f70e08c5ba7630117d971f56987efed2",
+      "size_bytes": 3317
+    },
+    "calibration/coupon_v2/measurement_v2_template.csv": {
+      "sha256": "47e9a6d8cc854eed3371e3d08887dea2711347efb2fcf60c32a77825540f8a89",
+      "size_bytes": 4064
+    },
+    "calibration/fit_optical_params.py": {
+      "sha256": "c889a55c25247364d37998d8801a289538729102b49d911cd54202ce46ec65b1",
+      "size_bytes": 9704
+    },
+    "calibration/generate_coupon_v1.py": {
+      "sha256": "61bb851bd7a483710c07ba1276c67892aaefec075c5f57ffce98e2ea1635ebff",
+      "size_bytes": 11069
+    },
+    "calibration/generate_coupon_v2_8color.py": {
+      "sha256": "3a5dfa50d3de980c13e19d23bffae071b7542fd7b4183bda73f21f46ce1cf0e4",
+      "size_bytes": 8155
+    },
+    "prototypes/audit_ps5_covers.py": {
+      "sha256": "7b0a23bb9765ea2d742e6f8f9411822f99ec9218c738bd5e78933624e1f9def2",
+      "size_bytes": 8812
+    },
+    "prototypes/phase2_color_benchmark.py": {
+      "sha256": "c96c9720c24f7a9c96afd9c5418ec6c05642ef11415072948af338563730f55d",
+      "size_bytes": 15036
+    },
+    "prototypes/phase3_multicolor_8slot_demo.py": {
+      "sha256": "cc68c0c937086bf9d1bd47e93fe08d8566fe5932244540751730aa8a8d0ac3a2",
+      "size_bytes": 8702
+    },
+    "prototypes/phase3_print_time_study.py": {
+      "sha256": "75b1fed57c43834b9fa3939960bfe497dcb93c8057cf0eb28c7a7d07cb4afc18",
+      "size_bytes": 5332
+    },
+    "prototypes/phase4_full_cover_gtavi.py": {
+      "sha256": "bff13c844fd4985c1dcc050455100432c714478cf08c194398f1fce0e66c926b",
+      "size_bytes": 16582
+    },
+    "prototypes/phase4_slicer_8color_audit.py": {
+      "sha256": "f4da3a036f532cd56618f796f71299f07d395b73a07e39e52494ec3364d1f7c3",
+      "size_bytes": 28169
+    },
+    "prototypes/phase4_strategy_benchmark.py": {
+      "sha256": "2f924bcf43dc447c1b39610a6ce1423ca9bf12533362b9b4a46268c24f4c5064",
+      "size_bytes": 10972
+    },
+    "prototypes/portrait_curved_trial.py": {
+      "sha256": "00bf816a4c91b78129dc43989ace6b996eca28ea0fe0f2e0d6634f4819038734",
+      "size_bytes": 6064
+    },
+    "prototypes/ps5_conservative_repair_audit.py": {
+      "sha256": "49b7e82445b8f23263b9f547f136278b54745abe19b50308f1593b062c1716b9",
+      "size_bytes": 6391
+    },
+    "prototypes/ps5_disc_cover_study.py": {
+      "sha256": "1aac54c3f50ec6e3a1bcfe82a46d9d6f21bf657fe17f60f1dac5b3f5c6032740",
+      "size_bytes": 10854
+    },
+    "prototypes/ps5_jason_lucia_trial.py": {
+      "sha256": "408fa5588a913ce17a7492d38a72a97272fc6a76f3028d59ee3229d1e854dc04",
+      "size_bytes": 8471
+    },
+    "prototypes/slice_check_anycubic.py": {
+      "sha256": "504409bdb25addf55cdf6d4ebae446ebb9c22adc4d7451a89f66840037e7d139",
+      "size_bytes": 6598
+    },
+    "prototypes/wavy_surface_benchmark.py": {
+      "sha256": "9dd2974f80cdf360742b99bec03461cf6222360b50ff8c043fb6216cd0bac8be",
+      "size_bytes": 6424
+    },
+    "tests/test_3mf_export.py": {
+      "sha256": "6ef00fa52a094908ec95733a8030e2b0d50c6a4aaeca3db6679c8dab3a384487",
+      "size_bytes": 1396
+    },
+    "tests/test_conformal_geometry.py": {
+      "sha256": "ca7de8964d7ac6b9df7206ff532058a9169eae8362cdde7c573aec8868b6922b",
+      "size_bytes": 2310
+    },
+    "tests/test_coupon_v0_regression.py": {
+      "sha256": "b6c3a07fb0a124ef444f401cf78b8560f7472d6b0fd169d77b887b91ab00af93",
+      "size_bytes": 1213
+    },
+    "tests/test_hybrid_and_metrics.py": {
+      "sha256": "72cee42de61f731356b233a2ede07e2208d88f50132c3937f2b9554a021cf732",
+      "size_bytes": 5826
+    },
+    "tests/test_optics.py": {
+      "sha256": "0469048532feac6b7ead2fec26885c66a1a0031376cda1feaed2dd341c6a673a",
+      "size_bytes": 1832
+    },
+    "tests/test_phase3_multicolor_and_ps5.py": {
+      "sha256": "49dac0f2f5bf861390c209269c6f11d0352c4d1304a50cca89cbf19e39e2bf91",
+      "size_bytes": 4652
+    },
+    "tests/test_phase4_full_cover_and_splitter.py": {
+      "sha256": "0bd2d0b9a671643aa5993e633d8bb217c5077657fec21a43866715a1e191c41d",
+      "size_bytes": 6415
+    },
+    "pyproject.toml": {
+      "sha256": "3f2ab35234ec40631ffd298358e38fc64f3c3a18ff9e3edec25d83a44f4692cb",
+      "size_bytes": 639
+    },
+    "requirements-freeze.txt": {
+      "sha256": "544f2affcc56356ef00d2666c396863b217a78f292777d0259e25af01810940f",
+      "size_bytes": 940
+    }
+  }
+}

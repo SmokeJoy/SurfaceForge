@@ -1,0 +1,53 @@
+{
+  "profile_version": "1.0.0",
+  "created_at": "2026-11-27T11:49:38.835035+00:00",
+  "source_slicer_exe": "C:\\Program Files\\AnycubicSlicerNext\\AnycubicSlicerNext.exe",
+  "printable_domain_mm": [
+    "0x0",
+    "255x0",
+    "255x255",
+    "0x255"
+  ],
+  "bed_exclude_area_mm": [
+    "0x0",
+    "2.5x0",
+    "2.5x255",
+    "0x255",
+    "0x255",
+    "255x255",
+    "255x252.5",
+    "0x252.5",
+    "255x255",
+    "252.5x255",
+    "252.5x0",
+    "255x0",
+    "0x0",
+    "0x2.5",
+    "255x2.5",
+    "255x0"
+  ],
+  "nominal_volume_mm": [
+    250.0,
+    250.0,
+    260.0
+  ],
+  "usable_safe_bounds_mm": [
+    2.5,
+    252.5,
+    2.5,
+    252.5
+  ],
+  "n_slots": 8,
+  "flush_matrix_len": 64,
+  "machine_profiles": [
+    "machine_kobra3_dual_ace_04_v1.json",
+    "machine_kobra3_dual_ace_02_v1.json"
+  ],
+  "process_profiles": [
+    "process_008_hybrid_v1.json",
+    "process_012_hybrid_v1.json",
+    "process_016_fast_v1.json",
+    "process_010_02nozzle_v1.json"
+  ],
+  "safety_note": "Derived read-only from system presets; global AnycubicSlicerNext presets remain untouched."
+}

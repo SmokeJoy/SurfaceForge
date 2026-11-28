@@ -1,0 +1,67 @@
+{
+  "gui_version": "NoLimits3D SurfaceForge Studio v0.2 Alpha (Core 0.6.0-alpha)",
+  "screenshots": [
+    "evidence/phase6_gui_screenshots/01_studio_v02_main_3d_viewport.png",
+    "evidence/phase6_gui_screenshots/02_studio_v02_clipping_and_materials.png",
+    "evidence/phase6_gui_screenshots/03_studio_v02_calibration_tab.png",
+    "evidence/phase6_gui_screenshots/04_studio_v02_slicer_e2e_report.png"
+  ],
+  "engine_e2e": {
+    "engine_used": "nondestructive_boolean",
+    "elapsed_s": 4.3,
+    "metrics": {
+      "blurred_delta_e_2000": 5.9695,
+      "blurred_delta_e_76": 9.5472,
+      "edge_grad_corr": 0.796,
+      "edge_grad_rmse": 0.2668,
+      "mean_delta_e_2000": 6.5022,
+      "mean_delta_e_76": 10.2806,
+      "p95_delta_e_2000": 20.1259,
+      "p95_delta_e_76": 32.6643,
+      "rmse_luminance": 0.0623,
+      "ssim": 0.7878
+    },
+    "collision_audit": {
+      "collision_free_and_complementary": true,
+      "decorative_materials_volume_cm3": 8.0122,
+      "max_core_material_overlap_mm3": 0.0,
+      "max_material_material_overlap_mm3": 2e-05,
+      "min_protected_region_retention_pct": 100.0,
+      "original_volume_cm3": 37.6827,
+      "protected_regions": [],
+      "structural_core_volume_cm3": 29.6704,
+      "volume_conservation_error_pct": 0.0
+    },
+    "exported_3mf": [
+      "evidence/phase6_gui_screenshots/_e2e_exports/studio_nondestructive_export.3mf"
+    ]
+  },
+  "slicer_e2e": {
+    "active_tools": [
+      "T0",
+      "T1",
+      "T2",
+      "T3",
+      "T4",
+      "T5",
+      "T6",
+      "T7"
+    ],
+    "est_motion_and_extrusion_s": 18790,
+    "est_swap_overhead_s": 8690,
+    "extrude_path_m": 861.3,
+    "firmware_flush_est_g": 54.86,
+    "layers": 104,
+    "model_net_g": 25.93,
+    "offline_only_note": "Slicing locale offline completato; nessuna stampa fisica avviata.",
+    "prime_tower_g": 10.85,
+    "support_and_brim_g": 26.4,
+    "threemf": "evidence/phase6_gui_screenshots/_e2e_exports/studio_nondestructive_export.3mf",
+    "time_normal": "7h 38m 0s",
+    "time_seconds": 27480,
+    "tool_changes": 158,
+    "total_slicer_filament_g": 66.0,
+    "travel_path_m": 371.0,
+    "waste_total_g": 92.11
+  }
+}

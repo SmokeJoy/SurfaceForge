@@ -1,0 +1,53 @@
+{
+  "fixture": "shell_with_clips_benchmark",
+  "fixture_meta": {
+    "n_clips": 4,
+    "clip_region_z_max": -1.2,
+    "shell_volume_cm3": 34.55999995877288,
+    "total_volume_cm3": 37.682653697086806,
+    "rear_protrusions_volume_cm3": 3.1226537383139292
+  },
+  "results": [
+    {
+      "approach": "A1_manifold3d_exact_boolean",
+      "elapsed_s": 4.8088,
+      "all_watertight": true,
+      "volume_conservation_error_pct": 0.0,
+      "overlap_volume_mm3": 0.03006,
+      "rear_clip_volume_retention": 1.0,
+      "n_material_volumes": 7,
+      "mean_de2000": 6.354,
+      "verdict": "WINNER_PRIMARY_KERNEL"
+    },
+    {
+      "approach": "A2_blender_5_exact_boolean",
+      "available": true,
+      "elapsed_total_with_ipc_s": 4.528,
+      "all_watertight": true,
+      "union_volume_ratio": 1.0,
+      "overlap_volume_mm3": 0.0,
+      "rear_clip_volume_retention": 1.0,
+      "verdict": "HEAVY_OFFLINE_FALLBACK_HIGH_IPC_OVERHEAD"
+    },
+    {
+      "approach": "B_3d_face_separation_offset",
+      "elapsed_s": 0.0017,
+      "paint_faces_count": 1646,
+      "skin_watertight": false,
+      "overlaps_core_if_combined": true,
+      "rear_clip_volume_retention": 1.0,
+      "verdict": "REJECTED_OPEN_SKIN_NON_COMPLEMENTARY"
+    },
+    {
+      "approach": "C_local_shell_plus_rear_merge",
+      "elapsed_s": 0.0227,
+      "all_watertight": true,
+      "union_volume_ratio": 0.634137,
+      "rear_clip_volume_retention": 1.0,
+      "limitation": "Requires planar cut plane separating shell from clips; fails on arbitrary 3D undercuts",
+      "verdict": "SECONDARY_HYBRID_NOT_GENERALIST"
+    }
+  ],
+  "selected_primary_kernel": "manifold3d (C++ exact manifold boolean kernel v3.5.5)",
+  "fallback_repair_kernel": "Blender 5.0.1 bmesh boundary cleanup / Exact Boolean"
+}

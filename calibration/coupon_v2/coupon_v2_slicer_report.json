@@ -1,0 +1,95 @@
+{
+  "stats": {
+    "max_z_mm": 2.4,
+    "filament_mm": "8766.57, 279.10, 644.48, 727.41, 474.43, 727.41, 472.49, 389.57",
+    "filament_cm3": "21.09, 0.67, 1.55, 1.75, 1.14, 1.75, 1.14, 0.94",
+    "filament_g": "26.15, 0.83, 1.92, 2.17, 1.42, 2.17, 1.41, 1.16",
+    "filament_cost": 0.74,
+    "layers": 20,
+    "time_normal": "3h 5m 56s",
+    "time_silent": "4h 21m 59s",
+    "time_sport": "2h 49m 42s",
+    "first_layer_time": "14m 54s",
+    "filament_type": "PLA;PLA;PLA;PLA;PLA;PLA;PLA;PLA",
+    "layer_height": 0.12,
+    "nozzle_temperature": "210,210,210,210,210,210,210,210",
+    "bed_type": "Textured PEI Plate",
+    "sparse_infill_density": "100%",
+    "sparse_infill_pattern": "grid",
+    "wall_loops": 2,
+    "enable_support": 1,
+    "support_type": "tree(auto)",
+    "brim_type": "auto_brim",
+    "printer": "Anycubic Kobra 3 0.4 nozzle",
+    "process": "0.12mm Standard @Anycubic Kobra 3 0.4 nozzle",
+    "filament": "Anycubic PLA @Anycubic Kobra 3 0.4 nozzle, Anycubic PLA @Anycubic Kobra 3 0.4 nozzle, Anycubic PLA @Anycubic Kobra 3 0.4 nozzle, Anycubic PLA @Anycubic Kobra 3 0.4 nozzle, Anycubic PLA @Anycubic Kobra 3 0.4 nozzle, Anycubic PLA @Anycubic Kobra 3 0.4 nozzle, Anycubic PLA @Anycubic Kobra 3 0.4 nozzle, Anycubic PLA @Anycubic Kobra 3 0.4 nozzle",
+    "bed_temperature": 60,
+    "first_layer_time_source": "M73 progress marks",
+    "first_layer_time_header": "1s"
+  },
+  "tool_changes": 84,
+  "total_slicer_filament_g": 37.23,
+  "prime_tower_g": 4.12,
+  "firmware_flush_est_g": 29.16,
+  "total_waste_est_g": 33.28,
+  "per_extruder_model_net": {
+    "T0": {
+      "net_model_extrusion_mm": 8338.89,
+      "net_model_extrusion_g": 24.87,
+      "active_layers": 20,
+      "z_min_mm": 0.12,
+      "z_max_mm": 2.4
+    },
+    "T1": {
+      "net_model_extrusion_mm": 166.69,
+      "net_model_extrusion_g": 0.5,
+      "active_layers": 12,
+      "z_min_mm": 1.08,
+      "z_max_mm": 2.4
+    },
+    "T2": {
+      "net_model_extrusion_mm": 419.66,
+      "net_model_extrusion_g": 1.25,
+      "active_layers": 12,
+      "z_min_mm": 1.08,
+      "z_max_mm": 2.4
+    },
+    "T3": {
+      "net_model_extrusion_mm": 502.59,
+      "net_model_extrusion_g": 1.5,
+      "active_layers": 12,
+      "z_min_mm": 1.08,
+      "z_max_mm": 2.4
+    },
+    "T4": {
+      "net_model_extrusion_mm": 249.61,
+      "net_model_extrusion_g": 0.74,
+      "active_layers": 12,
+      "z_min_mm": 1.08,
+      "z_max_mm": 2.4
+    },
+    "T5": {
+      "net_model_extrusion_mm": 502.59,
+      "net_model_extrusion_g": 1.5,
+      "active_layers": 12,
+      "z_min_mm": 1.08,
+      "z_max_mm": 2.4
+    },
+    "T6": {
+      "net_model_extrusion_mm": 249.61,
+      "net_model_extrusion_g": 0.74,
+      "active_layers": 12,
+      "z_min_mm": 1.08,
+      "z_max_mm": 2.4
+    },
+    "T7": {
+      "net_model_extrusion_mm": 166.69,
+      "net_model_extrusion_g": 0.5,
+      "active_layers": 12,
+      "z_min_mm": 1.08,
+      "z_max_mm": 2.4
+    }
+  },
+  "ok": true,
+  "slice_time_s": 1.66
+}

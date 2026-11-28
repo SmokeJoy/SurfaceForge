@@ -1,0 +1,212 @@
+"""Isolated, versioned Anycubic Kobra 3 Dual-ACE Pro (8-slot) derived slicer profiles.
+
+Reads vendor system presets in READ-ONLY mode via PresetStore, NEVER modifies global
+AnycubicSlicerNext presets on disk, and writes isolated profiles into:
+  profiles/anycubic_kobra3_dual_ace_v1/
+Fixing the N>4 array-bounds crash (-1073741819) and keeping bed_exclude_area intact.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from pathlib import Path
+import shutil
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+_ANYCUBIC_MCP_DIR = ROOT / "research" / "repositories" / "anycubic-slicer-mcp"
+if _ANYCUBIC_MCP_DIR.is_dir() and str(_ANYCUBIC_MCP_DIR) not in sys.path:
+    sys.path.insert(0, str(_ANYCUBIC_MCP_DIR))
+
+try:
+    from anycubic_mcp.presets import EXE as ANYCUBIC_EXE, PresetStore
+    from anycubic_mcp import slicer as ac_slicer
+except ImportError:
+    ANYCUBIC_EXE = None
+    PresetStore = None
+    ac_slicer = None
+
+PROFILES_DIR = ROOT / "profiles" / "anycubic_kobra3_dual_ace_v1"
+BASE_PRINTER_04 = "Anycubic Kobra 3 0.4 nozzle"
+BASE_PRINTER_02 = "Anycubic Kobra 3 0.2 nozzle"
+BASE_FILAMENT_04 = "Anycubic PLA @Anycubic Kobra 3 0.4 nozzle"
+BASE_FILAMENT_02 = "Anycubic PLA @Anycubic Kobra 3 0.2 nozzle"
+
+
+def build_versioned_kobra3_8slot_profiles(
+    out_dir: Path = PROFILES_DIR,
+    hex_colours: list[str] | None = None,
+) -> dict[str, object]:
+    """Export isolated 8-slot machine/process/filament JSONs without touching global presets."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    colours = hex_colours or [
+        "#18181A", "#F2F0EA", "#5B2C8E", "#D81B7A",
+        "#F48FB1", "#F57C00", "#FDD835", "#00ACC1",
+    ]
+    n_slots = len(colours)
+
+    if PresetStore is None:
+        raise RuntimeError(
+            "Local AnycubicSlicerNext / anycubic-slicer-mcp tooling is not installed in this environment."
+        )
+    store = PresetStore()
+    compat_04 = sorted({BASE_PRINTER_04, store.system_root_name("machine", BASE_PRINTER_04), "SurfaceForge Kobra 3 Dual-ACE 0.4 (v1)"})
+    compat_02 = sorted({BASE_PRINTER_02, store.system_root_name("machine", BASE_PRINTER_02), "SurfaceForge Kobra 3 Dual-ACE 0.2 (v1)"})
+
+    machine_04 = store.resolve("machine", BASE_PRINTER_04)
+    machine_04["name"] = "SurfaceForge Kobra 3 Dual-ACE 0.4 (v1)"
+    machine_04["inherits"] = store.system_root_name("machine", BASE_PRINTER_04)
+    machine_04["extruder_colour"] = list(colours)
+    machine_04["extruder_offset"] = ["0x0"] * n_slots
+    machine_04["nozzle_diameter"] = ["0.4"] * n_slots
+    machine_04["retract_length"] = ["1"] * n_slots
+    machine_04["retraction_distances_when_cut"] = ["0"] * n_slots
+
+    machine_02 = store.resolve("machine", BASE_PRINTER_02)
+    machine_02["name"] = "SurfaceForge Kobra 3 Dual-ACE 0.2 (v1)"
+    machine_02["inherits"] = store.system_root_name("machine", BASE_PRINTER_02)
+    machine_02["extruder_colour"] = list(colours)
+    machine_02["extruder_offset"] = ["0x0"] * n_slots
+    machine_02["nozzle_diameter"] = ["0.2"] * n_slots
+    machine_02["retract_length"] = ["1"] * n_slots
+    machine_02["retraction_distances_when_cut"] = ["0"] * n_slots
+
+    (out_dir / "machine_kobra3_dual_ace_04_v1.json").write_text(json.dumps(machine_04, indent=2), encoding="utf-8")
+    (out_dir / "machine_kobra3_dual_ace_02_v1.json").write_text(json.dumps(machine_02, indent=2), encoding="utf-8")
+
+    process_specs = [
+        ("process_008_hybrid_v1.json", "0.08mm Standard @Anycubic Kobra 3 0.4 nozzle", 0.08, "25%", compat_04),
+        ("process_012_hybrid_v1.json", "0.12mm Standard @Anycubic Kobra 3 0.4 nozzle", 0.12, "25%", compat_04),
+        ("process_016_fast_v1.json", "0.16mm Standard @Anycubic Kobra 3 0.4 nozzle", 0.16, "25%", compat_04),
+        ("process_010_02nozzle_v1.json", "0.10mm Standard @Anycubic Kobra 3 0.2 nozzle", 0.10, "25%", compat_02),
+    ]
+    saved_processes = []
+    for fname, base_name, lh, infill, compat_list in process_specs:
+        proc = store.resolve("process", base_name)
+        proc["name"] = f"SurfaceForge {base_name} (v1)"
+        proc["compatible_printers"] = compat_list
+        proc["compatible_printers_condition"] = ""
+        proc["flush_volumes_matrix"] = ["280"] * (n_slots * n_slots)
+        proc["flush_volumes_vector"] = ["140"] * (2 * n_slots)
+        proc["layer_height"] = str(lh)
+        proc["initial_layer_print_height"] = str(lh)
+        proc["sparse_infill_density"] = infill
+        proc["wall_loops"] = "2"
+        proc["top_shell_layers"] = "5"
+        proc["bottom_shell_layers"] = "5"
+        proc["enable_prime_tower"] = "1"
+        proc["prime_tower_width"] = "25"
+        (out_dir / fname).write_text(json.dumps(proc, indent=2), encoding="utf-8")
+        saved_processes.append(fname)
+
+    # Export isolated 8-slot filament JSONs (0.4 and 0.2 base)
+    for tag, fil_name, compat_list in [("04", BASE_FILAMENT_04, compat_04), ("02", BASE_FILAMENT_02, compat_02)]:
+        base_f = store.resolve("filament", fil_name)
+        for i, hx in enumerate(colours):
+            fc = dict(base_f)
+            fc["name"] = f"SurfaceForge PLA Slot {i+1} ({hx})"
+            fc["compatible_printers"] = compat_list
+            fc["compatible_printers_condition"] = ""
+            fc["compatible_prints"] = []
+            fc["compatible_prints_condition"] = ""
+            fc["filament_colour"] = [hx]
+            fc["default_filament_colour"] = [hx]
+            (out_dir / f"filament_{tag}_slot_{i+1}.json").write_text(json.dumps(fc, indent=2), encoding="utf-8")
+
+    manifest = {
+        "profile_version": "1.0.0",
+        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "source_slicer_exe": str(ANYCUBIC_EXE),
+        "printable_domain_mm": machine_04.get("printable_area"),
+        "bed_exclude_area_mm": machine_04.get("bed_exclude_area"),
+        "nominal_volume_mm": [250.0, 250.0, 260.0],
+        "usable_safe_bounds_mm": [2.5, 252.5, 2.5, 252.5],
+        "n_slots": n_slots,
+        "flush_matrix_len": n_slots * n_slots,
+        "machine_profiles": ["machine_kobra3_dual_ace_04_v1.json", "machine_kobra3_dual_ace_02_v1.json"],
+        "process_profiles": saved_processes,
+        "safety_note": "Derived read-only from system presets; global AnycubicSlicerNext presets remain untouched.",
+    }
+    (out_dir / "profile_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
+
+
+def slice_with_versioned_profile(
+    threemf_path: Path,
+    *,
+    nozzle_mm: float = 0.4,
+    layer_height_mm: float = 0.12,
+    n_active_colors: int = 8,
+    sparse_infill_density: str = "25%",
+    enable_support: int = 1,
+    wipe_tower_xy: tuple[float, float] = (185.0, 115.0),
+    arrange: int = 0,
+    work_dir: Path | None = None,
+) -> tuple[bool, Path | None, dict[str, object]]:
+    """Slice a 3MF using the isolated versioned Dual-ACE profile into work_dir (offline only)."""
+    if ac_slicer is None or ANYCUBIC_EXE is None or not Path(ANYCUBIC_EXE).is_file():
+        return False, None, {"error": f"AnycubicSlicerNext not available in this environment ({ANYCUBIC_EXE})"}
+    if not (PROFILES_DIR / "profile_manifest.json").is_file():
+        build_versioned_kobra3_8slot_profiles()
+
+    cleanup = False
+    if work_dir is None:
+        import tempfile
+        work_dir = Path(tempfile.mkdtemp(prefix="sf5_prof_slice_"))
+        cleanup = False  # caller manages or inspects gcode, unless explicitly cleaned
+
+    noz_tag = "02" if abs(nozzle_mm - 0.2) < 0.05 else "04"
+    m_src = PROFILES_DIR / f"machine_kobra3_dual_ace_{noz_tag}_v1.json"
+    if noz_tag == "02":
+        p_src = PROFILES_DIR / "process_010_02nozzle_v1.json"
+    elif abs(layer_height_mm - 0.08) < 0.01:
+        p_src = PROFILES_DIR / "process_008_hybrid_v1.json"
+    elif abs(layer_height_mm - 0.16) < 0.01:
+        p_src = PROFILES_DIR / "process_016_fast_v1.json"
+    else:
+        p_src = PROFILES_DIR / "process_012_hybrid_v1.json"
+
+    m_cfg = json.loads(m_src.read_text(encoding="utf-8"))
+    p_cfg = json.loads(p_src.read_text(encoding="utf-8"))
+
+    # Adapt process overrides cleanly per run without mutating versioned profiles on disk
+    p_cfg["layer_height"] = str(layer_height_mm)
+    p_cfg["initial_layer_print_height"] = str(layer_height_mm)
+    p_cfg["sparse_infill_density"] = sparse_infill_density
+    p_cfg["enable_support"] = str(enable_support)
+    p_cfg["wipe_tower_x"] = [str(wipe_tower_xy[0])]
+    p_cfg["wipe_tower_y"] = [str(wipe_tower_xy[1])]
+    p_cfg["enable_prime_tower"] = "1" if n_active_colors > 1 else "0"
+
+    (work_dir / "machine.json").write_text(json.dumps(m_cfg, indent=1), encoding="utf-8")
+    (work_dir / "process.json").write_text(json.dumps(p_cfg, indent=1), encoding="utf-8")
+    fil_names = []
+    for i in range(n_active_colors):
+        fname = f"filament_{noz_tag}_slot_{i+1}.json"
+        shutil.copy2(PROFILES_DIR / fname, work_dir / f"filament_{i}.json")
+        fil_names.append(f"filament_{i}.json")
+
+    shutil.copy2(threemf_path, work_dir / threemf_path.name)
+    (work_dir / "out").mkdir(exist_ok=True)
+    code, log = ac_slicer.run_cli(
+        [
+            "--slice", "0",
+            "--outputdir", "out",
+            "--load-settings", "machine.json;process.json",
+            "--load-filaments", ";".join(fil_names),
+            "--arrange", str(arrange),
+            "--orient", "0",
+            threemf_path.name,
+        ],
+        cwd=work_dir,
+        timeout=300,
+    )
+    gcodes = sorted((work_dir / "out").glob("plate_*.gcode"))
+    if code != 0 or not gcodes:
+        return False, None, {"exit_code": int(code), "log_tail": log[-600:]}
+    return True, gcodes[0], {"exit_code": 0, "gcode": str(gcodes[0])}
+
+
+if __name__ == "__main__":
+    print(json.dumps(build_versioned_kobra3_8slot_profiles(), indent=2))

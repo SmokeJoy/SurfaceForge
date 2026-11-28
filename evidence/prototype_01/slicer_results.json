@@ -1,0 +1,161 @@
+{
+  "A_direct_color": {
+    "ok": true,
+    "slice_time_s": 7.03,
+    "gcode_size_kb": 12155.8,
+    "stats": {
+      "max_z_mm": 16.16,
+      "filament_mm": "22004.11, 11371.14",
+      "filament_cm3": "52.93, 27.35",
+      "filament_g": "65.63, 33.91",
+      "filament_cost": 1.99,
+      "layers": 202,
+      "time_normal": "6h 0m 48s",
+      "time_silent": "8h 25m 24s",
+      "time_sport": "5h 31m 27s",
+      "first_layer_time": "1m 2s",
+      "filament_type": "PLA;PLA",
+      "layer_height": 0.08,
+      "nozzle_temperature": "210,210",
+      "bed_type": "Textured PEI Plate",
+      "sparse_infill_density": "100%",
+      "sparse_infill_pattern": "grid",
+      "wall_loops": 2,
+      "enable_support": 0,
+      "support_type": "tree(auto)",
+      "brim_type": "auto_brim",
+      "printer": "Anycubic Kobra 3 0.4 nozzle",
+      "process": "0.08mm Standard @Anycubic Kobra 3 0.4 nozzle",
+      "filament": "Anycubic PLA @Anycubic Kobra 3 0.4 nozzle, Anycubic PLA @Anycubic Kobra 3 0.4 nozzle",
+      "bed_temperature": 60,
+      "first_layer_time_source": "M73 progress marks",
+      "first_layer_time_header": "1s"
+    },
+    "tool_changes": 154,
+    "prime_tower_filament_mm": 2275.61,
+    "prime_tower_filament_g": 6.79,
+    "gcode_explicit_flush_mm": 0.0,
+    "per_extruder_model": {
+      "T0": {
+        "model_filament_mm": 13391.44,
+        "model_filament_g": 39.94,
+        "active_layers": 202,
+        "z_min_mm": 0.08,
+        "z_max_mm": 16.16
+      },
+      "T1": {
+        "model_filament_mm": 2215.98,
+        "model_filament_g": 6.61,
+        "active_layers": 154,
+        "z_min_mm": 2.64,
+        "z_max_mm": 14.88
+      }
+    }
+  },
+  "B_dithering_fs": {
+    "ok": true,
+    "slice_time_s": 18.3,
+    "gcode_size_kb": 29659.7,
+    "stats": {
+      "max_z_mm": 16.16,
+      "filament_mm": "22968.43, 12525.04",
+      "filament_cm3": "55.25, 30.13",
+      "filament_g": "68.50, 37.36",
+      "filament_cost": 2.12,
+      "layers": 202,
+      "time_normal": "8h 22m 37s",
+      "time_silent": "11h 3m 28s",
+      "time_sport": "7h 46m 35s",
+      "first_layer_time": "1m 3s",
+      "filament_type": "PLA;PLA",
+      "layer_height": 0.08,
+      "nozzle_temperature": "210,210",
+      "bed_type": "Textured PEI Plate",
+      "sparse_infill_density": "100%",
+      "sparse_infill_pattern": "grid",
+      "wall_loops": 2,
+      "enable_support": 0,
+      "support_type": "tree(auto)",
+      "brim_type": "auto_brim",
+      "printer": "Anycubic Kobra 3 0.4 nozzle",
+      "process": "0.08mm Standard @Anycubic Kobra 3 0.4 nozzle",
+      "filament": "Anycubic PLA @Anycubic Kobra 3 0.4 nozzle, Anycubic PLA @Anycubic Kobra 3 0.4 nozzle",
+      "bed_temperature": 60,
+      "first_layer_time_source": "M73 progress marks",
+      "first_layer_time_header": "1s"
+    },
+    "tool_changes": 170,
+    "prime_tower_filament_mm": 2492.66,
+    "prime_tower_filament_g": 7.43,
+    "gcode_explicit_flush_mm": 0.0,
+    "per_extruder_model": {
+      "T0": {
+        "model_filament_mm": 30552.96,
+        "model_filament_g": 91.13,
+        "active_layers": 202,
+        "z_min_mm": 0.08,
+        "z_max_mm": 16.16
+      },
+      "T1": {
+        "model_filament_mm": 21911.07,
+        "model_filament_g": 65.35,
+        "active_layers": 170,
+        "z_min_mm": 2.64,
+        "z_max_mm": 16.16
+      }
+    }
+  },
+  "C_optical_conformal": {
+    "ok": true,
+    "slice_time_s": 6.68,
+    "gcode_size_kb": 11273.7,
+    "stats": {
+      "max_z_mm": 16.16,
+      "filament_mm": "22568.13, 11862.69",
+      "filament_cm3": "54.28, 28.53",
+      "filament_g": "67.31, 35.38",
+      "filament_cost": 2.05,
+      "layers": 202,
+      "time_normal": "6h 8m 55s",
+      "time_silent": "8h 39m 21s",
+      "time_sport": "5h 38m 4s",
+      "first_layer_time": "1m 2s",
+      "filament_type": "PLA;PLA",
+      "layer_height": 0.08,
+      "nozzle_temperature": "210,210",
+      "bed_type": "Textured PEI Plate",
+      "sparse_infill_density": "100%",
+      "sparse_infill_pattern": "grid",
+      "wall_loops": 2,
+      "enable_support": 0,
+      "support_type": "tree(auto)",
+      "brim_type": "auto_brim",
+      "printer": "Anycubic Kobra 3 0.4 nozzle",
+      "process": "0.08mm Standard @Anycubic Kobra 3 0.4 nozzle",
+      "filament": "Anycubic PLA @Anycubic Kobra 3 0.4 nozzle, Anycubic PLA @Anycubic Kobra 3 0.4 nozzle",
+      "bed_temperature": 60,
+      "first_layer_time_source": "M73 progress marks",
+      "first_layer_time_header": "1s"
+    },
+    "tool_changes": 163,
+    "prime_tower_filament_mm": 2431.97,
+    "prime_tower_filament_g": 7.25,
+    "gcode_explicit_flush_mm": 0.0,
+    "per_extruder_model": {
+      "T0": {
+        "model_filament_mm": 12626.29,
+        "model_filament_g": 37.66,
+        "active_layers": 201,
+        "z_min_mm": 0.08,
+        "z_max_mm": 16.08
+      },
+      "T1": {
+        "model_filament_mm": 2124.65,
+        "model_filament_g": 6.34,
+        "active_layers": 163,
+        "z_min_mm": 3.2,
+        "z_max_mm": 16.16
+      }
+    }
+  }
+}

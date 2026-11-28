@@ -1,0 +1,37 @@
+[project]
+name = "surfaceforge"
+version = "0.6.0-alpha"
+description = "NoLimits3D SurfaceForge Studio v0.2 Alpha - Non-Destructive Conformal 3D Filament Painting Engine"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.13",
+    "pillow>=10.0",
+    "trimesh>=4.4",
+    "networkx>=3.2",
+    "lxml>=5.0",
+    "rtree>=1.2",
+    "pyside6>=6.12.0",
+    "manifold3d>=3.5.5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "anyio>=4.0",
+    "mcp>=1.0,<2.0",
+]
+
+[project.scripts]
+surfaceforge-studio = "desktop.app:main"
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["engine*", "desktop*", "calibration*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

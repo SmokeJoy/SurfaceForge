@@ -1,0 +1,1181 @@
+{
+  "approaches": {
+    "A_direct_color": {
+      "runtime_s": 1.4213,
+      "peak_ram_mb": 37.02,
+      "total_volume_mm3": 32000.0,
+      "volume_diff_vs_panel_mm3": 0.0,
+      "max_outer_deviation_mm": 0.0,
+      "total_degenerate_triangles": 0,
+      "all_watertight": true,
+      "metrics": {
+        "rmse_luminance": 0.2406,
+        "mean_delta_e_76": 17.3148,
+        "p95_delta_e_76": 38.9974,
+        "mean_delta_e_2000": 12.2602,
+        "p95_delta_e_2000": 29.004,
+        "blurred_delta_e_76": 15.3823,
+        "blurred_delta_e_2000": 11.0002,
+        "ssim": 0.5703,
+        "edge_grad_corr": 0.6702,
+        "edge_grad_rmse": 0.6111
+      },
+      "mesh_stats": {
+        "Black_Base": {
+          "vertices": 32768,
+          "faces": 65532,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 25600.0,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.3100021173839605
+        },
+        "Black_Surface": {
+          "vertices": 20884,
+          "faces": 41768,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 3925.5503,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.25196850393700504
+        },
+        "White_Surface": {
+          "vertices": 13258,
+          "faces": 26508,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 2474.4497,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.25196850393700504
+        }
+      }
+    },
+    "B_dithering_fs": {
+      "runtime_s": 2.7205,
+      "peak_ram_mb": 44.31,
+      "total_volume_mm3": 31983.976,
+      "volume_diff_vs_panel_mm3": -16.0243,
+      "max_outer_deviation_mm": 0.0,
+      "total_degenerate_triangles": 0,
+      "all_watertight": true,
+      "metrics": {
+        "rmse_luminance": 0.3786,
+        "mean_delta_e_76": 26.3421,
+        "p95_delta_e_76": 74.4555,
+        "mean_delta_e_2000": 21.0385,
+        "p95_delta_e_2000": 68.5648,
+        "blurred_delta_e_76": 18.2099,
+        "blurred_delta_e_2000": 15.2879,
+        "ssim": 0.0818,
+        "edge_grad_corr": 0.2768,
+        "edge_grad_rmse": 1.0538
+      },
+      "mesh_stats": {
+        "Black_Base": {
+          "vertices": 32768,
+          "faces": 65532,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 25600.0,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.3100021173839605
+        },
+        "Black_Surface": {
+          "vertices": 33212,
+          "faces": 64700,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 3605.6527,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.2494488188976355
+        },
+        "White_Surface": {
+          "vertices": 31170,
+          "faces": 55788,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 2778.323,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.2494488188976355
+        }
+      }
+    },
+    "C_optical_conformal": {
+      "runtime_s": 0.1829,
+      "peak_ram_mb": 37.64,
+      "total_volume_mm3": 32000.0,
+      "volume_diff_vs_panel_mm3": 0.0,
+      "max_outer_deviation_mm": 0.0,
+      "total_degenerate_triangles": 0,
+      "all_watertight": true,
+      "metrics": {
+        "rmse_luminance": 0.164,
+        "mean_delta_e_76": 22.1917,
+        "p95_delta_e_76": 53.24,
+        "mean_delta_e_2000": 19.0975,
+        "p95_delta_e_2000": 41.6507,
+        "blurred_delta_e_76": 20.7793,
+        "blurred_delta_e_2000": 18.0999,
+        "ssim": 0.5725,
+        "edge_grad_corr": 0.7584,
+        "edge_grad_rmse": 0.3906
+      },
+      "mesh_stats": {
+        "Black_Substrate": {
+          "vertices": 32768,
+          "faces": 65532,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 29774.8229,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.31000208731631884
+        },
+        "White_Translucent": {
+          "vertices": 32768,
+          "faces": 65532,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 2225.1771,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.0314962150334917
+        }
+      }
+    },
+    "D1_hybrid_beer_lambert": {
+      "runtime_s": 2.7055,
+      "peak_ram_mb": 40.15,
+      "total_volume_mm3": 31999.973,
+      "volume_diff_vs_panel_mm3": -0.0273,
+      "max_outer_deviation_mm": 0.000891,
+      "total_degenerate_triangles": 0,
+      "all_watertight": true,
+      "metrics": {
+        "rmse_luminance": 0.0711,
+        "mean_delta_e_76": 9.5375,
+        "p95_delta_e_76": 23.1822,
+        "mean_delta_e_2000": 7.5517,
+        "p95_delta_e_2000": 20.537,
+        "blurred_delta_e_76": 7.598,
+        "blurred_delta_e_2000": 6.0876,
+        "ssim": 0.6674,
+        "edge_grad_corr": 0.7272,
+        "edge_grad_rmse": 0.4049
+      },
+      "mesh_stats": {
+        "Black_Base": {
+          "vertices": 32768,
+          "faces": 65532,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 10000.0,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.3100021173839605
+        },
+        "Black_Surface": {
+          "vertices": 15966,
+          "faces": 31924,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 10003.5824,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.31000445667208326
+        },
+        "Black_Under_White": {
+          "vertices": 18634,
+          "faces": 37264,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 10173.7845,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.2092229887836323
+        },
+        "White_Translucent": {
+          "vertices": 18634,
+          "faces": 37264,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 1822.6058,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.03152129036889586
+        }
+      },
+      "threemf_validation": {
+        "file": "evidence\\prototype_02\\hybrid_bl.3mf",
+        "size_bytes": 1828075,
+        "unit": "millimeter",
+        "xml_mesh_objects": 4,
+        "reloaded_geometries": 4,
+        "geometries": {
+          "Black_Base": {
+            "vertices": 32768,
+            "faces": 65532,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 10000.000000000002
+          },
+          "Black_Surface": {
+            "vertices": 15966,
+            "faces": 31924,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 10003.58239454156
+          },
+          "Black_Under_White": {
+            "vertices": 18634,
+            "faces": 37264,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 10173.78452105922
+          },
+          "White_Translucent": {
+            "vertices": 18634,
+            "faces": 37264,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 1822.6058044018107
+          }
+        }
+      },
+      "slicer_anycubic": {
+        "ok": true,
+        "slice_time_s": 10.08,
+        "stats": {
+          "max_z_mm": 16.16,
+          "filament_mm": "20626.09, 17533.56",
+          "filament_cm3": "49.61, 42.17",
+          "filament_g": "61.52, 52.29",
+          "filament_cost": 2.28,
+          "layers": 202,
+          "time_normal": "7h 13m 44s",
+          "time_silent": "9h 30m 0s",
+          "time_sport": "6h 46m 18s",
+          "first_layer_time": "1m 3s",
+          "filament_type": "PLA;PLA",
+          "layer_height": 0.08,
+          "nozzle_temperature": "210,210",
+          "bed_type": "Textured PEI Plate",
+          "sparse_infill_density": "100%",
+          "sparse_infill_pattern": "grid",
+          "wall_loops": 2,
+          "enable_support": 0,
+          "support_type": "tree(auto)",
+          "brim_type": "auto_brim",
+          "printer": "Anycubic Kobra 3 0.4 nozzle",
+          "process": "0.08mm Standard @Anycubic Kobra 3 0.4 nozzle",
+          "filament": "Anycubic PLA @Anycubic Kobra 3 0.4 nozzle, Anycubic PLA @Anycubic Kobra 3 0.4 nozzle",
+          "bed_temperature": 60,
+          "first_layer_time_source": "M73 progress marks",
+          "first_layer_time_header": "1s"
+        },
+        "tool_changes": 188,
+        "total_slicer_filament_g": 113.81,
+        "prime_tower_g": 7.29,
+        "firmware_flush_est_g": 65.27,
+        "total_waste_est_g": 72.56,
+        "per_extruder_model_net": {
+          "T0": {
+            "net_model_extrusion_mm": 7852.94,
+            "net_model_extrusion_g": 23.42,
+            "active_layers": 202,
+            "z_min_mm": 0.08,
+            "z_max_mm": 16.16
+          },
+          "T1": {
+            "net_model_extrusion_mm": 4845.81,
+            "net_model_extrusion_g": 14.45,
+            "active_layers": 187,
+            "z_min_mm": 1.12,
+            "z_max_mm": 16.0
+          }
+        }
+      }
+    },
+    "D2_hybrid_kubelka_munk": {
+      "runtime_s": 2.6271,
+      "peak_ram_mb": 39.57,
+      "total_volume_mm3": 31999.973,
+      "volume_diff_vs_panel_mm3": -0.0273,
+      "max_outer_deviation_mm": 0.000675,
+      "total_degenerate_triangles": 0,
+      "all_watertight": true,
+      "metrics": {
+        "rmse_luminance": 0.0787,
+        "mean_delta_e_76": 9.5491,
+        "p95_delta_e_76": 24.4693,
+        "mean_delta_e_2000": 7.4462,
+        "p95_delta_e_2000": 22.3606,
+        "blurred_delta_e_76": 7.5128,
+        "blurred_delta_e_2000": 5.8957,
+        "ssim": 0.663,
+        "edge_grad_corr": 0.7074,
+        "edge_grad_rmse": 0.4313
+      },
+      "mesh_stats": {
+        "Black_Base": {
+          "vertices": 32768,
+          "faces": 65532,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 10000.0,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.3100021173839605
+        },
+        "Black_Surface": {
+          "vertices": 16576,
+          "faces": 33148,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 10410.0552,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.31000445667208326
+        },
+        "Black_Under_White": {
+          "vertices": 18040,
+          "faces": 36072,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 9491.1025,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.2092229887836323
+        },
+        "White_Translucent": {
+          "vertices": 18040,
+          "faces": 36072,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 2098.815,
+          "degenerate_triangles": 0,
+          "min_triangle_area_mm2": 0.03152129036889586
+        }
+      },
+      "threemf_validation": {
+        "file": "evidence\\prototype_02\\hybrid_km.3mf",
+        "size_bytes": 1821987,
+        "unit": "millimeter",
+        "xml_mesh_objects": 4,
+        "reloaded_geometries": 4,
+        "geometries": {
+          "Black_Base": {
+            "vertices": 32768,
+            "faces": 65532,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 10000.000000000002
+          },
+          "Black_Surface": {
+            "vertices": 16576,
+            "faces": 33148,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 10410.05519608413
+          },
+          "Black_Under_White": {
+            "vertices": 18040,
+            "faces": 36072,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 9491.102535117572
+          },
+          "White_Translucent": {
+            "vertices": 18040,
+            "faces": 36072,
+            "is_watertight": true,
+            "is_winding_consistent": true,
+            "volume_mm3": 2098.8149888008916
+          }
+        }
+      },
+      "slicer_anycubic": {
+        "ok": true,
+        "slice_time_s": 9.54,
+        "stats": {
+          "max_z_mm": 16.16,
+          "filament_mm": "20642.07, 17233.43",
+          "filament_cm3": "49.65, 41.45",
+          "filament_g": "61.57, 51.40",
+          "filament_cost": 2.26,
+          "layers": 202,
+          "time_normal": "7h 11m 32s",
+          "time_silent": "9h 27m 59s",
+          "time_sport": "6h 44m 3s",
+          "first_layer_time": "1m 2s",
+          "filament_type": "PLA;PLA",
+          "layer_height": 0.08,
+          "nozzle_temperature": "210,210",
+          "bed_type": "Textured PEI Plate",
+          "sparse_infill_density": "100%",
+          "sparse_infill_pattern": "grid",
+          "wall_loops": 2,
+          "enable_support": 0,
+          "support_type": "tree(auto)",
+          "brim_type": "auto_brim",
+          "printer": "Anycubic Kobra 3 0.4 nozzle",
+          "process": "0.08mm Standard @Anycubic Kobra 3 0.4 nozzle",
+          "filament": "Anycubic PLA @Anycubic Kobra 3 0.4 nozzle, Anycubic PLA @Anycubic Kobra 3 0.4 nozzle",
+          "bed_temperature": 60,
+          "first_layer_time_source": "M73 progress marks",
+          "first_layer_time_header": "1s"
+        },
+        "tool_changes": 186,
+        "total_slicer_filament_g": 112.97,
+        "prime_tower_g": 7.21,
+        "firmware_flush_est_g": 64.58,
+        "total_waste_est_g": 71.79,
+        "per_extruder_model_net": {
+          "T0": {
+            "net_model_extrusion_mm": 8003.9,
+            "net_model_extrusion_g": 23.87,
+            "active_layers": 202,
+            "z_min_mm": 0.08,
+            "z_max_mm": 16.16
+          },
+          "T1": {
+            "net_model_extrusion_mm": 4680.66,
+            "net_model_extrusion_g": 13.96,
+            "active_layers": 185,
+            "z_min_mm": 1.12,
+            "z_max_mm": 15.84
+          }
+        }
+      }
+    }
+  },
+  "slope_compensation_analysis": {
+    "cos_min": 0.35,
+    "planar_slope_checks": [
+      {
+        "angle_deg": 0.0,
+        "nz": 1.0,
+        "target_t_n_mm": 0.08,
+        "t_z_mm": 0.08,
+        "measured_normal_mm": 0.08,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.0
+      },
+      {
+        "angle_deg": 0.0,
+        "nz": 1.0,
+        "target_t_n_mm": 0.32,
+        "t_z_mm": 0.32,
+        "measured_normal_mm": 0.32,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.0
+      },
+      {
+        "angle_deg": 0.0,
+        "nz": 1.0,
+        "target_t_n_mm": 0.64,
+        "t_z_mm": 0.64,
+        "measured_normal_mm": 0.64,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.0
+      },
+      {
+        "angle_deg": 0.0,
+        "nz": 1.0,
+        "target_t_n_mm": 1.28,
+        "t_z_mm": 1.28,
+        "measured_normal_mm": 1.28,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.0
+      },
+      {
+        "angle_deg": 15.0,
+        "nz": 0.9659,
+        "target_t_n_mm": 0.08,
+        "t_z_mm": 0.0828,
+        "measured_normal_mm": 0.0801,
+        "abs_error_mm": 0.0001,
+        "rel_error_pct": 0.15
+      },
+      {
+        "angle_deg": 15.0,
+        "nz": 0.9659,
+        "target_t_n_mm": 0.32,
+        "t_z_mm": 0.3313,
+        "measured_normal_mm": 0.3201,
+        "abs_error_mm": 0.0001,
+        "rel_error_pct": 0.03
+      },
+      {
+        "angle_deg": 15.0,
+        "nz": 0.9659,
+        "target_t_n_mm": 0.64,
+        "t_z_mm": 0.6626,
+        "measured_normal_mm": 0.6401,
+        "abs_error_mm": 0.0001,
+        "rel_error_pct": 0.01
+      },
+      {
+        "angle_deg": 15.0,
+        "nz": 0.9659,
+        "target_t_n_mm": 1.28,
+        "t_z_mm": 1.3252,
+        "measured_normal_mm": 1.28,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.0
+      },
+      {
+        "angle_deg": 30.0,
+        "nz": 0.866,
+        "target_t_n_mm": 0.08,
+        "t_z_mm": 0.0924,
+        "measured_normal_mm": 0.0808,
+        "abs_error_mm": 0.0008,
+        "rel_error_pct": 1.04
+      },
+      {
+        "angle_deg": 30.0,
+        "nz": 0.866,
+        "target_t_n_mm": 0.32,
+        "t_z_mm": 0.3695,
+        "measured_normal_mm": 0.3202,
+        "abs_error_mm": 0.0002,
+        "rel_error_pct": 0.07
+      },
+      {
+        "angle_deg": 30.0,
+        "nz": 0.866,
+        "target_t_n_mm": 0.64,
+        "t_z_mm": 0.739,
+        "measured_normal_mm": 0.64,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.0
+      },
+      {
+        "angle_deg": 30.0,
+        "nz": 0.866,
+        "target_t_n_mm": 1.28,
+        "t_z_mm": 1.478,
+        "measured_normal_mm": 1.2801,
+        "abs_error_mm": 0.0001,
+        "rel_error_pct": 0.0
+      },
+      {
+        "angle_deg": 45.0,
+        "nz": 0.7071,
+        "target_t_n_mm": 0.08,
+        "t_z_mm": 0.1131,
+        "measured_normal_mm": 0.0805,
+        "abs_error_mm": 0.0005,
+        "rel_error_pct": 0.67
+      },
+      {
+        "angle_deg": 45.0,
+        "nz": 0.7071,
+        "target_t_n_mm": 0.32,
+        "t_z_mm": 0.4525,
+        "measured_normal_mm": 0.32,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.0
+      },
+      {
+        "angle_deg": 45.0,
+        "nz": 0.7071,
+        "target_t_n_mm": 0.64,
+        "t_z_mm": 0.9051,
+        "measured_normal_mm": 0.64,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.0
+      },
+      {
+        "angle_deg": 45.0,
+        "nz": 0.7071,
+        "target_t_n_mm": 1.28,
+        "t_z_mm": 1.8102,
+        "measured_normal_mm": 1.28,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.0
+      },
+      {
+        "angle_deg": 60.0,
+        "nz": 0.5,
+        "target_t_n_mm": 0.08,
+        "t_z_mm": 0.16,
+        "measured_normal_mm": 0.0808,
+        "abs_error_mm": 0.0008,
+        "rel_error_pct": 1.02
+      },
+      {
+        "angle_deg": 60.0,
+        "nz": 0.5,
+        "target_t_n_mm": 0.32,
+        "t_z_mm": 0.64,
+        "measured_normal_mm": 0.32,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.01
+      },
+      {
+        "angle_deg": 60.0,
+        "nz": 0.5,
+        "target_t_n_mm": 0.64,
+        "t_z_mm": 1.28,
+        "measured_normal_mm": 0.6401,
+        "abs_error_mm": 0.0001,
+        "rel_error_pct": 0.01
+      },
+      {
+        "angle_deg": 60.0,
+        "nz": 0.5,
+        "target_t_n_mm": 1.28,
+        "t_z_mm": 2.56,
+        "measured_normal_mm": 1.2801,
+        "abs_error_mm": 0.0001,
+        "rel_error_pct": 0.01
+      },
+      {
+        "angle_deg": 70.0,
+        "nz": 0.342,
+        "target_t_n_mm": 0.08,
+        "t_z_mm": 0.2286,
+        "measured_normal_mm": 0.0783,
+        "abs_error_mm": 0.0017,
+        "rel_error_pct": 2.12
+      },
+      {
+        "angle_deg": 70.0,
+        "nz": 0.342,
+        "target_t_n_mm": 0.32,
+        "t_z_mm": 0.9143,
+        "measured_normal_mm": 0.3132,
+        "abs_error_mm": 0.0068,
+        "rel_error_pct": 2.12
+      },
+      {
+        "angle_deg": 70.0,
+        "nz": 0.342,
+        "target_t_n_mm": 0.64,
+        "t_z_mm": 1.8286,
+        "measured_normal_mm": 0.6264,
+        "abs_error_mm": 0.0136,
+        "rel_error_pct": 2.12
+      },
+      {
+        "angle_deg": 70.0,
+        "nz": 0.342,
+        "target_t_n_mm": 1.28,
+        "t_z_mm": 3.6571,
+        "measured_normal_mm": 1.2508,
+        "abs_error_mm": 0.0292,
+        "rel_error_pct": 2.28
+      }
+    ],
+    "curved_arc_checks": [
+      {
+        "radius_mm": 100.0,
+        "angle_deg": 0.0,
+        "target_t_n_mm": 0.08,
+        "measured_normal_mm": 0.08,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.0
+      },
+      {
+        "radius_mm": 100.0,
+        "angle_deg": 30.0,
+        "target_t_n_mm": 0.08,
+        "measured_normal_mm": 0.0924,
+        "abs_error_mm": 0.0124,
+        "rel_error_pct": 15.44
+      },
+      {
+        "radius_mm": 100.0,
+        "angle_deg": 45.0,
+        "target_t_n_mm": 0.08,
+        "measured_normal_mm": 0.1132,
+        "abs_error_mm": 0.0332,
+        "rel_error_pct": 41.44
+      },
+      {
+        "radius_mm": 100.0,
+        "angle_deg": 0.0,
+        "target_t_n_mm": 0.32,
+        "measured_normal_mm": 0.32,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.0
+      },
+      {
+        "radius_mm": 100.0,
+        "angle_deg": 30.0,
+        "target_t_n_mm": 0.32,
+        "measured_normal_mm": 0.3208,
+        "abs_error_mm": 0.0008,
+        "rel_error_pct": 0.24
+      },
+      {
+        "radius_mm": 100.0,
+        "angle_deg": 45.0,
+        "target_t_n_mm": 0.32,
+        "measured_normal_mm": 0.3195,
+        "abs_error_mm": 0.0005,
+        "rel_error_pct": 0.16
+      },
+      {
+        "radius_mm": 100.0,
+        "angle_deg": 0.0,
+        "target_t_n_mm": 0.64,
+        "measured_normal_mm": 0.64,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.0
+      },
+      {
+        "radius_mm": 100.0,
+        "angle_deg": 30.0,
+        "target_t_n_mm": 0.64,
+        "measured_normal_mm": 0.6412,
+        "abs_error_mm": 0.0012,
+        "rel_error_pct": 0.18
+      },
+      {
+        "radius_mm": 100.0,
+        "angle_deg": 45.0,
+        "target_t_n_mm": 0.64,
+        "measured_normal_mm": 0.638,
+        "abs_error_mm": 0.002,
+        "rel_error_pct": 0.31
+      },
+      {
+        "radius_mm": 100.0,
+        "angle_deg": 0.0,
+        "target_t_n_mm": 1.28,
+        "measured_normal_mm": 1.28,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.0
+      },
+      {
+        "radius_mm": 100.0,
+        "angle_deg": 30.0,
+        "target_t_n_mm": 1.28,
+        "measured_normal_mm": 1.279,
+        "abs_error_mm": 0.001,
+        "rel_error_pct": 0.08
+      },
+      {
+        "radius_mm": 100.0,
+        "angle_deg": 45.0,
+        "target_t_n_mm": 1.28,
+        "measured_normal_mm": 1.2722,
+        "abs_error_mm": 0.0078,
+        "rel_error_pct": 0.61
+      },
+      {
+        "radius_mm": 33.3,
+        "angle_deg": 0.0,
+        "target_t_n_mm": 0.08,
+        "measured_normal_mm": 0.08,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.0
+      },
+      {
+        "radius_mm": 33.3,
+        "angle_deg": 30.0,
+        "target_t_n_mm": 0.08,
+        "measured_normal_mm": 0.0803,
+        "abs_error_mm": 0.0003,
+        "rel_error_pct": 0.37
+      },
+      {
+        "radius_mm": 33.3,
+        "angle_deg": 45.0,
+        "target_t_n_mm": 0.08,
+        "measured_normal_mm": 0.0842,
+        "abs_error_mm": 0.0042,
+        "rel_error_pct": 5.27
+      },
+      {
+        "radius_mm": 33.3,
+        "angle_deg": 0.0,
+        "target_t_n_mm": 0.32,
+        "measured_normal_mm": 0.32,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.0
+      },
+      {
+        "radius_mm": 33.3,
+        "angle_deg": 30.0,
+        "target_t_n_mm": 0.32,
+        "measured_normal_mm": 0.3204,
+        "abs_error_mm": 0.0004,
+        "rel_error_pct": 0.13
+      },
+      {
+        "radius_mm": 33.3,
+        "angle_deg": 45.0,
+        "target_t_n_mm": 0.32,
+        "measured_normal_mm": 0.3185,
+        "abs_error_mm": 0.0015,
+        "rel_error_pct": 0.46
+      },
+      {
+        "radius_mm": 33.3,
+        "angle_deg": 0.0,
+        "target_t_n_mm": 0.64,
+        "measured_normal_mm": 0.64,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.0
+      },
+      {
+        "radius_mm": 33.3,
+        "angle_deg": 30.0,
+        "target_t_n_mm": 0.64,
+        "measured_normal_mm": 0.6381,
+        "abs_error_mm": 0.0019,
+        "rel_error_pct": 0.3
+      },
+      {
+        "radius_mm": 33.3,
+        "angle_deg": 45.0,
+        "target_t_n_mm": 0.64,
+        "measured_normal_mm": 0.6343,
+        "abs_error_mm": 0.0057,
+        "rel_error_pct": 0.89
+      },
+      {
+        "radius_mm": 33.3,
+        "angle_deg": 0.0,
+        "target_t_n_mm": 1.28,
+        "measured_normal_mm": 1.28,
+        "abs_error_mm": 0.0,
+        "rel_error_pct": 0.0
+      },
+      {
+        "radius_mm": 33.3,
+        "angle_deg": 30.0,
+        "target_t_n_mm": 1.28,
+        "measured_normal_mm": 1.2725,
+        "abs_error_mm": 0.0075,
+        "rel_error_pct": 0.59
+      },
+      {
+        "radius_mm": 33.3,
+        "angle_deg": 45.0,
+        "target_t_n_mm": 1.28,
+        "measured_normal_mm": 1.258,
+        "abs_error_mm": 0.022,
+        "rel_error_pct": 1.72
+      }
+    ]
+  },
+  "ace_orientation_study": [
+    {
+      "tilt_deg": 0.0,
+      "total_z_mm": 16.19,
+      "total_layers": 203,
+      "mixed_layers": 161,
+      "estimated_swaps": 162,
+      "flush_purge_g": 56.25,
+      "prime_tower_g": 4.79,
+      "total_waste_g": 61.04,
+      "swap_overhead_min": 135.0
+    },
+    {
+      "tilt_deg": 5.0,
+      "total_z_mm": 16.62,
+      "total_layers": 208,
+      "mixed_layers": 159,
+      "estimated_swaps": 159,
+      "flush_purge_g": 55.2,
+      "prime_tower_g": 4.73,
+      "total_waste_g": 59.94,
+      "swap_overhead_min": 132.5
+    },
+    {
+      "tilt_deg": 10.0,
+      "total_z_mm": 25.11,
+      "total_layers": 314,
+      "mixed_layers": 262,
+      "estimated_swaps": 263,
+      "flush_purge_g": 91.31,
+      "prime_tower_g": 7.8,
+      "total_waste_g": 99.11,
+      "swap_overhead_min": 219.2
+    },
+    {
+      "tilt_deg": 15.0,
+      "total_z_mm": 33.41,
+      "total_layers": 418,
+      "mixed_layers": 365,
+      "estimated_swaps": 365,
+      "flush_purge_g": 126.73,
+      "prime_tower_g": 10.86,
+      "total_waste_g": 137.59,
+      "swap_overhead_min": 304.2
+    },
+    {
+      "tilt_deg": 30.0,
+      "total_z_mm": 56.53,
+      "total_layers": 707,
+      "mixed_layers": 631,
+      "estimated_swaps": 636,
+      "flush_purge_g": 220.82,
+      "prime_tower_g": 18.78,
+      "total_waste_g": 239.6,
+      "swap_overhead_min": 530.0
+    }
+  ],
+  "ace_swap_budget_frontier": [
+    {
+      "lambda_de_per_swap": 0.0,
+      "active_t1_layers": 150,
+      "dropped_t1_layers": 10,
+      "mean_delta_e_2000": 7.53,
+      "delta_e_loss_vs_unconstrained": -0.02,
+      "estimated_flush_g": 52.08,
+      "estimated_swap_min": 125.0
+    },
+    {
+      "lambda_de_per_swap": 0.005,
+      "active_t1_layers": 149,
+      "dropped_t1_layers": 11,
+      "mean_delta_e_2000": 7.532,
+      "delta_e_loss_vs_unconstrained": -0.017,
+      "estimated_flush_g": 51.73,
+      "estimated_swap_min": 124.2
+    },
+    {
+      "lambda_de_per_swap": 0.02,
+      "active_t1_layers": 144,
+      "dropped_t1_layers": 16,
+      "mean_delta_e_2000": 7.6,
+      "delta_e_loss_vs_unconstrained": 0.05,
+      "estimated_flush_g": 50.0,
+      "estimated_swap_min": 120.0
+    },
+    {
+      "lambda_de_per_swap": 0.08,
+      "active_t1_layers": 115,
+      "dropped_t1_layers": 45,
+      "mean_delta_e_2000": 9.269,
+      "delta_e_loss_vs_unconstrained": 1.719,
+      "estimated_flush_g": 39.93,
+      "estimated_swap_min": 95.8
+    },
+    {
+      "lambda_de_per_swap": 0.25,
+      "active_t1_layers": 31,
+      "dropped_t1_layers": 129,
+      "mean_delta_e_2000": 22.85,
+      "delta_e_loss_vs_unconstrained": 15.301,
+      "estimated_flush_g": 10.76,
+      "estimated_swap_min": 25.8
+    },
+    {
+      "lambda_de_per_swap": 1.0,
+      "active_t1_layers": 0,
+      "dropped_t1_layers": 160,
+      "mean_delta_e_2000": 32.644,
+      "delta_e_loss_vs_unconstrained": 25.095,
+      "estimated_flush_g": 0.0,
+      "estimated_swap_min": 0.0
+    }
+  ],
+  "coupon_v0_independent_audit": {
+    "black_base_stl": {
+      "vertices": 12342,
+      "faces": 24680,
+      "is_watertight": true,
+      "is_winding_consistent": true,
+      "volume_mm3": 2553.6,
+      "degenerate_triangles": 0,
+      "min_triangle_area_mm2": 0.07999946594281937
+    },
+    "white_skin_stl": {
+      "vertices": 12342,
+      "faces": 24680,
+      "is_watertight": true,
+      "is_winding_consistent": true,
+      "volume_mm3": 518.4,
+      "degenerate_triangles": 0,
+      "min_triangle_area_mm2": 0.023999968528755744
+    },
+    "threemf_reload": {
+      "file": "fixtures\\coupon_v0\\surfaceforge_coupon\\curved_coupon.3mf",
+      "size_bytes": 397024,
+      "unit": "millimeter",
+      "xml_mesh_objects": 2,
+      "reloaded_geometries": 2,
+      "geometries": {
+        "Black base": {
+          "vertices": 12342,
+          "faces": 24680,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 2553.6
+        },
+        "White skin": {
+          "vertices": 12342,
+          "faces": 24680,
+          "is_watertight": true,
+          "is_winding_consistent": true,
+          "volume_mm3": 518.4000000000001
+        }
+      }
+    },
+    "slicer_direct_core_3mf": {
+      "ok": true,
+      "slice_time_s": 1.27,
+      "stats": {
+        "max_z_mm": 4.0,
+        "filament_mm": "1233.82, 0.00",
+        "filament_cm3": "2.97, 0.00",
+        "filament_g": "3.68, 0.00",
+        "filament_cost": 0.07,
+        "layers": 50,
+        "time_normal": "12m 44s",
+        "time_silent": "20m 19s",
+        "time_sport": "11m 26s",
+        "first_layer_time": "39s",
+        "filament_type": "PLA;PLA",
+        "layer_height": 0.08,
+        "nozzle_temperature": "210,210",
+        "bed_type": "Textured PEI Plate",
+        "sparse_infill_density": "100%",
+        "sparse_infill_pattern": "grid",
+        "wall_loops": 2,
+        "enable_support": 0,
+        "support_type": "tree(auto)",
+        "brim_type": "auto_brim",
+        "printer": "Anycubic Kobra 3 0.4 nozzle",
+        "process": "0.08mm Standard @Anycubic Kobra 3 0.4 nozzle",
+        "filament": "Anycubic PLA @Anycubic Kobra 3 0.4 nozzle, Anycubic PLA @Anycubic Kobra 3 0.4 nozzle",
+        "bed_temperature": 60,
+        "first_layer_time_source": "M73 progress marks",
+        "first_layer_time_header": "1s"
+      },
+      "tool_changes": 0,
+      "total_slicer_filament_g": 3.68,
+      "prime_tower_g": 0.0,
+      "firmware_flush_est_g": 0.0,
+      "total_waste_est_g": 0.0,
+      "per_extruder_model_net": {
+        "T0": {
+          "net_model_extrusion_mm": 1233.82,
+          "net_model_extrusion_g": 3.68,
+          "active_layers": 50,
+          "z_min_mm": 0.08,
+          "z_max_mm": 4.0
+        }
+      },
+      "x_band_extrusion_hits": {
+        "band_1": {
+          "T0_moves": 424,
+          "T1_moves": 0
+        },
+        "band_2": {
+          "T0_moves": 1042,
+          "T1_moves": 0
+        },
+        "band_3": {
+          "T0_moves": 1264,
+          "T1_moves": 0
+        },
+        "band_4": {
+          "T0_moves": 1192,
+          "T1_moves": 0
+        },
+        "band_5": {
+          "T0_moves": 1123,
+          "T1_moves": 0
+        },
+        "band_6": {
+          "T0_moves": 965,
+          "T1_moves": 0
+        },
+        "band_7": {
+          "T0_moves": 870,
+          "T1_moves": 0
+        },
+        "band_8": {
+          "T0_moves": 751,
+          "T1_moves": 0
+        }
+      }
+    },
+    "slicer_with_model_settings": {
+      "ok": true,
+      "slice_time_s": 2.05,
+      "stats": {
+        "max_z_mm": 4.0,
+        "filament_mm": "2889.17, 2096.01",
+        "filament_cm3": "6.95, 5.04",
+        "filament_g": "8.62, 6.25",
+        "filament_cost": 0.3,
+        "layers": 50,
+        "time_normal": "48m 34s",
+        "time_silent": "1h 6m 21s",
+        "time_sport": "44m 50s",
+        "first_layer_time": "1m 35s",
+        "filament_type": "PLA;PLA",
+        "layer_height": 0.08,
+        "nozzle_temperature": "210,210",
+        "bed_type": "Textured PEI Plate",
+        "sparse_infill_density": "100%",
+        "sparse_infill_pattern": "grid",
+        "wall_loops": 2,
+        "enable_support": 0,
+        "support_type": "tree(auto)",
+        "brim_type": "auto_brim",
+        "printer": "Anycubic Kobra 3 0.4 nozzle",
+        "process": "0.08mm Standard @Anycubic Kobra 3 0.4 nozzle",
+        "filament": "Anycubic PLA @Anycubic Kobra 3 0.4 nozzle, Anycubic PLA @Anycubic Kobra 3 0.4 nozzle",
+        "bed_temperature": 60,
+        "first_layer_time_source": "M73 progress marks",
+        "first_layer_time_header": "1s"
+      },
+      "tool_changes": 27,
+      "total_slicer_filament_g": 14.87,
+      "prime_tower_g": 1.33,
+      "firmware_flush_est_g": 9.37,
+      "total_waste_est_g": 10.7,
+      "per_extruder_model_net": {
+        "T0": {
+          "net_model_extrusion_mm": 1026.72,
+          "net_model_extrusion_g": 3.06,
+          "active_layers": 47,
+          "z_min_mm": 0.08,
+          "z_max_mm": 3.76
+        },
+        "T1": {
+          "net_model_extrusion_mm": 206.34,
+          "net_model_extrusion_g": 0.62,
+          "active_layers": 30,
+          "z_min_mm": 1.68,
+          "z_max_mm": 4.0
+        }
+      },
+      "x_band_extrusion_hits": {
+        "band_1": {
+          "T0_moves": 408,
+          "T1_moves": 18
+        },
+        "band_2": {
+          "T0_moves": 949,
+          "T1_moves": 56
+        },
+        "band_3": {
+          "T0_moves": 1079,
+          "T1_moves": 167
+        },
+        "band_4": {
+          "T0_moves": 990,
+          "T1_moves": 297
+        },
+        "band_5": {
+          "T0_moves": 909,
+          "T1_moves": 389
+        },
+        "band_6": {
+          "T0_moves": 725,
+          "T1_moves": 481
+        },
+        "band_7": {
+          "T0_moves": 574,
+          "T1_moves": 388
+        },
+        "band_8": {
+          "T0_moves": 469,
+          "T1_moves": 289
+        }
+      }
+    }
+  }
+}

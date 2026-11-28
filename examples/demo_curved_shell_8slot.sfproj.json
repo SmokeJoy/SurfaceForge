@@ -1,0 +1,31 @@
+{
+  "name": "SurfaceForge Curved Shell Demo (Non-Destructive 8-Slot)",
+  "version": "0.6.0-alpha",
+  "quality_preset": "BALANCED",
+  "use_nondestructive_engine": true,
+  "min_structural_wall_mm": 1.6,
+  "model_path": "examples/shell_with_clips_fixture.stl",
+  "image_path": "examples/demo_sunset_geometric_artwork.png",
+  "decorable_axis": "+Z",
+  "image_offset_xy": [0.0, 0.0],
+  "image_scale": 1.0,
+  "image_rotation_deg": 0.0,
+  "optical_mode": "hybrid_adaptive_roi",
+  "nozzle_mm": 0.4,
+  "layer_height_mm": 0.12,
+  "infill_density": "25%",
+  "auto_split_kobra3": true,
+  "output_dir": "evidence/studio_exports",
+  "protected_boxes": [],
+  "filaments": [
+    {"slot": 1, "name": "PLA Nero Opaco", "rgb": [22, 22, 26], "td_mm": 0.55, "material": "PLA", "brand": "Generic/Unmeasured", "calibration_source": "simulated"},
+    {"slot": 2, "name": "PLA Bianco Jade", "rgb": [242, 240, 234], "td_mm": 4.2, "material": "PLA", "brand": "Generic/Unmeasured", "calibration_source": "simulated"},
+    {"slot": 3, "name": "PLA Ciano", "rgb": [38, 198, 226], "td_mm": 2.4, "material": "PLA", "brand": "Generic/Unmeasured", "calibration_source": "simulated"},
+    {"slot": 4, "name": "PLA Magenta Neon", "rgb": [232, 64, 152], "td_mm": 2.2, "material": "PLA", "brand": "Generic/Unmeasured", "calibration_source": "simulated"},
+    {"slot": 5, "name": "PLA Giallo Sole", "rgb": [245, 214, 56], "td_mm": 3.1, "material": "PLA", "brand": "Generic/Unmeasured", "calibration_source": "simulated"},
+    {"slot": 6, "name": "PLA Pesca Caldo", "rgb": [224, 156, 120], "td_mm": 2.6, "material": "PLA", "brand": "Generic/Unmeasured", "calibration_source": "simulated"},
+    {"slot": 7, "name": "PLA Rosso Corallo", "rgb": [216, 62, 62], "td_mm": 1.7, "material": "PLA", "brand": "Generic/Unmeasured", "calibration_source": "simulated"},
+    {"slot": 8, "name": "PLA Grigio Roccia", "rgb": [132, 136, 144], "td_mm": 1.2, "material": "PLA", "brand": "Generic/Unmeasured", "calibration_source": "simulated"}
+  ],
+  "notes": "Progetto demo pubblico SurfaceForge Studio v0.2 Alpha con fixture CAD procedurale e artwork geometrico originale. Parametri ottici dei filamenti simulated fino a calibrazione fisica reale."
+}

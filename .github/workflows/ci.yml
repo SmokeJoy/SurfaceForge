@@ -1,0 +1,64 @@
+name: SurfaceForge CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify-and-audit:
+    name: Pytest, Headless GUI, 3MF, Geometry, Secrets & Licenses
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Qt6 XCB/EGL headless runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libxkbcommon0 libdbus-1-3 libxcb-cursor0 libfontconfig1 \
+            libx11-xcb1 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 libxcb-xinerama0
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install SurfaceForge + dev dependencies
+        run: uv sync --extra dev
+
+      - name: Security, PII Path, Public Asset & License Audit
+        run: uv run python scripts/audit_public_release.py --ci
+
+      - name: Run full pytest suite (math, optics, 3MF, geometry & headless GUI)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          SURFACEFORGE_NO_DIALOGS: "1"
+        run: uv run pytest -v --junitxml=ci_artifacts/pytest-report.xml
+
+      - name: Run 7-fixture Non-Destructive Geometry & 3MF Validation Gate
+        run: |
+          uv run python prototypes/phase6_general_fixtures_test.py
+          cp evidence/phase6_general_fixtures/fixtures_report.json ci_artifacts/geometry_3mf_ci_report.json
+
+      - name: Upload CI verification artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surfaceforge-ci-artifacts
+          path: ci_artifacts/
+          retention-days: 30
+
+  anycubic-slicer-gate-notice:
+    name: Local Anycubic Slicer Gate (Workstation-Only Notice)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Document separated workstation gate
+        run: |
+          echo "AnycubicSlicerNext CLI slicing is a Windows workstation-only gate."
+          echo "Ubuntu GitHub Actions certifies 3MF structure, geometries, optics, GUI headless, security & licenses."
