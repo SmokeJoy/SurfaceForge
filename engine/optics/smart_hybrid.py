@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 import json
 import math
 from pathlib import Path
+import sys
 from typing import Any
 
 import manifold3d as m3d
@@ -80,7 +81,11 @@ SMART_HYBRID_CANDIDATES: dict[str, SmartHybridConfig] = {
 
 def _default_flush_volume_mm3() -> float:
     """Read mean off-diagonal flush volume (mm^3) from versioned Kobra 3 profile if present, else 280.0 mm^3."""
-    prof = Path(__file__).resolve().parent.parent.parent / "profiles" / "anycubic_kobra3_dual_ace_v1" / "process_012_hybrid_v1.json"
+    if getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None):
+        repo_root = Path(getattr(sys, "_MEIPASS")).resolve()
+    else:
+        repo_root = Path(__file__).resolve().parent.parent.parent
+    prof = repo_root / "profiles" / "anycubic_kobra3_dual_ace_v1" / "process_012_hybrid_v1.json"
     if prof.is_file():
         try:
             data = json.loads(prof.read_text(encoding="utf-8"))

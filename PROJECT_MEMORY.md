@@ -25,4 +25,8 @@
      - `engine/slicer/gcode_dialect.py`: supporto esplicito `M82`/`M83`/`G92` + `;TYPE:` + `T0..T7`; fail-closed su `;TYPE:` assenti o tool non riconosciuti.
      - GUI Studio Beta: editor ROI (`MainWindow` + disegno `2D UV` in `Viewport3DWidget`), `ParetoBenchmarkWorker` e confronto Pareto vs `P0_BASELINE`.
      - Blocker PS5: `SURFACEFORGE_LOCAL_CAD_DIR` non montato nella sessione P1; stato PS5 invariato (`Cover_Opposta FULL PROTECTED SPLIT BLOCKED`, Check B `13/15` sperimentale, `1/6` slicing, giunti `NOT MODELED`; `Cover_Disc_Superiore BLOCKED NotManifold`).
-  10. Database ottico filamenti ancora `SIMULATED`: nessuna misura fisica artificiale.
+  10. **Windows Beta Candidate (`phase7/beta-windows-candidate`, `0.7.1b1`)**:
+      - `desktop/runtime_paths.py` gestisce `sys._MEIPASS`, `SURFACEFORGE_USER_DATA_DIR`, `%LOCALAPPDATA%\SurfaceForge`, discovery `AnycubicSlicerNext.exe` (`_run_anycubic_cli` fallback in `engine/slicer/anycubic_profiles.py` senza `research/`).
+      - Demo default in `smart_hybrid` + `SMART_QUALITY` + ROI `[0.25..0.75]^2` (`image`) e selettore GUI in Tab 3 con avviso esplicito su `SMART_BALANCED`/`SMART_FAST`.
+      - PyInstaller `--onedir --windowed` (`packaging/surfaceforge_studio.spec`) + `scripts/build_windows_beta.ps1` + `scripts/install_windows_beta_local.ps1` + `packaging/surfaceforge_beta.iss`; verifica E2E eseguita da cartella temporanea pulita (`evidence/phase7_beta_candidate/`).
+  11. Database ottico filamenti ancora `SIMULATED`: nessuna misura fisica artificiale.

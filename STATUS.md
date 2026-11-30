@@ -1,12 +1,16 @@
 # STATUS — NoLimits3D SurfaceForge
 
-**Versione corrente**: `0.2.0-beta.dev` (Core `0.7.1-p1` — **Phase 7 P1 SMART HYBRID + P0 Accepted Gates**, branch `phase7/p1-smart-hybrid`)
+**Versione corrente**: `0.7.1b1` (`Studio v0.2 Beta Candidate` — **Phase 7 Windows Beta Candidate + P1 SMART HYBRID + P0 Accepted Gates**, branch `phase7/beta-windows-candidate`)
 **Repository GitHub**: `SmokeJoy/SurfaceForge`
-**Ambito revisione corrente**: **P0 generic engine accettato tecnicamente su [PR #2](https://github.com/SmokeJoy/SurfaceForge/pull/2) (`673df1a`)**; **P1-Core (SMART HYBRID, ROI esplicita, ottica post-clamp da solidi, costi sezione-layer Z `Manifold.slice`, parser G-code `M82`/`M83`/`G92`, Studio GUI Beta)** implementato e raccolto nella [Draft PR #3](https://github.com/SmokeJoy/SurfaceForge/pull/3) su `phase7/p1-smart-hybrid` (nessun merge di PR #2, nessuna stampa fisica, nessun invio G-code, nessun packaging anticipato).
+**Ambito revisione corrente**:
+- **PR #2 (`phase7/p0-geometry-gates` -> `673df1a`)**: P0 generic engine accettato tecnicamente (Draft aperto, CI GREEN `#46161278802`).
+- **PR #3 (`phase7/p1-smart-hybrid` -> `a61d45a`)**: P1-Core SMART HYBRID + correzioni P7-P1-R1 (Draft aperto, CI GREEN `#46383197824`).
+- **PR #4 (`phase7/beta-windows-candidate`)**: Packaging Windows Beta Candidate (`SurfaceForgeStudio.exe` `--onedir --windowed` senza terminale), `desktop/runtime_paths.py`, selettore UI `SMART_QUALITY` / `SMART_BALANCED` / `SMART_FAST` con avviso sfondo, verifica E2E su EXE isolato + 3 screenshot GUI (`evidence/phase7_beta_candidate/`). Ordine merge manuale previsto: **`#2 -> #3 -> #4`** (nessun merge automatico, nessuna GitHub Release pubblica anticipata, nessuna stampa fisica).
 
 ## Distinzione rigorosa: Gate Generic Engine (P0 + P1) vs Gate Specifico Progetto PS5
-1. **Gate Generic Engine (`P0 + P1-Core`)**:
-   - `pytest -v` pubblico (senza asset privati): **`70 passed, 1 skipped`** (`30/30` P0 in `tests/test_phase7_p0_geometry_gates.py` + `9/9` P1/P7-P1-R1 in `tests/test_phase7_p1_smart_hybrid.py`).
+1. **Gate Generic Engine (`P0 + P1-Core + Windows Beta Candidate`)**:
+   - `pytest -v` pubblico (senza asset privati): **`73 passed, 1 skipped`** (`30/30` P0 in `tests/test_phase7_p0_geometry_gates.py` + `9/9` P1/P7-P1-R1 in `tests/test_phase7_p1_smart_hybrid.py` + `3/3` Beta packaging in `tests/test_phase7_beta_packaging.py`).
+   - Roundtrip 3MF (`engine/export/threemf.py`): precisione coordinate e transform `<item>` elevata a `:.15f` per preservare la coplanarità `float64` di `manifold3d.Mesh64` tra solidi adiacenti durante il reload (`pairwise overlap <= 1e-3 mm^3`).
    - Fixture geometriche non-distruttive: **`7/7` PASS** (`watertight=True`, `err_pct=0.0`, `overlap <= 8.35e-14 mm³`, `prot_ret=1.0`).
    - Sicurezza/licenze (`scripts/audit_public_release.py --strict`): **PASS**.
    - **P1 SMART HYBRID**:
@@ -29,13 +33,14 @@
     - `SMART_QUALITY` (**Raccomandato**, `ΔGlob <= 4.5`): **`222` cambi (`-42.9%`)**, **`10h 14m 26s` (`-26.1%`)**, `72.16 g`, `119.53 g` scarto (`-34.6%`), ROI ΔE2000=`5.5092`, Globale=`8.4212` — PASS (Pareto Non-Dominata).
     - `SMART_BALANCED` (`HIGH_BACKGROUND_DEGRADATION_OPT_IN`): `182` cambi (`-53.2%`), `9h 19m 33s` (`-32.7%`), `70.05 g`, `104.35 g` scarto, ROI ΔE2000=`5.4815`, Globale=`13.0071`.
     - `SMART_FAST` (`HIGH_BACKGROUND_DEGRADATION_OPT_IN`): `141` cambi (`-63.8%`), `8h 27m 47s` (`-38.9%`), `67.43 g`, `88.80 g` scarto, ROI ΔE2000=`5.5214`, Globale=`20.6137`.
+  - Verifica EXE Beta Windows compilato (`SurfaceForgeStudio.exe --beta-smoke-dir` in directory pulita isolata, `is_frozen=true`, `SMART_QUALITY` default): export non-distruttivo `studio_nondestructive_export.3mf` (`symmetric_diff_mm3=1.51e-13`) + slicing offline `8h 38m 43s`, `149` cambi, `68.09 g`, `all_slot_verifications_passed=true`, `all_dialects_supported=true` (`evidence/phase7_beta_candidate/beta_smoke_report.json`).
 - **`PHYSICAL NOT RUN`**: calibrazione ottica su provini fisici (Coupon V1/V2), stampa fisica Kobra 3 e test dimensionale/montaggio su scocca PS5 **NON ESEGUITI**.
 
 ## Stato degli 8 Quality Gate
 
 | Gate | Stato | Evidenza Verificata |
 |---|---|---|
-| **1. SOFTWARE PASS** | **PASS (`70+1 skip` pubblico)** | `pytest -v` (`30/30` P0 + `9/9` P1/P7-P1-R1), ROI pixel alignment, cavità/air-gap, parser `M82`/`M83`/`G92`, `audit_public_release.py --strict`. |
+| **1. SOFTWARE PASS** | **PASS (`73+1 skip` pubblico)** | `pytest -v` (`30/30` P0 + `9/9` P1/P7-P1-R1 + `3/3` Beta packaging), ROI pixel alignment, cavità/air-gap, parser `M82`/`M83`/`G92`, EXE Windows clean-dir + E2E (`evidence/phase7_beta_candidate/`), `audit_public_release.py --strict`. |
 | **2. DECORATIVE GEOMETRY PASS** | **PASS (`SIMULATED` / `7/7` + ottica post-clamp)** | Ottica ricostruita dai solidi CAD finali (`reconstruct_post_clamp_optics`), `7/7` fixture (`overlap <= 8.35e-14 mm³`). |
 | **3. FUNCTIONAL GEOMETRY PASS** | **PASS (Generic Engine + SMART HYBRID) / BLOCKED (PS5)** | Invarianti P0 preservati su tutte le configurazioni SMART HYBRID; PS5 invariato (`Cover_Opposta FULL PROTECTED SPLIT BLOCKED`, `Cover_Disc_Superiore BLOCKED NotManifold`). |
 | **4. SLICER PASS** | **PASS (`SLICER OFFLINE` Windows + verifica slot/dialetto)** | `AnycubicSlicerNext.exe` reale su `P0_BASELINE`, `SMART_BALANCED`, `SMART_FAST` + P0 `[1, 4, 7]` / batch `2/2`. |

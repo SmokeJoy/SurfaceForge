@@ -38,13 +38,26 @@ import trimesh
 from desktop import STUDIO_VERSION, __version__
 from desktop.calibration_tab import CalibrationTabWidget
 from desktop.project_io import FilamentSlotConfig, StudioProject
+from desktop.runtime_paths import (
+    get_autosave_path,
+    get_default_exports_dir,
+    resolve_output_dir,
+    resolve_resource_path,
+)
 from desktop.viewport3d import Viewport3DWidget
 from desktop.workers import EngineRunWorker, OfflineSlicerWorker, ParetoBenchmarkWorker
 from engine.optics.quality_presets import get_quality_preset
+from engine.optics.smart_hybrid import SMART_HYBRID_CANDIDATES
 
-ROOT = Path(__file__).resolve().parent.parent
 LOGGER = logging.getLogger("surfaceforge.studio")
-AUTOSAVE_PATH = Path.home() / ".surfaceforge" / "autosave.sfproj.json"
+
+_SMART_PROFILE_ITEMS = [
+    ("SMART_QUALITY", "SMART_QUALITY (Consigliato)"),
+    ("SMART_BALANCED", "SMART_BALANCED (Avviso sfondo)"),
+    ("SMART_FAST", "SMART_FAST (Avviso sfondo)"),
+    ("P0_BASELINE", "P0_BASELINE (Riferimento)"),
+    ("CUSTOM", "CUSTOM (Peso manuale)"),
+]
 
 
 def _np_to_pixmap(arr: np.ndarray, max_w: int = 440, max_h: int = 560) -> QPixmap:
@@ -60,7 +73,7 @@ class MainWindow(QMainWindow):
     def __init__(self, initial_project: StudioProject | None = None) -> None:
         super().__init__()
         self.setWindowTitle(f"NoLimits3D SurfaceForge Studio v{STUDIO_VERSION} (Core {__version__})")
-        icon_p = ROOT / "desktop" / "assets" / "surfaceforge_icon.ico"
+        icon_p = resolve_resource_path("desktop/assets/surfaceforge_icon.ico")
         if icon_p.is_file():
             self.setWindowIcon(QIcon(str(icon_p)))
         self.resize(1380, 880)
@@ -110,7 +123,7 @@ class MainWindow(QMainWindow):
         act_open.triggered.connect(self._on_open_project)
         act_save = QAction("Salva Progetto (.sfproj.json)...", self)
         act_save.triggered.connect(self._on_save_project)
-        act_demo = QAction("Carica Demo PS5 GTA VI Dual-Cover", self)
+        act_demo = QAction("Carica Demo Guscio Curvo 8-Slot", self)
         act_demo.triggered.connect(self._on_load_demo)
         m_file.addActions([act_new, act_open, act_save])
         m_file.addSeparator()
@@ -276,10 +289,16 @@ class MainWindow(QMainWindow):
             "optical_conformal",
             "direct",
         ])
+        self.cb_smart_profile = QComboBox()
+        for code, label in _SMART_PROFILE_ITEMS:
+            self.cb_smart_profile.addItem(label, userData=code)
+        self.cb_smart_profile.currentIndexChanged.connect(self._on_smart_profile_changed)
+        self.lbl_smart_profile_hint = QLabel()
+        self.lbl_smart_profile_hint.setWordWrap(True)
         self.sp_swap_weight = QDoubleSpinBox()
         self.sp_swap_weight.setRange(0.0, 6.0)
-        self.sp_swap_weight.setSingleStep(0.5)
-        self.sp_swap_weight.setValue(2.0)
+        self.sp_swap_weight.setSingleStep(0.1)
+        self.sp_swap_weight.setValue(1.2)
         self.cb_nozzle = QComboBox()
         self.cb_nozzle.addItems(["0.40 mm (Anycubic Kobra 3)", "0.20 mm (Anycubic Kobra 3)"])
         self.cb_lh = QComboBox()
@@ -294,6 +313,8 @@ class MainWindow(QMainWindow):
         fm_opt.addRow(self.chk_nondestructive)
         fm_opt.addRow("Parete minima (mm):", self.sp_min_wall)
         fm_opt.addRow("Modalità Ottica:", self.cb_mode)
+        fm_opt.addRow("Profilo SMART HYBRID:", self.cb_smart_profile)
+        fm_opt.addRow("", self.lbl_smart_profile_hint)
         fm_opt.addRow("Peso Riduzione Cambi (SMART):", self.sp_swap_weight)
         fm_opt.addRow("Ugello:", self.cb_nozzle)
         fm_opt.addRow("Altezza Layer:", self.cb_lh)
@@ -354,6 +375,44 @@ class MainWindow(QMainWindow):
         if idx_i >= 0:
             self.cb_infill.setCurrentIndex(idx_i)
 
+    def _update_smart_profile_hint(self, prof_code: str) -> None:
+        if prof_code == "SMART_QUALITY":
+            self.lbl_smart_profile_hint.setStyleSheet("color: #7ee787; font-size: 11px;")
+            self.lbl_smart_profile_hint.setText(
+                "Consigliato: riduce i cambi preservando ROI e guardia ΔE sfondo (<= +4.5 vs P0)."
+            )
+        elif prof_code == "SMART_BALANCED":
+            self.lbl_smart_profile_hint.setStyleSheet("color: #f6cf70; font-size: 11px;")
+            self.lbl_smart_profile_hint.setText(
+                "AVVISO SFONDO (opt-in): taglio cambi elevato con degrado ΔE sfondo atteso > +4.5."
+            )
+        elif prof_code == "SMART_FAST":
+            self.lbl_smart_profile_hint.setStyleSheet("color: #ff9f6e; font-size: 11px;")
+            self.lbl_smart_profile_hint.setText(
+                "AVVISO SFONDO (opt-in): sfondo diretto senza blending, massimo risparmio e alto ΔE globale."
+            )
+        elif prof_code == "P0_BASELINE":
+            self.lbl_smart_profile_hint.setStyleSheet("color: #9bb8ff; font-size: 11px;")
+            self.lbl_smart_profile_hint.setText(
+                "Riferimento P0 completo su tutta la superficie (massimi cambi filamento)."
+            )
+        else:
+            self.lbl_smart_profile_hint.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+            self.lbl_smart_profile_hint.setText(
+                "Modalità manuale: usa il peso riduzione cambi configurato sotto."
+            )
+
+    def _on_smart_profile_changed(self, _index: int) -> None:
+        code = str(self.cb_smart_profile.currentData() or "SMART_QUALITY")
+        if code in SMART_HYBRID_CANDIDATES:
+            cfg = SMART_HYBRID_CANDIDATES[code]
+            self.sp_swap_weight.blockSignals(True)
+            self.sp_swap_weight.setValue(float(cfg.bg_swap_penalty_de))
+            self.sp_swap_weight.blockSignals(False)
+            self.project.smart_hybrid_bg_max_top_layers = int(cfg.bg_max_top_layers)
+        self.project.smart_hybrid_profile = code
+        self._update_smart_profile_hint(code)
+
     def _on_viewport_image_transform(self, off_x: float, off_y: float, rot_deg: float) -> None:
         self.sp_off_x.setValue(off_x)
         self.sp_off_y.setValue(off_y)
@@ -403,7 +462,7 @@ class MainWindow(QMainWindow):
 
     def _write_autosave(self) -> None:
         try:
-            self.project.save(AUTOSAVE_PATH)
+            self.project.save(get_autosave_path())
         except Exception:
             pass
 
@@ -460,7 +519,13 @@ class MainWindow(QMainWindow):
         if idx_inf >= 0:
             self.cb_infill.setCurrentIndex(idx_inf)
         self.chk_split.setChecked(self.project.auto_split_kobra3)
-        self.sp_swap_weight.setValue(float(getattr(self.project, "smart_hybrid_swap_weight", 2.0)))
+        prof_code = str(getattr(self.project, "smart_hybrid_profile", "SMART_QUALITY") or "SMART_QUALITY").upper()
+        idx_sp = self.cb_smart_profile.findData(prof_code)
+        self.cb_smart_profile.blockSignals(True)
+        self.cb_smart_profile.setCurrentIndex(idx_sp if idx_sp >= 0 else 0)
+        self.cb_smart_profile.blockSignals(False)
+        self._update_smart_profile_hint(str(self.cb_smart_profile.currentData() or "SMART_QUALITY"))
+        self.sp_swap_weight.setValue(float(getattr(self.project, "smart_hybrid_swap_weight", 1.2)))
         self.ed_outdir.setText(self.project.output_dir)
         self._refresh_filament_table()
         self._refresh_roi_table()
@@ -476,6 +541,10 @@ class MainWindow(QMainWindow):
         self.project.use_nondestructive_engine = self.chk_nondestructive.isChecked()
         self.project.min_structural_wall_mm = self.sp_min_wall.value()
         self.project.optical_mode = self.cb_mode.currentText()
+        prof_code = str(self.cb_smart_profile.currentData() or "SMART_QUALITY")
+        self.project.smart_hybrid_profile = prof_code
+        if prof_code in SMART_HYBRID_CANDIDATES:
+            self.project.smart_hybrid_bg_max_top_layers = int(SMART_HYBRID_CANDIDATES[prof_code].bg_max_top_layers)
         self.project.smart_hybrid_swap_weight = float(self.sp_swap_weight.value())
         self.project.nozzle_mm = 0.2 if "0.20" in self.cb_nozzle.currentText() else 0.4
         self.project.layer_height_mm = float(self.cb_lh.currentText().split()[0])
@@ -530,24 +599,24 @@ class MainWindow(QMainWindow):
         self._refresh_filament_table()
 
     def _browse_model(self) -> None:
-        p, _ = QFileDialog.getOpenFileName(self, "Seleziona Modello 3D", str(ROOT), "3D Models (*.stl *.obj *.3mf)")
+        p, _ = QFileDialog.getOpenFileName(
+            self, "Seleziona Modello 3D", str(resolve_resource_path("examples")), "3D Models (*.stl *.obj *.3mf)"
+        )
         if p:
             self._handle_dropped_file(p)
 
     def _browse_image(self) -> None:
-        p, _ = QFileDialog.getOpenFileName(self, "Seleziona Immagine", str(ROOT), "Images (*.png *.jpg *.jpeg)")
+        p, _ = QFileDialog.getOpenFileName(
+            self, "Seleziona Immagine", str(resolve_resource_path("examples")), "Images (*.png *.jpg *.jpeg)"
+        )
         if p:
             self._handle_dropped_file(p)
 
     def _load_initial_visuals(self) -> None:
-        img_p = Path(self.project.image_path)
-        if not img_p.is_absolute():
-            img_p = ROOT / img_p
+        img_p = resolve_resource_path(self.project.image_path)
         if img_p.is_file():
             self.lbl_orig_img.setPixmap(QPixmap(str(img_p)).scaled(440, 560, Qt.AspectRatioMode.KeepAspectRatio))
-        m_p = Path(self.project.model_path)
-        if not m_p.is_absolute():
-            m_p = ROOT / m_p
+        m_p = resolve_resource_path(self.project.model_path)
         if m_p.is_file():
             try:
                 self.viewport3d.set_trimesh(trimesh.load(m_p), info_text=f"Modello: {m_p.name}")
@@ -567,7 +636,9 @@ class MainWindow(QMainWindow):
         self._load_initial_visuals()
 
     def _on_open_project(self) -> None:
-        p, _ = QFileDialog.getOpenFileName(self, "Apri Progetto SurfaceForge", str(ROOT), "SurfaceForge Project (*.sfproj.json)")
+        p, _ = QFileDialog.getOpenFileName(
+            self, "Apri Progetto SurfaceForge", str(resolve_resource_path("examples")), "SurfaceForge Project (*.sfproj.json)"
+        )
         if not p:
             return
         try:
@@ -582,7 +653,12 @@ class MainWindow(QMainWindow):
 
     def _on_save_project(self) -> None:
         self._sync_project_from_ui()
-        p, _ = QFileDialog.getSaveFileName(self, "Salva Progetto SurfaceForge", str(ROOT / "examples" / "project.sfproj.json"), "SurfaceForge Project (*.sfproj.json)")
+        p, _ = QFileDialog.getSaveFileName(
+            self,
+            "Salva Progetto SurfaceForge",
+            str(get_default_exports_dir().parent / "project.sfproj.json"),
+            "SurfaceForge Project (*.sfproj.json)",
+        )
         if not p:
             return
         self.project.save(p)
@@ -699,7 +775,9 @@ class MainWindow(QMainWindow):
 
     def _on_slice_offline(self) -> None:
         if not self._last_exported_3mfs:
-            p, _ = QFileDialog.getOpenFileName(self, "Seleziona 3MF da sliciare offline", str(ROOT / "evidence"), "3MF (*.3mf)")
+            p, _ = QFileDialog.getOpenFileName(
+                self, "Seleziona 3MF da sliciare offline", str(resolve_output_dir(self.project.output_dir)), "3MF (*.3mf)"
+            )
             if not p:
                 return
             targets: list[tuple[Path, dict | None]] = [(Path(p), None)]

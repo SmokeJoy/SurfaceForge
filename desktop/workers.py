@@ -20,6 +20,7 @@ from scipy.ndimage import distance_transform_edt
 import trimesh
 
 from desktop.project_io import StudioProject
+from desktop.runtime_paths import resolve_output_dir, resolve_resource_path
 from engine.export.threemf import MaterialSpec, export_multimaterial_3mf, validate_3mf_archive
 from engine.geometry.conformal_layers import _build_cell_mask_solid, _cell_thickness_to_nodal, compute_surface_normals
 from engine.geometry.nondestructive_engine import (
@@ -41,7 +42,7 @@ from engine.optics.multifilament import (
 )
 from engine.optics.quality_presets import get_quality_preset
 from engine.optics.roi import rasterize_roi_regions, transform_artwork_and_roi_to_grid
-from engine.optics.smart_hybrid import SmartHybridConfig, run_smart_hybrid_pareto_benchmark
+from engine.optics.smart_hybrid import SMART_HYBRID_CANDIDATES, SmartHybridConfig, run_smart_hybrid_pareto_benchmark
 from engine.printability.plate_splitter import evaluate_plate_fit, find_optimal_split_lines
 from engine.slicer.anycubic_profiles import slice_with_versioned_profile, verify_gcode_model_slots
 from prototypes.phase5_print_optimization import analyze_gcode_breakdown
@@ -231,18 +232,12 @@ class EngineRunWorker(QThread):
             )
 
             preset = get_quality_preset(self.project.quality_preset or "BALANCED")
-            model_p = Path(self.project.model_path)
-            if not model_p.is_absolute():
-                model_p = Path(__file__).resolve().parent.parent / model_p
-            img_p = Path(self.project.image_path)
-            if not img_p.is_absolute():
-                img_p = Path(__file__).resolve().parent.parent / img_p
+            model_p = resolve_resource_path(self.project.model_path)
+            img_p = resolve_resource_path(self.project.image_path)
             if not img_p.is_file():
                 raise FileNotFoundError(f"Immagine non trovata: {img_p}")
 
-            out_dir = Path(self.project.output_dir)
-            if not out_dir.is_absolute():
-                out_dir = Path(__file__).resolve().parent.parent / out_dir
+            out_dir = resolve_output_dir(self.project.output_dir)
             out_dir.mkdir(parents=True, exist_ok=True)
 
             # Fail-closed Non-Destructive Engine path (default & required for functional parts)
@@ -287,13 +282,27 @@ class EngineRunWorker(QThread):
                 )
 
                 self.progress.emit(52, "Esecuzione booleane esatte manifold3d + ottica Kubelka-Munk + post-clamp...")
-                sh_cfg = SmartHybridConfig(
-                    name="STUDIO_SMART_HYBRID",
-                    bg_max_top_layers=int(getattr(self.project, "smart_hybrid_bg_max_top_layers", 2)),
-                    bg_swap_penalty_de=float(getattr(self.project, "smart_hybrid_swap_weight", 2.0)),
-                    layer_prune_de_budget=max(0.5, float(getattr(self.project, "smart_hybrid_swap_weight", 2.0))),
-                    roi_dither_de=preset.selective_dither_de,
-                )
+                prof_name = str(getattr(self.project, "smart_hybrid_profile", "SMART_QUALITY") or "SMART_QUALITY").upper()
+                if prof_name in SMART_HYBRID_CANDIDATES:
+                    base_sh = SMART_HYBRID_CANDIDATES[prof_name]
+                    sh_cfg = SmartHybridConfig(
+                        name=base_sh.name,
+                        bg_max_top_layers=base_sh.bg_max_top_layers,
+                        bg_swap_penalty_de=base_sh.bg_swap_penalty_de,
+                        layer_prune_de_budget=base_sh.layer_prune_de_budget,
+                        bg_max_active_slots=base_sh.bg_max_active_slots,
+                        roi_dither_de=preset.selective_dither_de,
+                        bg_direct_only=base_sh.bg_direct_only,
+                    )
+                else:
+                    swap_w = float(getattr(self.project, "smart_hybrid_swap_weight", 1.2))
+                    sh_cfg = SmartHybridConfig(
+                        name="STUDIO_SMART_HYBRID",
+                        bg_max_top_layers=int(getattr(self.project, "smart_hybrid_bg_max_top_layers", 2)),
+                        bg_swap_penalty_de=swap_w,
+                        layer_prune_de_budget=max(0.5, swap_w),
+                        roi_dither_de=preset.selective_dither_de,
+                    )
                 nd_res = apply_nondestructive_surface_painting(
                     orig_mesh,
                     pil_img,
@@ -779,13 +788,8 @@ class ParetoBenchmarkWorker(QThread):
             validate_ace_physical_slots([f.slot for f in raw_fils])
             filaments = [Filament(f.name, tuple(int(c) for c in f.rgb), td_mm=float(f.td_mm)) for f in raw_fils]
 
-            root_dir = Path(__file__).resolve().parent.parent
-            model_p = Path(self.project.model_path)
-            if not model_p.is_absolute():
-                model_p = root_dir / model_p
-            img_p = Path(self.project.image_path)
-            if not img_p.is_absolute():
-                img_p = root_dir / img_p
+            model_p = resolve_resource_path(self.project.model_path)
+            img_p = resolve_resource_path(self.project.image_path)
             if not model_p.is_file() or not img_p.is_file():
                 raise FileNotFoundError("Modello CAD o immagine non trovati per confronto Pareto.")
 

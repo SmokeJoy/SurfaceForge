@@ -1,4 +1,4 @@
-"""Project serialization (.sfproj.json) for SurfaceForge Studio v0.2 Alpha (0.6.0-alpha)."""
+"""Project serialization (.sfproj.json) for SurfaceForge Studio v0.2 Beta Candidate (0.7.1b1)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ class FilamentSlotConfig:
 @dataclass
 class StudioProject:
     name: str = "Untitled SurfaceForge Project"
-    version: str = "0.6.0-alpha"
+    version: str = "0.7.1b1"
     model_path: str = ""
     image_path: str = ""
     decorable_axis: str = "+Z"  # "+Z" | "+X" | "-Z" | "-X" | "+Y" | "-Y" | "cylindrical_radial"
@@ -42,7 +42,8 @@ class StudioProject:
     auto_split_kobra3: bool = True
     roi_regions: list[dict[str, Any]] = field(default_factory=list)
     roi_coord_space: str = "image"  # "image" | "uv_grid"
-    smart_hybrid_swap_weight: float = 2.0
+    smart_hybrid_profile: str = "SMART_QUALITY"
+    smart_hybrid_swap_weight: float = 1.2
     smart_hybrid_bg_max_top_layers: int = 2
     output_dir: str = "evidence/studio_exports"
     filaments: list[FilamentSlotConfig] = field(default_factory=list)
@@ -78,7 +79,7 @@ class StudioProject:
             use_nondestructive_engine=True,
             min_structural_wall_mm=1.60,
             filaments=fils,
-            notes="Demo SurfaceForge Studio v0.2 Alpha. Motore booleano non-distruttivo attivo; parametri filamenti simulated fino a misura reale Coupon V1/V2.",
+            notes="Demo SurfaceForge Studio v0.2 Beta Candidate. Motore booleano non-distruttivo attivo; parametri filamenti simulated fino a misura reale Coupon V1/V2.",
         )
 
     def to_dict(self) -> dict[str, Any]:

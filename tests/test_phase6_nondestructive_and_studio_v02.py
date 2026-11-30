@@ -127,7 +127,7 @@ def test_studio_v02_project_io_and_undo_redo(tmp_path: Path) -> None:
     pfile = tmp_path / "test.sfproj.json"
     proj.save(pfile)
     reloaded = StudioProject.load(pfile)
-    assert reloaded.version == "0.6.0-alpha"
+    assert reloaded.version == proj.version
     assert reloaded.quality_preset == "FAST"
     assert reloaded.image_rotation_deg == 15.0
 

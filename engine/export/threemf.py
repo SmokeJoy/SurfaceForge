@@ -30,7 +30,7 @@ class MaterialSpec:
 
 
 def _format_vertices_and_triangles(mesh: trimesh.Trimesh) -> tuple[str, str]:
-    v_lines = [f'          <vertex x="{v[0]:.8f}" y="{v[1]:.8f}" z="{v[2]:.8f}"/>' for v in mesh.vertices]
+    v_lines = [f'          <vertex x="{v[0]:.15f}" y="{v[1]:.15f}" z="{v[2]:.15f}"/>' for v in mesh.vertices]
     t_lines = [f'          <triangle v1="{f[0]}" v2="{f[1]}" v3="{f[2]}"/>' for f in mesh.faces]
     return "\n".join(v_lines), "\n".join(t_lines)
 
@@ -117,7 +117,7 @@ def export_multimaterial_3mf(
         + "    </object>\n"
         + "  </resources>\n"
         + "  <build>\n"
-        + f'    <item objectid="{assembly_id}" transform="1 0 0 0 1 0 0 0 1 {shift_x:.8f} {shift_y:.8f} 0"/>\n'
+        + f'    <item objectid="{assembly_id}" transform="1 0 0 0 1 0 0 0 1 {shift_x:.15f} {shift_y:.15f} 0"/>\n'
         + "  </build>\n"
         + "</model>\n"
     )

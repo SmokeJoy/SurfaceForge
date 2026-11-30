@@ -10,22 +10,74 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
 
-ROOT = Path(__file__).resolve().parent.parent.parent
+
+def _resolve_package_root() -> Path:
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass).resolve()
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def _discover_anycubic_exe() -> Path | None:
+    env_exe = os.environ.get("ANYCUBIC_SLICER_EXE", "").strip()
+    if env_exe:
+        p = Path(env_exe).expanduser()
+        if p.is_file():
+            return p
+    if os.name == "nt":
+        for env_key, default_pf in (("ProgramFiles", r"C:\Program Files"), ("ProgramFiles(x86)", r"C:\Program Files (x86)")):
+            base = os.environ.get(env_key, default_pf)
+            cand = Path(base) / "AnycubicSlicerNext" / "AnycubicSlicerNext.exe"
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _run_anycubic_cli(args: list[str], cwd: Path, timeout: int = 300) -> tuple[int, str]:
+    if ac_slicer is not None and ANYCUBIC_EXE is not None and Path(ANYCUBIC_EXE).is_file():
+        return ac_slicer.run_cli(args, cwd=cwd, timeout=timeout)
+    exe = Path(ANYCUBIC_EXE) if ANYCUBIC_EXE is not None else _discover_anycubic_exe()
+    if exe is None or not exe.is_file():
+        raise FileNotFoundError("AnycubicSlicerNext.exe not found; set ANYCUBIC_SLICER_EXE.")
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.run(
+        [str(exe), *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        stdin=subprocess.DEVNULL,
+        creationflags=no_win,
+    )
+    code = int(proc.returncode)
+    if code > 0x7FFFFFFF:
+        code -= 1 << 32
+    return code, (proc.stdout or "") + (proc.stderr or "")
+
+
+ROOT = _resolve_package_root()
 _ANYCUBIC_MCP_DIR = ROOT / "research" / "repositories" / "anycubic-slicer-mcp"
 if _ANYCUBIC_MCP_DIR.is_dir() and str(_ANYCUBIC_MCP_DIR) not in sys.path:
     sys.path.insert(0, str(_ANYCUBIC_MCP_DIR))
 
 try:
-    from anycubic_mcp.presets import EXE as ANYCUBIC_EXE, PresetStore
+    from anycubic_mcp.presets import EXE as _MCP_EXE, PresetStore
     from anycubic_mcp import slicer as ac_slicer
+    ANYCUBIC_EXE = _MCP_EXE if (_MCP_EXE is not None and Path(_MCP_EXE).is_file()) else _discover_anycubic_exe()
 except ImportError:
-    ANYCUBIC_EXE = None
+    ANYCUBIC_EXE = _discover_anycubic_exe()
     PresetStore = None
     ac_slicer = None
 
@@ -167,7 +219,7 @@ def slice_with_versioned_profile(
     work_dir: Path | None = None,
 ) -> tuple[bool, Path | None, dict[str, object]]:
     """Slice a 3MF using the isolated versioned Dual-ACE profile into work_dir (offline only)."""
-    if ac_slicer is None or ANYCUBIC_EXE is None or not Path(ANYCUBIC_EXE).is_file():
+    if ANYCUBIC_EXE is None or not Path(ANYCUBIC_EXE).is_file():
         return False, None, {"error": f"AnycubicSlicerNext not available in this environment ({ANYCUBIC_EXE})"}
     if not (PROFILES_DIR / "profile_manifest.json").is_file():
         build_versioned_kobra3_8slot_profiles()
@@ -237,7 +289,7 @@ def slice_with_versioned_profile(
 
     shutil.copy2(threemf_path, work_dir / Path(threemf_path).name)
     (work_dir / "out").mkdir(exist_ok=True)
-    code, log = ac_slicer.run_cli(
+    code, log = _run_anycubic_cli(
         [
             "--slice", "0",
             "--outputdir", "out",
