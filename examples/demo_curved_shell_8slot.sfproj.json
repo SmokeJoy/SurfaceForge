@@ -1,6 +1,6 @@
 {
-  "name": "SurfaceForge Curved Shell Demo (Non-Destructive 8-Slot)",
-  "version": "0.6.0-alpha",
+  "name": "SurfaceForge Curved Shell Demo (Non-Destructive 8-Slot SMART HYBRID)",
+  "version": "0.7.1b1",
   "quality_preset": "BALANCED",
   "use_nondestructive_engine": true,
   "min_structural_wall_mm": 1.6,
@@ -10,7 +10,21 @@
   "image_offset_xy": [0.0, 0.0],
   "image_scale": 1.0,
   "image_rotation_deg": 0.0,
-  "optical_mode": "hybrid_adaptive_roi",
+  "optical_mode": "smart_hybrid",
+  "smart_hybrid_profile": "SMART_QUALITY",
+  "smart_hybrid_swap_weight": 1.2,
+  "smart_hybrid_bg_max_top_layers": 2,
+  "roi_coord_space": "image",
+  "roi_regions": [
+    {
+      "name": "Centro Dettaglio",
+      "shape": "rect",
+      "points": [[0.25, 0.25], [0.75, 0.75]],
+      "priority_weight": 1.0,
+      "enabled": true,
+      "coord_space": "image"
+    }
+  ],
   "nozzle_mm": 0.4,
   "layer_height_mm": 0.12,
   "infill_density": "25%",
@@ -27,5 +41,5 @@
     {"slot": 7, "name": "PLA Rosso Corallo", "rgb": [216, 62, 62], "td_mm": 1.7, "material": "PLA", "brand": "Generic/Unmeasured", "calibration_source": "simulated"},
     {"slot": 8, "name": "PLA Grigio Roccia", "rgb": [132, 136, 144], "td_mm": 1.2, "material": "PLA", "brand": "Generic/Unmeasured", "calibration_source": "simulated"}
   ],
-  "notes": "Progetto demo pubblico SurfaceForge Studio v0.2 Alpha con fixture CAD procedurale e artwork geometrico originale. Parametri ottici dei filamenti simulated fino a calibrazione fisica reale."
+  "notes": "Progetto demo pubblico SurfaceForge Studio v0.2 Beta Candidate con fixture CAD procedurale e artwork geometrico originale. Parametri ottici dei filamenti simulated fino a calibrazione fisica reale."
 }

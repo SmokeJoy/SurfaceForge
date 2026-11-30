@@ -24,9 +24,9 @@ from PIL import Image
 from calibration.fit_optical_params import evaluate_holdout_validation, load_coupon_measurements
 from calibration.generate_coupon_v2_8color import generate_coupon_v2
 from calibration.photo_extractor import extract_grid_coupon_photo
+from desktop.runtime_paths import resolve_resource_path
 
-ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DB_PATH = ROOT / "calibration" / "coupon_v2" / "filament_optics_db.json"
+DEFAULT_DB_PATH = resolve_resource_path("calibration/coupon_v2/filament_optics_db.json")
 
 
 class CalibrationTabWidget(QWidget):
@@ -129,7 +129,7 @@ class CalibrationTabWidget(QWidget):
 
     def _on_extract_coupon_photo(self) -> None:
         img_str, _ = QFileDialog.getOpenFileName(
-            self, "Seleziona Foto Coupon V1/V2", str(ROOT / "calibration"), "Images (*.png *.jpg *.jpeg)"
+            self, "Seleziona Foto Coupon V1/V2", str(resolve_resource_path("calibration")), "Images (*.png *.jpg *.jpeg)"
         )
         if not img_str:
             return
@@ -154,7 +154,7 @@ class CalibrationTabWidget(QWidget):
 
     def _on_import_csv(self) -> None:
         path_str, _ = QFileDialog.getOpenFileName(
-            self, "Seleziona CSV Misure Coupon V1/V2", str(ROOT / "calibration"), "CSV Files (*.csv)"
+            self, "Seleziona CSV Misure Coupon V1/V2", str(resolve_resource_path("calibration")), "CSV Files (*.csv)"
         )
         if not path_str:
             return

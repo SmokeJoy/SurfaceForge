@@ -1,6 +1,6 @@
 [project]
 name = "surfaceforge"
-version = "0.6.0-alpha"
+version = "0.7.1b1"
 description = "NoLimits3D SurfaceForge Studio v0.2 Alpha - Non-Destructive Conformal 3D Filament Painting Engine"
 requires-python = ">=3.12"
 dependencies = [
@@ -20,6 +20,9 @@ dev = [
     "pytest>=8.0",
     "anyio>=4.0",
     "mcp>=1.0,<2.0",
+]
+packaging = [
+    "pyinstaller>=6.10",
 ]
 
 [project.scripts]
