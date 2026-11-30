@@ -32,12 +32,18 @@ class StudioProject:
     quality_preset: str = "BALANCED"  # FAST | BALANCED | ULTRA_DETAIL
     optical_mode: str = "hybrid_adaptive_roi"  # direct | optical_conformal | hybrid | hybrid_adaptive_roi | direct_bg_optical_roi
     use_nondestructive_engine: bool = True
+    allow_destructive_preview_fallback: bool = False
+    preserve_physical_ace_slots: bool = True
     min_structural_wall_mm: float = 1.60
     protected_boxes: list[list[list[float]]] = field(default_factory=list)
     nozzle_mm: float = 0.4
     layer_height_mm: float = 0.12
     infill_density: str = "25%"
     auto_split_kobra3: bool = True
+    roi_regions: list[dict[str, Any]] = field(default_factory=list)
+    roi_coord_space: str = "image"  # "image" | "uv_grid"
+    smart_hybrid_swap_weight: float = 2.0
+    smart_hybrid_bg_max_top_layers: int = 2
     output_dir: str = "evidence/studio_exports"
     filaments: list[FilamentSlotConfig] = field(default_factory=list)
     notes: str = ""
@@ -45,6 +51,7 @@ class StudioProject:
     last_collision_audit: dict[str, Any] = field(default_factory=dict)
     last_thickness_audit: dict[str, Any] = field(default_factory=dict)
     last_slicer_report: dict[str, Any] = field(default_factory=dict)
+    last_pareto_report: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def default_vice_city_8slot(cls) -> "StudioProject":

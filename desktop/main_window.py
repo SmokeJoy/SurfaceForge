@@ -39,7 +39,7 @@ from desktop import STUDIO_VERSION, __version__
 from desktop.calibration_tab import CalibrationTabWidget
 from desktop.project_io import FilamentSlotConfig, StudioProject
 from desktop.viewport3d import Viewport3DWidget
-from desktop.workers import EngineRunWorker, OfflineSlicerWorker
+from desktop.workers import EngineRunWorker, OfflineSlicerWorker, ParetoBenchmarkWorker
 from engine.optics.quality_presets import get_quality_preset
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -70,7 +70,10 @@ class MainWindow(QMainWindow):
         self.current_project_path: Path | None = None
         self._engine_worker: EngineRunWorker | None = None
         self._slicer_worker: OfflineSlicerWorker | None = None
+        self._pareto_worker: ParetoBenchmarkWorker | None = None
         self._last_exported_3mfs: list[str] = []
+        self._last_module_layouts: list[dict] = []
+        self._last_preview_3mfs: list[str] = []
         self._undo_stack: list[dict] = []
         self._redo_stack: list[dict] = []
         self._suppress_history = False
@@ -197,6 +200,37 @@ class MainWindow(QMainWindow):
         fm_i.addRow("Scala:", self.sp_scale)
         fm_i.addRow("Rotazione (deg):", self.sp_rot)
         g_lay.addWidget(gb_i)
+
+        gb_roi = QGroupBox("Zone Alta Definizione — ROI Esplicita SMART HYBRID")
+        roi_lay = QVBoxLayout(gb_roi)
+        self.lbl_roi_status = QLabel("Nessuna ROI (ottimizzazione UNIFORME su tutta la superficie)")
+        roi_lay.addWidget(self.lbl_roi_status)
+        r_coords = QHBoxLayout()
+        self.sp_roi_u0 = QDoubleSpinBox(); self.sp_roi_u0.setRange(0.0, 1.0); self.sp_roi_u0.setSingleStep(0.05); self.sp_roi_u0.setValue(0.25)
+        self.sp_roi_v0 = QDoubleSpinBox(); self.sp_roi_v0.setRange(0.0, 1.0); self.sp_roi_v0.setSingleStep(0.05); self.sp_roi_v0.setValue(0.25)
+        self.sp_roi_u1 = QDoubleSpinBox(); self.sp_roi_u1.setRange(0.0, 1.0); self.sp_roi_u1.setSingleStep(0.05); self.sp_roi_u1.setValue(0.75)
+        self.sp_roi_v1 = QDoubleSpinBox(); self.sp_roi_v1.setRange(0.0, 1.0); self.sp_roi_v1.setSingleStep(0.05); self.sp_roi_v1.setValue(0.75)
+        for lbl_t, sp_w in (("U0:", self.sp_roi_u0), ("V0:", self.sp_roi_v0), ("U1:", self.sp_roi_u1), ("V1:", self.sp_roi_v1)):
+            r_coords.addWidget(QLabel(lbl_t))
+            r_coords.addWidget(sp_w)
+        roi_lay.addLayout(r_coords)
+        r_btns = QHBoxLayout()
+        self.btn_add_roi_rect = QPushButton("+ ROI Rect")
+        self.btn_add_roi_rect.clicked.connect(self._on_add_roi_rect)
+        self.btn_rem_roi = QPushButton("- Rimuovi ROI")
+        self.btn_rem_roi.clicked.connect(self._on_remove_roi)
+        self.btn_clear_roi = QPushButton("Pulisci (Uniforme)")
+        self.btn_clear_roi.clicked.connect(self._on_clear_rois)
+        r_btns.addWidget(self.btn_add_roi_rect)
+        r_btns.addWidget(self.btn_rem_roi)
+        r_btns.addWidget(self.btn_clear_roi)
+        roi_lay.addLayout(r_btns)
+        self.roi_table = QTableWidget(0, 3)
+        self.roi_table.setHorizontalHeaderLabels(["Nome", "Forma", "Coordinate UV [0..1]"])
+        self.roi_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.roi_table.setMaximumHeight(110)
+        roi_lay.addWidget(self.roi_table)
+        g_lay.addWidget(gb_roi)
         g_lay.addStretch()
         self.left_tabs.addTab(tab_geom, "1. Modello & Artwork")
 
@@ -235,12 +269,17 @@ class MainWindow(QMainWindow):
         self.sp_min_wall.setValue(1.60)
         self.cb_mode = QComboBox()
         self.cb_mode.addItems([
+            "smart_hybrid",
             "hybrid_adaptive_roi",
             "direct_bg_optical_roi",
             "hybrid",
             "optical_conformal",
             "direct",
         ])
+        self.sp_swap_weight = QDoubleSpinBox()
+        self.sp_swap_weight.setRange(0.0, 6.0)
+        self.sp_swap_weight.setSingleStep(0.5)
+        self.sp_swap_weight.setValue(2.0)
         self.cb_nozzle = QComboBox()
         self.cb_nozzle.addItems(["0.40 mm (Anycubic Kobra 3)", "0.20 mm (Anycubic Kobra 3)"])
         self.cb_lh = QComboBox()
@@ -255,11 +294,15 @@ class MainWindow(QMainWindow):
         fm_opt.addRow(self.chk_nondestructive)
         fm_opt.addRow("Parete minima (mm):", self.sp_min_wall)
         fm_opt.addRow("Modalità Ottica:", self.cb_mode)
+        fm_opt.addRow("Peso Riduzione Cambi (SMART):", self.sp_swap_weight)
         fm_opt.addRow("Ugello:", self.cb_nozzle)
         fm_opt.addRow("Altezza Layer:", self.cb_lh)
         fm_opt.addRow("Infill Strutturale:", self.cb_infill)
         fm_opt.addRow(self.chk_split)
         fm_opt.addRow("Cartella Export 3MF:", self.ed_outdir)
+        self.btn_compare_pareto = QPushButton("Confronta Pareto SMART HYBRID vs Baseline P0")
+        self.btn_compare_pareto.clicked.connect(self._on_compare_pareto)
+        fm_opt.addRow(self.btn_compare_pareto)
         o_lay.addWidget(gb_opt)
 
         gb_rep = QGroupBox("Report Verifica Funzionale, Geometria & Slicing Offline")
@@ -277,6 +320,7 @@ class MainWindow(QMainWindow):
         self.viewport3d = Viewport3DWidget()
         self.viewport3d.file_dropped.connect(self._handle_dropped_file)
         self.viewport3d.image_transform_changed.connect(self._on_viewport_image_transform)
+        self.viewport3d.roi_regions_changed.connect(self._on_viewport_roi_changed)
         self.right_tabs.addTab(self.viewport3d, "Anteprima 3D Non-Distruttiva")
 
         cmp_widget = QWidget()
@@ -416,8 +460,10 @@ class MainWindow(QMainWindow):
         if idx_inf >= 0:
             self.cb_infill.setCurrentIndex(idx_inf)
         self.chk_split.setChecked(self.project.auto_split_kobra3)
+        self.sp_swap_weight.setValue(float(getattr(self.project, "smart_hybrid_swap_weight", 2.0)))
         self.ed_outdir.setText(self.project.output_dir)
         self._refresh_filament_table()
+        self._refresh_roi_table()
 
     def _sync_project_from_ui(self) -> None:
         self.project.model_path = self.ed_model.text().strip()
@@ -430,6 +476,7 @@ class MainWindow(QMainWindow):
         self.project.use_nondestructive_engine = self.chk_nondestructive.isChecked()
         self.project.min_structural_wall_mm = self.sp_min_wall.value()
         self.project.optical_mode = self.cb_mode.currentText()
+        self.project.smart_hybrid_swap_weight = float(self.sp_swap_weight.value())
         self.project.nozzle_mm = 0.2 if "0.20" in self.cb_nozzle.currentText() else 0.4
         self.project.layer_height_mm = float(self.cb_lh.currentText().split()[0])
         self.project.infill_density = self.cb_infill.currentText()
@@ -545,16 +592,109 @@ class MainWindow(QMainWindow):
     def _set_busy(self, busy: bool) -> None:
         self.btn_run_engine.setEnabled(not busy)
         self.btn_slice_offline.setEnabled(not busy)
+        self.btn_compare_pareto.setEnabled(not busy)
         self.btn_cancel.setEnabled(busy)
+
+    def _refresh_roi_table(self) -> None:
+        regs = list(getattr(self.project, "roi_regions", []) or [])
+        self.roi_table.setRowCount(len(regs))
+        for r, reg in enumerate(regs):
+            cs_label = reg.get("coord_space") or self.project.roi_coord_space
+            self.roi_table.setItem(r, 0, QTableWidgetItem(str(reg.get("name", f"ROI_{r+1}"))))
+            self.roi_table.setItem(r, 1, QTableWidgetItem(f"{reg.get('shape', 'rect')} [{cs_label}]"))
+            self.roi_table.setItem(r, 2, QTableWidgetItem(json.dumps(reg.get("points", []))))
+        if regs:
+            self.lbl_roi_status.setText(f"{len(regs)} ROI esplicite attive ({self.project.roi_coord_space})")
+        else:
+            self.lbl_roi_status.setText("Nessuna ROI (ottimizzazione UNIFORME su tutta la superficie)")
+        self.viewport3d.set_roi_regions(regs)
+
+    def _on_add_roi_rect(self) -> None:
+        from engine.optics.roi import validate_roi_regions
+        u0, v0 = float(self.sp_roi_u0.value()), float(self.sp_roi_v0.value())
+        u1, v1 = float(self.sp_roi_u1.value()), float(self.sp_roi_v1.value())
+        cand = {
+            "name": f"ROI_{len(self.project.roi_regions) + 1}",
+            "shape": "rect",
+            "points": [[min(u0, u1), min(v0, v1)], [max(u0, u1), max(v0, v1)]],
+            "priority_weight": 1.0,
+            "enabled": True,
+            "coord_space": str(self.project.roi_coord_space),
+        }
+        try:
+            validated = validate_roi_regions([cand])[0]
+        except Exception as exc:
+            if os.environ.get("SURFACEFORGE_NO_DIALOGS") != "1":
+                QMessageBox.warning(self, "ROI Non Valida", str(exc))
+            return
+        self._push_undo_snapshot()
+        self.project.roi_regions.append(validated.to_dict())
+        self._refresh_roi_table()
+
+    def _on_remove_roi(self) -> None:
+        if not self.project.roi_regions:
+            return
+        row = self.roi_table.currentRow()
+        idx = row if 0 <= row < len(self.project.roi_regions) else (len(self.project.roi_regions) - 1)
+        self._push_undo_snapshot()
+        self.project.roi_regions.pop(idx)
+        self._refresh_roi_table()
+
+    def _on_clear_rois(self) -> None:
+        if not self.project.roi_regions:
+            return
+        self._push_undo_snapshot()
+        self.project.roi_regions = []
+        self._refresh_roi_table()
+
+    def _on_viewport_roi_changed(self, regions: list) -> None:
+        self._push_undo_snapshot()
+        self.project.roi_regions = [dict(r) for r in regions]
+        self._refresh_roi_table()
+
+    def _on_compare_pareto(self) -> None:
+        self._sync_project_from_ui()
+        self._set_busy(True)
+        self.progress.setValue(0)
+        self._pareto_worker = ParetoBenchmarkWorker(self.project)
+        self._pareto_worker.progress.connect(self._on_worker_progress)
+        self._pareto_worker.finished_ok.connect(self._on_pareto_finished)
+        self._pareto_worker.failed.connect(self._on_worker_error)
+        self._pareto_worker.cancelled.connect(self._on_worker_cancelled)
+        self._pareto_worker.start()
+
+    def _on_pareto_finished(self, report: dict) -> None:
+        self._set_busy(False)
+        self.project.last_pareto_report = report
+        self._write_autosave()
+        rows = list(report.get("candidates") or [])
+        lines = [
+            "=== CONFRONTO PARETO SMART HYBRID vs BASELINE P0 (SIMULATED / ESTIMATED POST-CLAMP) ===",
+            f"Note: {report.get('estimation_note')} | Fonte ottica: {report.get('calibration_source')}",
+            "Profilo | Non-Dominata | ROI/Glob dE2000 | Glob dE2000 | Swap Z st. | dSwap vs P0 | Scarto g | Gate P0",
+        ]
+        for r in rows:
+            lines.append(
+                f"{r['name']} | {r['is_pareto_nondominated']} | {r['roi_or_global_delta_e']} | "
+                f"{r['global_delta_e']} | {r['estimated_total_swaps']} | {r.get('delta_swaps_vs_p0', 0)} | "
+                f"{r['estimated_flush_waste_g']} | {r['gate_passed']}"
+            )
+        prev = self.txt_report.toPlainText()
+        self.txt_report.setPlainText(("\n\n".join([prev, "\n".join(lines)]) if prev else "\n".join(lines)))
+        self.statusBar().showMessage("Confronto Pareto SMART HYBRID vs Baseline P0 completato (stimato post-clamp).")
 
     def _on_run_engine(self) -> None:
         self._push_undo_snapshot()
+        self._last_exported_3mfs = []
+        self._last_module_layouts = []
+        self._last_preview_3mfs = []
         self._set_busy(True)
         self.progress.setValue(0)
         self._engine_worker = EngineRunWorker(self.project)
         self._engine_worker.progress.connect(self._on_worker_progress)
         self._engine_worker.finished_ok.connect(self._on_engine_finished)
         self._engine_worker.failed.connect(self._on_worker_error)
+        self._engine_worker.cancelled.connect(self._on_worker_cancelled)
         self._engine_worker.start()
 
     def _on_slice_offline(self) -> None:
@@ -562,22 +702,43 @@ class MainWindow(QMainWindow):
             p, _ = QFileDialog.getOpenFileName(self, "Seleziona 3MF da sliciare offline", str(ROOT / "evidence"), "3MF (*.3mf)")
             if not p:
                 return
-            target_3mf = Path(p)
+            targets: list[tuple[Path, dict | None]] = [(Path(p), None)]
+            source_kind = "external_diagnostic_3mf"
         else:
-            target_3mf = Path(self._last_exported_3mfs[0])
+            targets = [
+                (Path(p), self._last_module_layouts[i] if i < len(self._last_module_layouts) else None)
+                for i, p in enumerate(self._last_exported_3mfs)
+            ]
+            source_kind = "verified_session_export"
         self._sync_project_from_ui()
         self._set_busy(True)
         self.progress.setValue(0)
-        self._slicer_worker = OfflineSlicerWorker(target_3mf, self.project)
+        self._slicer_worker = OfflineSlicerWorker(targets, self.project, source_kind=source_kind)
         self._slicer_worker.progress.connect(self._on_worker_progress)
         self._slicer_worker.finished_ok.connect(self._on_slicer_finished)
         self._slicer_worker.failed.connect(self._on_worker_error)
+        self._slicer_worker.cancelled.connect(self._on_worker_cancelled)
         self._slicer_worker.start()
 
     def _on_cancel(self) -> None:
         if self._engine_worker and self._engine_worker.isRunning():
             self._engine_worker.cancel()
-        self.statusBar().showMessage("Annullamento richiesto...")
+        if self._slicer_worker and self._slicer_worker.isRunning():
+            self._slicer_worker.cancel()
+        if self._pareto_worker and self._pareto_worker.isRunning():
+            self._pareto_worker.cancel()
+        self.statusBar().showMessage(
+            "Annullamento cooperativo richiesto (attesa completamento passo/subprocess corrente; nessun successo verrà emesso)..."
+        )
+
+    def _on_worker_cancelled(self) -> None:
+        self._set_busy(False)
+        from desktop.workers import OfflineSlicerWorker
+        if not isinstance(self.sender(), OfflineSlicerWorker):
+            self._last_exported_3mfs = []
+            self._last_module_layouts = []
+        self.progress.setValue(0)
+        self.statusBar().showMessage("Operazione annullata cooperativamente dall'utente (nessun risultato emesso).")
 
     def _on_worker_progress(self, val: int, msg: str) -> None:
         self.progress.setValue(val)
@@ -585,11 +746,7 @@ class MainWindow(QMainWindow):
 
     def _on_engine_finished(self, res: dict) -> None:
         self._set_busy(False)
-        self._last_exported_3mfs = list(res["exported_3mf"])
-        self.project.last_metrics = res["metrics"]
-        self.project.last_collision_audit = res.get("collision_audit", {})
-        self.project.last_thickness_audit = res.get("thickness_audit", {})
-        self._write_autosave()
+        is_functional = bool(res.get("is_functional_printable", False))
 
         self.lbl_orig_img.setPixmap(_np_to_pixmap(res["target_srgb"]))
         self.lbl_sim_img.setPixmap(_np_to_pixmap(res["simulated_srgb"]))
@@ -601,11 +758,39 @@ class MainWindow(QMainWindow):
             info_text=f"Studio v{STUDIO_VERSION} ({res['engine_used']}) | ΔE2000={res['metrics']['mean_delta_e_2000']:.2f} | SSIM={res['metrics']['ssim']:.3f}",
         )
         self.viewport3d.set_material_layers(res.get("material_layers", {}), protected_points=res.get("protected_pts"))
+
+        if not is_functional:
+            self._last_exported_3mfs = []
+            self._last_module_layouts = []
+            self._last_preview_3mfs = list(res.get("exported_3mf", []))
+            rep_txt = (
+                f"=== ANTEPRIMA OTTICA NON-FUNZIONALE (NON VALIDATA / NON STAMPABILE) ===\n"
+                f"Engine: {res['engine_used']} ({res['elapsed_s']} s)\n"
+                f"AVVISO: Le clip posteriori e gli spessori strutturali NON sono preservati.\n"
+                f"Collisioni & Conservazione Volume:\n{json.dumps(res.get('collision_audit', {}), indent=2)}\n\n"
+                f"Metriche Ottiche (simulated):\n{json.dumps(res['metrics'], indent=2)}\n\n"
+                f"3MF Anteprima Non-Funzionale:\n" + "\n".join(self._last_preview_3mfs)
+            )
+            self.txt_report.setPlainText(rep_txt)
+            self.statusBar().showMessage("Anteprima non-funzionale completata (NON validata per stampa funzionale).")
+            return
+
+        self._last_exported_3mfs = list(res["exported_3mf"])
+        self._last_module_layouts = list(res.get("split_summary", {}).get("modules", []))
+        self._last_preview_3mfs = []
+        self.project.last_metrics = res["metrics"]
+        self.project.last_collision_audit = res.get("collision_audit", {})
+        self.project.last_thickness_audit = res.get("thickness_audit", {})
+        self._write_autosave()
+
         rep_txt = (
             f"=== REPORT VERIFICA FUNZIONALE ({res['elapsed_s']} s | {res['engine_used']}) ===\n"
+            f"ROI Esplicita:\n{json.dumps(res.get('roi_summary', {}), indent=2)}\n\n"
+            f"Ottica Post-Clamp (da solidi finali — simulated):\n{json.dumps(res.get('post_clamp_optics', {}), indent=2)}\n\n"
+            f"Costi Sezioni Layer Z (stimati, NON misurati):\n{json.dumps(res.get('layer_cost_estimate', {}), indent=2)}\n\n"
             f"Collisioni & Conservazione Volume:\n{json.dumps(res.get('collision_audit', {}), indent=2)}\n\n"
             f"Spessori & Pareti Sottili:\n{json.dumps(res.get('thickness_audit', {}), indent=2)}\n\n"
-            f"Metriche Ottiche (simulated):\n{json.dumps(res['metrics'], indent=2)}\n\n"
+            f"Metriche Ottiche (post-clamp simulated):\n{json.dumps(res['metrics'], indent=2)}\n\n"
             f"3MF Esportati:\n" + "\n".join(res["exported_3mf"])
         )
         self.txt_report.setPlainText(rep_txt)
@@ -616,15 +801,48 @@ class MainWindow(QMainWindow):
         self._set_busy(False)
         self.project.last_slicer_report = {k: v for k, v in res.items() if k != "per_extruder_model_net"}
         self._write_autosave()
+        n_mod = int(res.get("module_count", 1))
+        t_tot = str(res.get("total_time_normal", res.get("time_normal", "UNKNOWN")))
+        t_status = str(res.get("time_estimate_status", "UNKNOWN"))
+        g_tot = res.get("total_slicer_filament_g")
+        swaps_tot = res.get("tool_changes")
+        source_kind = str(res.get("source_kind", "external_diagnostic_3mf"))
+        origin_label = (
+            "EXPORT VERIFICATO SESSIONE"
+            if source_kind == "verified_session_export"
+            else "DIAGNOSTICO ESTERNO (NON VALIDATO COME EXPORT CORRENTE)"
+        )
+        per_mod_lines = [
+            f"  - Modulo {m.get('module_index')}: {Path(str(m.get('threemf', ''))).name} | "
+            f"tempo stimato={m.get('time_normal', 'UNKNOWN')} ({m.get('estimated_time_status', 'UNKNOWN')}) | "
+            f"slot modello={m.get('actual_model_extruded_slots')}"
+            for m in (res.get("modules") or [])
+        ]
+        summary_hdr = (
+            f"=== SLICING OFFLINE ANYCUBIC ({origin_label}) ===\n"
+            f"Moduli: {n_mod} | Tempo totale stimato slicer (NON misurato): {t_tot} [{t_status}]\n"
+            f"Filamento totale stimato: {g_tot} g | Cambi colore totali: {swaps_tot}\n"
+            + ("\n".join(per_mod_lines) + "\n" if per_mod_lines else "")
+        )
         prev = self.txt_report.toPlainText()
         self.txt_report.setPlainText(
-            prev + "\n\n=== SLICING OFFLINE ANYCUBIC ===\n" + json.dumps(res, indent=2)
+            prev + "\n\n" + summary_hdr + json.dumps(res, indent=2)
         )
-        LOGGER.info("Slicing offline OK: %s (%sg)", res.get("time_normal"), res.get("total_slicer_filament_g"))
-        self.statusBar().showMessage(f"Slicing offline OK: {res.get('time_normal')} | {res.get('total_slicer_filament_g')} g")
+        LOGGER.info(
+            "Slicing offline OK [%s] (%d mod): stimato %s (%sg)",
+            source_kind,
+            n_mod,
+            t_tot,
+            g_tot,
+        )
+        self.statusBar().showMessage(
+            f"Slicing offline OK ({n_mod} mod | stimato slicer non misurato: {t_tot} | {g_tot} g)"
+        )
 
     def _on_worker_error(self, msg: str) -> None:
         self._set_busy(False)
+        self._last_exported_3mfs = []
+        self._last_module_layouts = []
         self.progress.setValue(0)
         LOGGER.error("Errore worker: %s", msg)
         if os.environ.get("SURFACEFORGE_NO_DIALOGS") != "1":
