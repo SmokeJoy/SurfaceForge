@@ -1,0 +1,115 @@
+{
+  "studio_version": "0.2 Beta Candidate",
+  "core_version": "0.7.1b1",
+  "is_frozen": true,
+  "oblique_multiregion": {
+    "picked_front_faces": 782,
+    "picked_side_faces": 34,
+    "export_kind": "integral_unsplit_design",
+    "machine_fit_certified": false,
+    "unselected_faces_intact": true,
+    "region_audit": [
+      {
+        "ambiguous_rays": 0,
+        "angular_span_deg": 0.0,
+        "face_count": 34,
+        "grid_info": {
+          "cell_count": 465,
+          "clamped_by_budget": false,
+          "effective_mm_per_px_u": 2.4516,
+          "effective_mm_per_px_v": 0.5666,
+          "estimated_ram_mb": 5.45,
+          "max_grid_cells": 16384,
+          "nx": 32,
+          "ny": 16,
+          "ram_budget_mb": 2048,
+          "requested_mm_per_px": 2.5,
+          "tile_count": 1,
+          "tile_grid": [
+            1,
+            1
+          ],
+          "tile_size_cells": 64
+        },
+        "overlap_resolved_mm3": 0.0,
+        "paint_cells": 377,
+        "post_clamp_mean_delta_e_2000": 4.2412,
+        "post_clamp_ssim": 0.8977,
+        "projection_mode": "planar_local",
+        "region_name": "Regione_2",
+        "span_uv_mm": [
+          76.0,
+          8.5
+        ],
+        "undecoratable_faces": 0
+      },
+      {
+        "ambiguous_rays": 0,
+        "angular_span_deg": 4.58,
+        "face_count": 782,
+        "grid_info": {
+          "cell_count": 1395,
+          "clamped_by_budget": false,
+          "effective_mm_per_px_u": 2.4444,
+          "effective_mm_per_px_v": 2.4516,
+          "estimated_ram_mb": 16.35,
+          "max_grid_cells": 16384,
+          "nx": 46,
+          "ny": 32,
+          "ram_budget_mb": 2048,
+          "requested_mm_per_px": 2.5,
+          "tile_count": 1,
+          "tile_grid": [
+            1,
+            1
+          ],
+          "tile_size_cells": 64
+        },
+        "overlap_resolved_mm3": 0.0,
+        "paint_cells": 1189,
+        "post_clamp_mean_delta_e_2000": 13.6882,
+        "post_clamp_ssim": 0.5685,
+        "projection_mode": "planar_local",
+        "region_name": "Regione_1",
+        "span_uv_mm": [
+          110.0,
+          76.0
+        ],
+        "undecoratable_faces": 0
+      }
+    ],
+    "exported_3mf_names": [
+      "studio_integral_design.3mf"
+    ],
+    "metrics": {
+      "mean_delta_e_2000": 8.9647,
+      "p95_delta_e_2000": 22.7046,
+      "ssim": 0.7331
+    }
+  },
+  "large_388mm": {
+    "invalidated_old_selections_on_mesh_swap": true,
+    "picked_faces": 1102,
+    "integral_export_kind": "integral_unsplit_design",
+    "integral_machine_fit_certified": false,
+    "integral_bbox_mm": [
+      388.0,
+      240.0,
+      30.6476
+    ],
+    "plate_split_profile": "Large Format 400",
+    "plate_split_all_fit_bed": true,
+    "plate_split_certified": false,
+    "plate_split_modules": 2,
+    "plate_split_3mf_names": [
+      "studio_nondestructive_mod_1.3mf",
+      "studio_nondestructive_mod_2.3mf"
+    ]
+  },
+  "screenshots": [
+    "01_solid_mesh_selection_oblique.png",
+    "02_live_texture_preview_oblique.png",
+    "03_multi_region_two_images_integral.png",
+    "04_large_388mm_integral_and_plate_prep.png"
+  ]
+}

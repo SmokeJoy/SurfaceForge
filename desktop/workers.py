@@ -24,14 +24,18 @@ from desktop.runtime_paths import resolve_output_dir, resolve_resource_path
 from engine.export.threemf import MaterialSpec, export_multimaterial_3mf, validate_3mf_archive
 from engine.geometry.conformal_layers import _build_cell_mask_solid, _cell_thickness_to_nodal, compute_surface_normals
 from engine.geometry.nondestructive_engine import (
+    DecorRegionSpec,
     GeometryGateError,
     PaintableSurfaceMask,
     ProtectedGeometryMask,
+    apply_nondestructive_multi_region_painting,
     apply_nondestructive_surface_painting,
+    export_nondestructive_integral_3mf,
     split_nondestructive_assembly_to_bed,
     trimesh_to_manifold,
     validate_ace_physical_slots,
 )
+from engine.geometry.surface_selection import validate_selection_for_mesh
 from engine.geometry.wavy_fixture import WavySurfaceSpec
 from engine.optics.beer_lambert import Filament
 from engine.optics.metrics import evaluate_image_metrics
@@ -44,6 +48,7 @@ from engine.optics.quality_presets import get_quality_preset
 from engine.optics.roi import rasterize_roi_regions, transform_artwork_and_roi_to_grid
 from engine.optics.smart_hybrid import SMART_HYBRID_CANDIDATES, SmartHybridConfig, run_smart_hybrid_pareto_benchmark
 from engine.printability.plate_splitter import evaluate_plate_fit, find_optimal_split_lines
+from engine.printability.printer_profile import PrinterProfile, get_printer_profile
 from engine.slicer.anycubic_profiles import slice_with_versioned_profile, verify_gcode_model_slots
 from prototypes.phase5_print_optimization import analyze_gcode_breakdown
 
@@ -194,6 +199,25 @@ def _sample_parts_for_viewport(
     return np.vstack(all_p), np.vstack(all_c), np.vstack(all_n), layers
 
 
+def resolve_project_printer_profile(project: StudioProject) -> PrinterProfile:
+    """Resolve active PrinterProfile from built-in name or Custom dimensions."""
+    prof_name = str(getattr(project, "printer_profile_name", "Anycubic Kobra 3") or "Anycubic Kobra 3")
+    if prof_name.strip().lower() == "custom":
+        bed_xyz = getattr(project, "custom_printer_bed_xyz_mm", [250.0, 250.0, 250.0]) or [250.0, 250.0, 250.0]
+        border = float(getattr(project, "custom_printer_border_mm", 2.5))
+        return PrinterProfile(
+            name="Custom",
+            bed_x_mm=max(50.0, float(bed_xyz[0])),
+            bed_y_mm=max(50.0, float(bed_xyz[1])),
+            max_z_mm=max(50.0, float(bed_xyz[2])),
+            exclude_border_mm=max(0.0, border),
+            default_brim_mm=5.0,
+            prime_tower_xy_mm=(35.0, 35.0),
+            max_slots=8,
+        )
+    return get_printer_profile(prof_name)
+
+
 class EngineRunWorker(QThread):
     """Run SurfaceForge Non-Destructive or Conformal engine, splitting, and multi-part 3MF export off GUI thread."""
 
@@ -233,12 +257,15 @@ class EngineRunWorker(QThread):
 
             preset = get_quality_preset(self.project.quality_preset or "BALANCED")
             model_p = resolve_resource_path(self.project.model_path)
-            img_p = resolve_resource_path(self.project.image_path)
-            if not img_p.is_file():
-                raise FileNotFoundError(f"Immagine non trovata: {img_p}")
+            img_p = resolve_resource_path(self.project.image_path) if self.project.image_path else Path("")
 
             out_dir = resolve_output_dir(self.project.output_dir)
             out_dir.mkdir(parents=True, exist_ok=True)
+
+            raw_decor_regions = [
+                r for r in list(getattr(self.project, "decor_regions", []) or [])
+                if bool(getattr(r, "enabled", True)) and list(getattr(r, "face_ids", []) or [])
+            ]
 
             # Fail-closed Non-Destructive Engine path (default & required for functional parts)
             if self.project.use_nondestructive_engine:
@@ -246,6 +273,8 @@ class EngineRunWorker(QThread):
                     raise FileNotFoundError(
                         f"Modello CAD non trovato o formato non supportato per il motore non-distruttivo: {model_p}"
                     )
+                if not raw_decor_regions and not img_p.is_file():
+                    raise FileNotFoundError(f"Immagine non trovata: {img_p}")
 
                 orig_mesh = trimesh.load(model_p, force="mesh")
                 orig_mf = trimesh_to_manifold(orig_mesh, allow_repair=True)
@@ -255,25 +284,7 @@ class EngineRunWorker(QThread):
                     return
 
                 self.progress.emit(28, "Analisi spessori locali & zone protette (Motore Non-Distruttivo)...")
-                nx = 84
-                ny = 64
-                off_xy = (float(self.project.image_offset_xy[0]), float(self.project.image_offset_xy[1]))
-                img_sc = float(self.project.image_scale)
-                img_rot = float(self.project.image_rotation_deg)
-                transformed, roi_nodes_aligned, roi_summary_aligned = transform_artwork_and_roi_to_grid(
-                    img_p,
-                    nx,
-                    ny,
-                    offset_xy=off_xy,
-                    scale=img_sc,
-                    rotation_deg=img_rot,
-                    roi_regions=list(getattr(self.project, "roi_regions", [])),
-                    default_coord_space=str(getattr(self.project, "roi_coord_space", "image")),
-                )
-                pil_img = Image.fromarray(np.round(np.flipud(transformed) * 255.0).astype(np.uint8))
-
                 prot_boxes = [((float(b[0][0]), float(b[0][1]), float(b[0][2])), (float(b[1][0]), float(b[1][1]), float(b[1][2]))) for b in self.project.protected_boxes]
-                pmask = PaintableSurfaceMask(mode=self.project.decorable_axis or "+Z", min_normal_cos=0.25)
                 prot_mask = ProtectedGeometryMask(
                     protected_boxes_min_max=prot_boxes,
                     min_structural_wall_mm=float(self.project.min_structural_wall_mm),
@@ -303,26 +314,109 @@ class EngineRunWorker(QThread):
                         layer_prune_de_budget=max(0.5, swap_w),
                         roi_dither_de=preset.selective_dither_de,
                     )
-                nd_res = apply_nondestructive_surface_painting(
-                    orig_mesh,
-                    pil_img,
-                    filaments,
-                    paint_mask=pmask,
-                    protected_mask=prot_mask,
-                    optical_model="kubelka_munk",
-                    matching_mode=self.project.optical_mode or preset.optical_mode,
-                    layer_height_mm=float(self.project.layer_height_mm),
-                    max_top_layers=preset.max_top_layers,
-                    selective_dither_de=preset.selective_dither_de,
-                    nx=nx,
-                    ny=ny,
-                    roi_mask_nodes=roi_nodes_aligned,
-                    roi_coord_space=str(getattr(self.project, "roi_coord_space", "image")),
-                    roi_summary_override=roi_summary_aligned,
-                    image_transform=(off_xy, img_sc, img_rot),
-                    smart_hybrid_config=sh_cfg,
-                    orig_manifold=orig_mf,
-                )
+
+                res_mm_px = getattr(self.project, "resolution_mm_per_px", None)
+                max_cells = int(getattr(self.project, "max_grid_cells", 16384))
+                ram_mb = int(getattr(self.project, "ram_budget_mb", 2048))
+
+                if raw_decor_regions:
+                    expected_sha = str(getattr(self.project, "mesh_sha256", "") or "")
+                    region_specs: list[DecorRegionSpec] = []
+                    for r in raw_decor_regions:
+                        ok_sel, msg_sel, valid_fids = validate_selection_for_mesh(
+                            orig_mesh,
+                            list(r.face_ids),
+                            expected_sha256=expected_sha,
+                        )
+                        if not ok_sel:
+                            raise GeometryGateError(f"Selezione 3D regione '{r.name}' non valida: {msg_sel}")
+                        r_img_p = resolve_resource_path(r.image_path or self.project.image_path)
+                        if not r_img_p.is_file():
+                            raise FileNotFoundError(f"Immagine regione '{r.name}' non trovata: {r_img_p}")
+                        with Image.open(r_img_p) as im_f:
+                            pil_reg = im_f.convert("RGB")
+                        crop_uv = tuple(float(v) for v in (getattr(r, "image_crop_uv", [0.0, 0.0, 1.0, 1.0]) or [0.0, 0.0, 1.0, 1.0]))
+                        region_specs.append(
+                            DecorRegionSpec(
+                                name=str(r.name),
+                                face_ids=valid_fids,
+                                image=pil_reg,
+                                offset_xy=(float(r.image_offset_xy[0]), float(r.image_offset_xy[1])),
+                                scale=float(r.image_scale),
+                                rotation_deg=float(r.image_rotation_deg),
+                                fit_mode=str(getattr(r, "image_fit_mode", "contain") or "contain"),
+                                crop_uv=(crop_uv[0], crop_uv[1], crop_uv[2], crop_uv[3]),
+                                projection_mode=str(getattr(r, "projection_mode", "auto") or "auto"),
+                                min_normal_cos=0.25,
+                                roi_regions=list(getattr(self.project, "roi_regions", [])),
+                                roi_coord_space=str(getattr(self.project, "roi_coord_space", "image")),
+                                priority=int(getattr(r, "priority", 1)),
+                                enabled=True,
+                            )
+                        )
+                    nd_res = apply_nondestructive_multi_region_painting(
+                        orig_mesh,
+                        region_specs,
+                        filaments,
+                        protected_mask=prot_mask,
+                        optical_model="kubelka_munk",
+                        matching_mode=self.project.optical_mode or preset.optical_mode,
+                        layer_height_mm=float(self.project.layer_height_mm),
+                        max_top_layers=preset.max_top_layers,
+                        selective_dither_de=preset.selective_dither_de,
+                        resolution_mm_per_px=float(res_mm_px) if res_mm_px is not None else None,
+                        max_grid_cells=max_cells,
+                        ram_budget_mb=ram_mb,
+                        overlap_policy=str(getattr(self.project, "region_overlap_policy", "reject") or "reject"),
+                        smart_hybrid_config=sh_cfg,
+                        orig_manifold=orig_mf,
+                        progress_cb=lambda pct, msg: self.progress.emit(min(76, 52 + int(0.24 * pct)), msg),
+                        cancel_cb=lambda: bool(self._cancelled),
+                    )
+                else:
+                    nx = 84
+                    ny = 64
+                    off_xy = (float(self.project.image_offset_xy[0]), float(self.project.image_offset_xy[1]))
+                    img_sc = float(self.project.image_scale)
+                    img_rot = float(self.project.image_rotation_deg)
+                    transformed, roi_nodes_aligned, roi_summary_aligned = transform_artwork_and_roi_to_grid(
+                        img_p,
+                        nx,
+                        ny,
+                        offset_xy=off_xy,
+                        scale=img_sc,
+                        rotation_deg=img_rot,
+                        roi_regions=list(getattr(self.project, "roi_regions", [])),
+                        default_coord_space=str(getattr(self.project, "roi_coord_space", "image")),
+                    )
+                    pil_img = Image.fromarray(np.round(np.flipud(transformed) * 255.0).astype(np.uint8))
+                    pmask = PaintableSurfaceMask(
+                        mode=self.project.decorable_axis or "+Z",
+                        min_normal_cos=0.25,
+                        resolution_mm_per_px=float(res_mm_px) if res_mm_px is not None else None,
+                        max_grid_cells=max_cells,
+                        ram_budget_mb=ram_mb,
+                    )
+                    nd_res = apply_nondestructive_surface_painting(
+                        orig_mesh,
+                        pil_img,
+                        filaments,
+                        paint_mask=pmask,
+                        protected_mask=prot_mask,
+                        optical_model="kubelka_munk",
+                        matching_mode=self.project.optical_mode or preset.optical_mode,
+                        layer_height_mm=float(self.project.layer_height_mm),
+                        max_top_layers=preset.max_top_layers,
+                        selective_dither_de=preset.selective_dither_de,
+                        nx=nx,
+                        ny=ny,
+                        roi_mask_nodes=roi_nodes_aligned,
+                        roi_coord_space=str(getattr(self.project, "roi_coord_space", "image")),
+                        roi_summary_override=roi_summary_aligned,
+                        image_transform=(off_xy, img_sc, img_rot),
+                        smart_hybrid_config=sh_cfg,
+                        orig_manifold=orig_mf,
+                    )
 
                 if self._cancelled:
                     self.cancelled.emit()
@@ -334,18 +428,32 @@ class EngineRunWorker(QThread):
                         "Gate geometrico P0 FALLITO (export 3MF bloccato): " + "; ".join(nd_res.gate_failures)
                     )
 
-                self.progress.emit(78, "Verifica piatto Kobra 3, splitting atomico & roundtrip 3MF...")
-                split_info = split_nondestructive_assembly_to_bed(
-                    nd_res,
-                    filaments,
-                    out_dir,
-                    paint_axis=self.project.decorable_axis or "+Z",
-                    protected_boxes=prot_boxes,
-                    auto_split=bool(self.project.auto_split_kobra3),
-                    physical_slots=phys_slots,
-                    brim_mm=5.0,
-                    prime_tower_mm=(35.0, 35.0),
-                )
+                export_mode = str(getattr(self.project, "export_mode", "integral") or "integral")
+                use_bed_export = (export_mode == "split_for_printer") or (not raw_decor_regions)
+                if use_bed_export:
+                    printer_prof = resolve_project_printer_profile(self.project)
+                    auto_split_flag = True if export_mode == "split_for_printer" else bool(self.project.auto_split_kobra3)
+                    self.progress.emit(78, f"Preparazione piatti ({printer_prof.name}), splitting & roundtrip 3MF...")
+                    split_info = split_nondestructive_assembly_to_bed(
+                        nd_res,
+                        filaments,
+                        out_dir,
+                        paint_axis=self.project.decorable_axis or "+Z",
+                        protected_boxes=prot_boxes,
+                        auto_split=auto_split_flag,
+                        physical_slots=phys_slots,
+                        brim_mm=5.0,
+                        prime_tower_mm=printer_prof.prime_tower_xy_mm,
+                        printer_profile=printer_prof,
+                    )
+                else:
+                    self.progress.emit(78, "Export 3MF integrale a scala CAD originale (senza vincoli piatto)...")
+                    split_info = export_nondestructive_integral_3mf(
+                        nd_res,
+                        filaments,
+                        out_dir,
+                        physical_slots=phys_slots,
+                    )
                 exported_3mfs = list(split_info["exported_paths"])
 
                 parts_preview: list[tuple[str, trimesh.Trimesh, MaterialSpec]] = []
@@ -367,8 +475,11 @@ class EngineRunWorker(QThread):
                 self.progress.emit(100, "Completato (Motore Non-Distruttivo)!")
                 self.finished_ok.emit({
                     "elapsed_s": round(time.perf_counter() - t0, 2),
-                    "engine_used": "nondestructive_boolean",
+                    "engine_used": "nondestructive_multi_region" if raw_decor_regions else "nondestructive_boolean",
                     "is_functional_printable": True,
+                    "export_kind": str(split_info.get("export_kind", "plate_split" if use_bed_export else "integral_unsplit_design")),
+                    "machine_fit_certified": bool(split_info.get("machine_fit_certified", False)),
+                    "nd_result": nd_res,
                     "metrics": nd_res.metrics,
                     "post_clamp_optics": nd_res.post_clamp_optics,
                     "layer_cost_estimate": nd_res.layer_cost_estimate,
@@ -377,6 +488,8 @@ class EngineRunWorker(QThread):
                     "collision_audit": nd_res.collision_audit,
                     "thickness_audit": nd_res.thickness_audit,
                     "pre_repair_audit": nd_res.pre_repair_audit,
+                    "region_audit": getattr(nd_res, "region_audit", {}),
+                    "unselected_faces_intact": getattr(nd_res, "unselected_faces_intact", {}),
                     "split_summary": split_info,
                     "exported_3mf": exported_3mfs,
                     "target_srgb": nd_res.target_srgb,
@@ -388,6 +501,9 @@ class EngineRunWorker(QThread):
                     "protected_pts": prot_pts,
                 })
                 return
+
+            if not img_p.is_file():
+                raise FileNotFoundError(f"Immagine non trovata: {img_p}")
 
             # Legacy heightfield mode is ONLY permitted when explicitly selected as a NON-FUNCTIONAL preview!
             if not getattr(self.project, "allow_destructive_preview_fallback", False):
@@ -843,3 +959,74 @@ class ParetoBenchmarkWorker(QThread):
             self.finished_ok.emit(report)
         except Exception as exc:
             self.failed.emit(str(exc))
+
+
+class OptionalPlateSplitWorker(QThread):
+    """Run optional Plate Preparation / splitting against a configurable printer profile on demand."""
+
+    progress = Signal(int, str)
+    finished_ok = Signal(dict)
+    failed = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, nd_result, project: StudioProject, out_dir: Path | str | None = None) -> None:
+        super().__init__()
+        self.nd_result = nd_result
+        self.project = project
+        self.out_dir = out_dir
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        try:
+            t0 = time.perf_counter()
+            if self._cancelled:
+                self.cancelled.emit()
+                return
+            if self.nd_result is None or not getattr(self.nd_result, "gate_passed", False):
+                raise GeometryGateError("Eseguire prima una decorazione non-distruttiva valida (Gate PASS) prima dello split piatti.")
+            raw_fils = self.project.filaments[:8]
+            filaments = [Filament(f.name, tuple(int(c) for c in f.rgb), td_mm=float(f.td_mm)) for f in raw_fils]
+            phys_slots = (
+                validate_ace_physical_slots([f.slot for f in raw_fils])
+                if getattr(self.project, "preserve_physical_ace_slots", True)
+                else list(range(1, len(filaments) + 1))
+            )
+            printer_prof = resolve_project_printer_profile(self.project)
+            out_dir = resolve_output_dir(self.out_dir if self.out_dir is not None else self.project.output_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            prot_boxes = [
+                ((float(b[0][0]), float(b[0][1]), float(b[0][2])), (float(b[1][0]), float(b[1][1]), float(b[1][2])))
+                for b in self.project.protected_boxes
+            ]
+
+            self.progress.emit(30, f"Preparazione piatti per '{printer_prof.name}' ({printer_prof.bed_x_mm:.0f}x{printer_prof.bed_y_mm:.0f} mm)...")
+            split_info = split_nondestructive_assembly_to_bed(
+                self.nd_result,
+                filaments,
+                out_dir,
+                paint_axis=self.project.decorable_axis or "+Z",
+                protected_boxes=prot_boxes,
+                auto_split=True,
+                physical_slots=phys_slots,
+                brim_mm=5.0,
+                prime_tower_mm=printer_prof.prime_tower_xy_mm,
+                printer_profile=printer_prof,
+            )
+            if self._cancelled:
+                self.cancelled.emit()
+                return
+            self.progress.emit(100, f"Preparazione piatti completata ({len(split_info['exported_paths'])} 3MF).")
+            self.finished_ok.emit({
+                "elapsed_s": round(time.perf_counter() - t0, 2),
+                "printer_profile": printer_prof.name,
+                "all_modules_fit_bed": bool(split_info.get("all_modules_fit_kobra3", False)),
+                "machine_fit_certified": bool(split_info.get("machine_fit_certified", False)),
+                "split_summary": split_info,
+                "exported_3mf": list(split_info["exported_paths"]),
+            })
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
