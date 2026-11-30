@@ -18,4 +18,11 @@
   6. Nei moduli esportati per AnycubicSlicerNext, centrare `Y` in `min(125.0, 14.0 + 0.5*span_y)` con `wipe_tower_xy = (165..175, 180..185)` e `arrange=0` per azzerare sovrapposizioni sulla mesh e violazioni di `bed_exclude_area`.
   7. `analyze_gcode_breakdown` espone `time_normal`, `total_slicer_filament_g`, `tool_changes`.
   8. Profilo Anycubic CLI (`engine/slicer/anycubic_profiles.py`) opzionale in CI Linux (`PresetStore = None` se non disponibile); il gate CI su Ubuntu valida i JSON profilati già generati e le specifiche Kobra 3. **Gate 5 (`MACHINE COMPATIBILITY`) resta `CONDIZIONATO (NON CERTIFICATO)`** fino a verifica fisica.
-  9. Database ottico filamenti ancora `SIMULATED`: nessuna misura fisica artificiale; **P1 (punti 5–8)** resta in backlog dopo revisione P0.
+  9. **Fase 7 P1 (`phase7/p1-smart-hybrid`)**:
+     - `engine/optics/roi.py`: ROI esplicita persistente (`rect`/`polygon`), zero ROI nascosta (`UNIFORM_FULL_SURFACE` quando disabilitata/vuota), mappatura inversa su `image` transform.
+     - `engine/optics/post_clamp_optics.py`: `reconstruct_post_clamp_optics` ricalcola la riflessione dal raycast sui solidi finali (`StructuralCore_F0` + `Decor_F*`) con breakdown disgiunto e metriche separate `global_valid_surface` / `painted_region_only` / `roi_post_clamp` (`calibration_source="simulated_literature_prior_not_measured"`).
+     - `engine/optics/smart_hybrid.py`: `analyze_layer_cross_sections` usa **`Manifold.slice(z_k)`** reale per piano Z (`area > 1e-3 mm²`) con lookahead a 1 layer (mai bounding box Z globale); `optimize_smart_hybrid_states` preserva la ROI e pota slot sfondo layer-per-layer; `extract_pareto_nondominated` verifica esplicitamente non-dominanza senza assumere monotonia.
+     - `engine/slicer/gcode_dialect.py`: supporto esplicito `M82`/`M83`/`G92` + `;TYPE:` + `T0..T7`; fail-closed su `;TYPE:` assenti o tool non riconosciuti.
+     - GUI Studio Beta: editor ROI (`MainWindow` + disegno `2D UV` in `Viewport3DWidget`), `ParetoBenchmarkWorker` e confronto Pareto vs `P0_BASELINE`.
+     - Blocker PS5: `SURFACEFORGE_LOCAL_CAD_DIR` non montato nella sessione P1; stato PS5 invariato (`Cover_Opposta FULL PROTECTED SPLIT BLOCKED`, Check B `13/15` sperimentale, `1/6` slicing, giunti `NOT MODELED`; `Cover_Disc_Superiore BLOCKED NotManifold`).
+  10. Database ottico filamenti ancora `SIMULATED`: nessuna misura fisica artificiale.

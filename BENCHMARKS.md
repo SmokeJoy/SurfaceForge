@@ -31,4 +31,22 @@
 - `Baseline_Uniform_M2` (`51.95 mm`, 8 colori): `1d 14h 38m 45s`, `246.35 g` — PASS
 - `Asymmetric_Bulge_Isolate_M1` (`32.97 mm`, 7 colori): `1d 2h 6m 44s`, `176.73 g` — PASS
 - `Asymmetric_Bulge_Isolate_M2` (`51.99 mm`, 8 colori): `1d 11h 11m 0s`, `213.95 g` — PASS
-*(Tutti i tempi e consumi derivano da G-code generati offline da AnycubicSlicerNext; le metriche ottiche sono simulate fino alla calibrazione fisica.)*
+*(Tutti i tempi e consumi Fasi 1–6 derivano da G-code generati offline da AnycubicSlicerNext; le metriche ottiche sono simulate fino alla calibrazione fisica.)*
+
+---
+
+## 6. Fase 7 P1 — **SMART HYBRID vs Baseline P0** (`shell_with_clips_fixture.stl`, `0.12 mm`, `0.4 mm`, ROI centrale `[0.25..0.75]^2`)
+
+Confronto eseguito su geometria, artwork, palette (8 colori), orientamento (`+Z`), ugello (`0.4 mm`), layer (`0.12 mm`) e profilo Kobra 3 identici (`evidence/phase7_p1_smart_hybrid/p1_pareto_benchmark.json`).
+Le sezioni sono calcolate via `Manifold.slice(z_k)` sui solidi post-clamp (`analyze_layer_cross_sections`), le metriche ottiche sono ricostruite dai solidi CAD finali (`reconstruct_post_clamp_optics`, **`SIMULATED`** da prior letteratura), e tempi/cambi/scarti reali derivano da **`AnycubicSlicerNext.exe` (`ESTIMATED_SLICER_OFFLINE`, nessun invio in macchina, nessuna stampa fisica)**.
+
+| Profilo | Pareto | Gate P0 | ROI ΔE2000 (post-clamp) | Globale ΔE2000 (post-clamp) | Swap st. (`Manifold.slice`) | Cambi Reali Slicer | Tempo Stimato Slicer | Scarto Slicer (g) | Peso (g) |
+|---|---|---|---:|---:|---:|---:|---|---:|---:|
+| **`P0_BASELINE`** (`hybrid`) | Non-Dom | PASS | 5.5792 | **6.5000** | 393 | 389 | 13h 51m 17s | 182.80 | 80.98 |
+| **`SMART_QUALITY`** (`smart_hybrid`) | Non-Dom | PASS | 5.5917 | 7.4115 | 252 (`-141`) | — | — | — | — |
+| **`SMART_BALANCED`** (`smart_hybrid`) | **Non-Dom** | PASS | **5.5416** (`-0.0376`) | 10.7394 | 221 (`-172`) | **219 (`-170` / `-43.7%`)** | **10h 7m 43s (`-3h 43m`)** | **118.38 (`-35.2%`)** | 71.99 |
+| **`SMART_FAST`** (`smart_hybrid`) | **Non-Dom** | PASS | **5.5757** (`-0.0035`) | 17.3635 | 187 (`-206`) | **186 (`-203` / `-52.2%`)** | **9h 25m 56s (`-4h 25m`)** | **105.86 (`-42.1%`)** | 69.90 |
+
+- **Accuratezza modello sezioni layer `Manifold.slice` vs G-code reale Anycubic**: `393` vs `389` (`1.0%`), `221` vs `219` (`0.9%`), `187` vs `186` (`0.5%`).
+- **Compromessi espliciti**: il risparmio di `-43.7%..52.2%` cambi colore mantiene invariata la fedeltà nella ROI protetta (`ΔROI <= 0`), degradando controllatamente solo lo sfondo fuori ROI (`Globale ΔE2000` da `6.50` a `10.74` / `17.36`).
+- **Distinzione storica**: i numeri di questa sezione P1 (`P0_BASELINE` / `SMART_*`) rappresentano la nuova baseline post-clamp P0 e non vanno confrontati 1:1 senza contesto con i prototipi pre-P0 delle sezioni 1–5.

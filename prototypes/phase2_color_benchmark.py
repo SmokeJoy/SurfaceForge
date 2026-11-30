@@ -88,93 +88,13 @@ def _fallback_gcode_stats(gcode_path: Path) -> dict[str, object]:
 
 def verify_gcode_spatial(gcode_path: Path, x_bands_mm: list[tuple[float, float]] | None = None) -> dict[str, object]:
     """Verify actual XY model extrusions (excluding prime tower/flush/retractions) per extruder & optional X bands."""
+    from engine.slicer.gcode_dialect import parse_gcode_model_extrusions
+
     stats = ac_slicer.gcode_stats(gcode_path) if ac_slicer is not None else _fallback_gcode_stats(gcode_path)
-    tool_changes = 0
-    active_tool = None
-    z_current = 0.0
-    in_prime_tower = False
-    in_flush = False
-    in_model_feature = False
-
-    prime_tower_mm = 0.0
-    model_extrusion_mm: dict[int, float] = {}
-    model_z_layers: dict[int, set[float]] = {}
-    band_hits: dict[str, dict[str, int]] = {}
-    if x_bands_mm:
-        for idx in range(len(x_bands_mm)):
-            band_hits[f"band_{idx + 1}"] = {"T0_moves": 0, "T1_moves": 0}
-
-    with gcode_path.open(encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            s = line.strip()
-            if s.startswith(";Z:") or s.startswith("; Z:"):
-                try:
-                    z_current = round(float(s.split(":", 1)[1].strip()), 3)
-                except ValueError:
-                    pass
-            elif s.startswith(";FLUSH_START") or s.startswith("; FLUSH_START"):
-                in_flush = True
-            elif (
-                s.startswith(";FLUSH_END")
-                or s.startswith("; FLUSH_END")
-                or s.startswith("; CP TOOLCHANGE END")
-            ):
-                in_flush = False
-            elif s.startswith(";TYPE:"):
-                tname = s.split(":", 1)[1].strip().upper()
-                in_prime_tower = "PRIME TOWER" in tname
-                excluded_type = any(
-                    k in tname
-                    for k in ("PRIME TOWER", "SUPPORT", "SKIRT", "BRIM", "WIPE", "FLUSH", "CUSTOM")
-                )
-                in_model_feature = (not excluded_type) and any(
-                    k in tname for k in ("WALL", "INFILL", "SURFACE", "GAP FILL", "BRIDGE")
-                )
-                if "FLUSH" in tname:
-                    in_flush = True
-                continue
-
-            m_t = re.match(r"^(T[0-7])(?:\s|;|$)", s)
-            if m_t:
-                t_idx = int(m_t.group(1)[1:])
-                if active_tool is not None and t_idx != active_tool:
-                    tool_changes += 1
-                active_tool = t_idx
-                continue
-
-            if s.startswith("G1 ") and " E" in s and active_tool is not None:
-                m_e = re.search(r"\bE([0-9.-]+)", s)
-                if not m_e:
-                    continue
-                e_val = float(m_e.group(1))
-                if e_val <= 0.0:
-                    continue
-                has_xy = (" X" in s) or (" Y" in s)
-                if in_prime_tower and has_xy:
-                    prime_tower_mm += e_val
-                elif not in_flush and in_model_feature and has_xy:
-                    model_extrusion_mm[active_tool] = model_extrusion_mm.get(active_tool, 0.0) + e_val
-                    model_z_layers.setdefault(active_tool, set()).add(z_current)
-                    if x_bands_mm and active_tool in (0, 1):
-                        mx = re.search(r"\bX([0-9.-]+)", s)
-                        if mx:
-                            xv = float(mx.group(1))
-                            for bidx, (bx0, bx1) in enumerate(x_bands_mm):
-                                if bx0 <= xv <= bx1:
-                                    band_hits[f"band_{bidx + 1}"][f"T{active_tool}_moves"] += 1
-                                    break
-
-    # Compute total filament from header vs prime tower vs flush estimate
-    per_tool = {}
-    for t_idx in sorted(model_extrusion_mm):
-        zs = sorted(model_z_layers.get(t_idx, set()))
-        per_tool[f"T{t_idx}"] = {
-            "net_model_extrusion_mm": round(model_extrusion_mm[t_idx], 2),
-            "net_model_extrusion_g": round(model_extrusion_mm[t_idx] * FILAMENT_G_PER_MM, 2),
-            "active_layers": len(zs),
-            "z_min_mm": zs[0] if zs else None,
-            "z_max_mm": zs[-1] if zs else None,
-        }
+    parsed = parse_gcode_model_extrusions(gcode_path, x_bands_mm=x_bands_mm)
+    tool_changes = int(parsed["tool_changes"])
+    prime_tower_mm = float(parsed["prime_tower_mm"])
+    per_tool = dict(parsed["per_extruder_model_net"])
 
     # Parse slicer total filament_g header ("g0, g1")
     header_g_parts = [float(x.strip()) for x in str(stats.get("filament_g", "0")).split(",") if x.strip()]
@@ -182,7 +102,7 @@ def verify_gcode_spatial(gcode_path: Path, x_bands_mm: list[tuple[float, float]]
     prime_g = round(prime_tower_mm * FILAMENT_G_PER_MM, 2)
     flush_est_g = round(tool_changes * 280.0 * 1.24 / 1000.0, 2)
 
-    out = {
+    out: dict[str, object] = {
         "stats": stats,
         "tool_changes": tool_changes,
         "total_slicer_filament_g": total_slicer_g,
@@ -190,9 +110,15 @@ def verify_gcode_spatial(gcode_path: Path, x_bands_mm: list[tuple[float, float]]
         "firmware_flush_est_g": flush_est_g,
         "total_waste_est_g": round(prime_g + flush_est_g, 2),
         "per_extruder_model_net": per_tool,
+        "dialect_status": parsed["dialect_status"],
+        "dialect_supported": parsed["dialect_supported"],
+        "dialect_issues": parsed["dialect_issues"],
+        "metrics_valid": parsed["metrics_valid"],
+        "extrusion_mode": parsed["extrusion_mode"],
+        "unrecognized_tools": parsed["unrecognized_tools"],
     }
-    if x_bands_mm:
-        out["x_band_extrusion_hits"] = band_hits
+    if x_bands_mm and parsed["x_band_extrusion_hits"] is not None:
+        out["x_band_extrusion_hits"] = parsed["x_band_extrusion_hits"]
     return out
 
 

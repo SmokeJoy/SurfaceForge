@@ -40,6 +40,8 @@ from engine.optics.multifilament import (
     match_image_to_gamut,
 )
 from engine.optics.quality_presets import get_quality_preset
+from engine.optics.roi import rasterize_roi_regions
+from engine.optics.smart_hybrid import SmartHybridConfig, run_smart_hybrid_pareto_benchmark
 from engine.printability.plate_splitter import evaluate_plate_fit, find_optimal_split_lines
 from engine.slicer.anycubic_profiles import slice_with_versioned_profile, verify_gcode_model_slots
 from prototypes.phase5_print_optimization import analyze_gcode_breakdown
@@ -280,7 +282,17 @@ class EngineRunWorker(QThread):
                     protect_low_thickness_fallback="direct_color",
                 )
 
-                self.progress.emit(52, "Esecuzione booleane esatte manifold3d + ottica Kubelka-Munk...")
+                self.progress.emit(52, "Esecuzione booleane esatte manifold3d + ottica Kubelka-Munk + post-clamp...")
+                off_xy = (float(self.project.image_offset_xy[0]), float(self.project.image_offset_xy[1]))
+                img_sc = float(self.project.image_scale)
+                img_rot = float(self.project.image_rotation_deg)
+                sh_cfg = SmartHybridConfig(
+                    name="STUDIO_SMART_HYBRID",
+                    bg_max_top_layers=int(getattr(self.project, "smart_hybrid_bg_max_top_layers", 2)),
+                    bg_swap_penalty_de=float(getattr(self.project, "smart_hybrid_swap_weight", 2.0)),
+                    layer_prune_de_budget=max(0.5, float(getattr(self.project, "smart_hybrid_swap_weight", 2.0))),
+                    roi_dither_de=preset.selective_dither_de,
+                )
                 nd_res = apply_nondestructive_surface_painting(
                     orig_mesh,
                     pil_img,
@@ -294,6 +306,10 @@ class EngineRunWorker(QThread):
                     selective_dither_de=preset.selective_dither_de,
                     nx=nx,
                     ny=ny,
+                    roi_regions=list(getattr(self.project, "roi_regions", [])),
+                    roi_coord_space=str(getattr(self.project, "roi_coord_space", "image")),
+                    image_transform=(off_xy, img_sc, img_rot),
+                    smart_hybrid_config=sh_cfg,
                     orig_manifold=orig_mf,
                 )
 
@@ -343,6 +359,10 @@ class EngineRunWorker(QThread):
                     "engine_used": "nondestructive_boolean",
                     "is_functional_printable": True,
                     "metrics": nd_res.metrics,
+                    "post_clamp_optics": nd_res.post_clamp_optics,
+                    "layer_cost_estimate": nd_res.layer_cost_estimate,
+                    "roi_summary": nd_res.roi_summary,
+                    "smart_hybrid_stats": nd_res.smart_hybrid_stats,
                     "collision_audit": nd_res.collision_audit,
                     "thickness_audit": nd_res.thickness_audit,
                     "pre_repair_audit": nd_res.pre_repair_audit,
@@ -393,9 +413,20 @@ class EngineRunWorker(QThread):
             target_cell = 0.25 * (target_nodal[:-1, :-1] + target_nodal[:-1, 1:] + target_nodal[1:, :-1] + target_nodal[1:, 1:])
             lh = float(self.project.layer_height_mm)
             gamut = build_multifilament_gamut(filaments, model="kubelka_munk", layer_height_mm=lh, max_top_layers=preset.max_top_layers)
-            yy_c, xx_c = np.mgrid[0 : spec.ny - 1, 0 : spec.nx - 1]
-            roi_c = (np.abs(xx_c / (spec.nx - 2) - 0.5) < 0.30) & (np.abs(yy_c / (spec.ny - 2) - 0.5) < 0.32)
-            state_cell, sim_cell, _ = match_image_adaptive_swap_budget(target_cell, gamut, roi_mask=roi_c)
+            roi_nodes_prev, _ = rasterize_roi_regions(
+                list(getattr(self.project, "roi_regions", [])),
+                spec.ny,
+                spec.nx,
+                image_offset_xy=(float(self.project.image_offset_xy[0]), float(self.project.image_offset_xy[1])),
+                image_scale=float(self.project.image_scale),
+                image_rotation_deg=float(self.project.image_rotation_deg),
+                coord_space=str(getattr(self.project, "roi_coord_space", "image")),
+            )
+            if np.any(roi_nodes_prev):
+                roi_c = roi_nodes_prev[:-1, :-1] | roi_nodes_prev[1:, 1:]
+                state_cell, sim_cell, _ = match_image_adaptive_swap_budget(target_cell, gamut, roi_mask=roi_c)
+            else:
+                state_cell, sim_cell = match_image_to_gamut(target_cell, gamut)
 
             sim_nodal = np.zeros_like(target_nodal)
             sim_nodal[:-1, :-1] = sim_cell
@@ -714,3 +745,87 @@ class OfflineSlicerWorker(QThread):
             self.failed.emit(str(exc))
         finally:
             shutil.rmtree(work_root, ignore_errors=True)
+
+
+class ParetoBenchmarkWorker(QThread):
+    """Compare P0_BASELINE and SMART HYBRID profiles on identical CAD/artwork/ROI without mutating exports."""
+
+    progress = Signal(int, str)
+    finished_ok = Signal(dict)
+    failed = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, project: StudioProject, nx: int = 64, ny: int = 48) -> None:
+        super().__init__()
+        self.project = project
+        self.nx = int(nx)
+        self.ny = int(ny)
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        try:
+            if self._cancelled:
+                self.cancelled.emit()
+                return
+            self.progress.emit(10, "Inizializzazione confronto Pareto SMART HYBRID vs Baseline P0...")
+            raw_fils = self.project.filaments[:8]
+            if not raw_fils:
+                raise ValueError("Selezionare almeno 1 filamento.")
+            validate_ace_physical_slots([f.slot for f in raw_fils])
+            filaments = [Filament(f.name, tuple(int(c) for c in f.rgb), td_mm=float(f.td_mm)) for f in raw_fils]
+
+            root_dir = Path(__file__).resolve().parent.parent
+            model_p = Path(self.project.model_path)
+            if not model_p.is_absolute():
+                model_p = root_dir / model_p
+            img_p = Path(self.project.image_path)
+            if not img_p.is_absolute():
+                img_p = root_dir / img_p
+            if not model_p.is_file() or not img_p.is_file():
+                raise FileNotFoundError("Modello CAD o immagine non trovati per confronto Pareto.")
+
+            orig_mesh = trimesh.load(model_p, force="mesh")
+            orig_mf = trimesh_to_manifold(orig_mesh, allow_repair=True)
+            off_xy = (float(self.project.image_offset_xy[0]), float(self.project.image_offset_xy[1]))
+            img_sc = float(self.project.image_scale)
+            img_rot = float(self.project.image_rotation_deg)
+            transformed = apply_image_transform_to_grid(
+                img_p, 192, 144, offset_xy=off_xy, scale=img_sc, rotation_deg=img_rot
+            )
+            pil_img = Image.fromarray(np.round(np.flipud(transformed) * 255.0).astype(np.uint8))
+            prot_boxes = [
+                ((float(b[0][0]), float(b[0][1]), float(b[0][2])), (float(b[1][0]), float(b[1][1]), float(b[1][2])))
+                for b in self.project.protected_boxes
+            ]
+            pmask = PaintableSurfaceMask(mode=self.project.decorable_axis or "+Z", min_normal_cos=0.25)
+            prot_mask = ProtectedGeometryMask(
+                protected_boxes_min_max=prot_boxes,
+                min_structural_wall_mm=float(self.project.min_structural_wall_mm),
+                protect_multi_hit_rear=True,
+                protect_low_thickness_fallback="direct_color",
+            )
+            self.progress.emit(45, "Esecuzione profili SMART HYBRID e calcolo sezioni layer Z...")
+            report = run_smart_hybrid_pareto_benchmark(
+                orig_mesh,
+                pil_img,
+                filaments,
+                paint_mask=pmask,
+                protected_mask=prot_mask,
+                roi_regions=list(getattr(self.project, "roi_regions", [])),
+                roi_coord_space=str(getattr(self.project, "roi_coord_space", "image")),
+                image_transform=(off_xy, img_sc, img_rot),
+                layer_height_mm=float(self.project.layer_height_mm),
+                nx=self.nx,
+                ny=self.ny,
+                orig_manifold=orig_mf,
+            )
+            if self._cancelled:
+                self.cancelled.emit()
+                return
+            self.progress.emit(100, "Confronto Pareto vs Baseline P0 completato.")
+            self.finished_ok.emit(report)
+        except Exception as exc:
+            self.failed.emit(str(exc))

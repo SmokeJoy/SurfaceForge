@@ -302,6 +302,15 @@ def verify_gcode_model_slots(
     no_model_extrusion_detected = len(actual_slots) == 0
 
     errors: list[str] = []
+    dialect_supported = bool(gcode_breakdown.get("dialect_supported", True))
+    metrics_valid = bool(gcode_breakdown.get("metrics_valid", True))
+    dialect_status = str(gcode_breakdown.get("dialect_status", "SUPPORTED"))
+    if not dialect_supported or not metrics_valid:
+        issues = list(gcode_breakdown.get("dialect_issues") or [])
+        errors.append(
+            f"Dialetto/metriche G-code non valide o non supportate ({dialect_status}): "
+            + ("; ".join(issues) if issues else "controllo fallito")
+        )
     if invalid_tools:
         errors.append(f"tool G-code non validi: {invalid_tools}")
     if no_model_extrusion_detected:
@@ -321,6 +330,9 @@ def verify_gcode_model_slots(
 
     return {
         "passed": len(errors) == 0,
+        "dialect_status": dialect_status,
+        "dialect_supported": dialect_supported,
+        "metrics_valid": metrics_valid,
         "configured_physical_slots": cfg_set,
         "expected_3mf_slots": exp_set,
         "actual_model_extruded_slots": actual_slots,

@@ -122,6 +122,27 @@ class NonDestructiveResult:
     pre_repair_audit: dict[str, object] = field(default_factory=dict)
     gate_passed: bool = False
     gate_failures: list[str] = field(default_factory=list)
+    post_clamp_optics: dict[str, object] = field(default_factory=dict)
+    layer_cost_estimate: dict[str, object] = field(default_factory=dict)
+    roi_summary: dict[str, object] = field(default_factory=dict)
+    smart_hybrid_stats: dict[str, object] = field(default_factory=dict)
+
+
+def _rotation_matrix_to_z_up(paint_axis: str) -> np.ndarray:
+    """Return 4x4 rotation bringing outward paint surface toward bed +Z."""
+    if paint_axis == "+Z":
+        return np.eye(4, dtype=np.float64)
+    if paint_axis == "-Z":
+        return trimesh.transformations.rotation_matrix(np.pi, [1.0, 0.0, 0.0])
+    if paint_axis == "+X":
+        return trimesh.geometry.align_vectors([1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+    if paint_axis == "-X":
+        return trimesh.geometry.align_vectors([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+    if paint_axis == "+Y":
+        return trimesh.geometry.align_vectors([0.0, 1.0, 0.0], [0.0, 0.0, 1.0])
+    if paint_axis == "-Y":
+        return trimesh.geometry.align_vectors([0.0, -1.0, 0.0], [0.0, 0.0, 1.0])
+    return np.eye(4, dtype=np.float64)
 
 
 def _mesh_topology_snapshot(mesh: trimesh.Trimesh) -> dict[str, object]:
@@ -922,6 +943,10 @@ def apply_nondestructive_surface_painting(
     nx: int = 120,
     ny: int = 120,
     roi_mask_nodes: np.ndarray | None = None,
+    roi_regions: list[object] | None = None,
+    roi_coord_space: str = "uv_grid",
+    image_transform: tuple[tuple[float, float], float, float] | None = None,
+    smart_hybrid_config: object | None = None,
     orig_manifold: m3d.Manifold | None = None,
     allow_repair: bool = True,
 ) -> NonDestructiveResult:
@@ -1088,21 +1113,95 @@ def apply_nondestructive_surface_painting(
     else:
         d_outer_f = np.nan_to_num(d_outer_g, nan=0.0)
 
-    # 3. Optical color matching
+    # 3. Optical color matching (explicit ROI only; zero hidden default ROI)
+    from engine.optics.post_clamp_optics import reconstruct_post_clamp_optics
+    from engine.optics.roi import rasterize_roi_regions
+    from engine.optics.smart_hybrid import (
+        SmartHybridConfig,
+        analyze_layer_cross_sections,
+        optimize_smart_hybrid_states,
+    )
+
     rgb_img = image.convert("RGB").resize((nx, ny), Image.Resampling.LANCZOS)
     target_nodal = np.flipud(np.asarray(rgb_img, dtype=np.float64) / 255.0)
     target_cell = 0.25 * (target_nodal[:-1, :-1] + target_nodal[:-1, 1:] + target_nodal[1:, :-1] + target_nodal[1:, 1:])
+
+    if roi_regions:
+        off_xy, img_sc, img_rot = image_transform if image_transform is not None else ((0.0, 0.0), 1.0, 0.0)
+        eff_roi_nodes, roi_summary = rasterize_roi_regions(
+            roi_regions,
+            ny,
+            nx,
+            image_offset_xy=off_xy,
+            image_scale=img_sc,
+            image_rotation_deg=img_rot,
+            coord_space=roi_coord_space,
+        )
+    elif roi_mask_nodes is not None:
+        eff_roi_nodes = np.asarray(roi_mask_nodes, dtype=bool)
+        roi_defined = bool(np.any(eff_roi_nodes))
+        roi_summary = {
+            "roi_defined": roi_defined,
+            "roi_scope": "EXPLICIT_NODE_MASK" if roi_defined else "UNIFORM_FULL_SURFACE",
+            "roi_area_fraction": round(float(np.mean(eff_roi_nodes)), 4),
+            "active_region_count": 1 if roi_defined else 0,
+            "coord_space": "uv_grid",
+            "region_names": ["explicit_node_mask"] if roi_defined else [],
+        }
+    else:
+        eff_roi_nodes = np.zeros((ny, nx), dtype=bool)
+        roi_summary = {
+            "roi_defined": False,
+            "roi_scope": "UNIFORM_FULL_SURFACE",
+            "roi_area_fraction": 0.0,
+            "active_region_count": 0,
+            "coord_space": roi_coord_space,
+            "region_names": [],
+        }
+
+    roi_defined = bool(roi_summary["roi_defined"])
+    roi_cell = (
+        eff_roi_nodes[:-1, :-1] | eff_roi_nodes[:-1, 1:] | eff_roi_nodes[1:, :-1] | eff_roi_nodes[1:, 1:]
+    ) if roi_defined else np.zeros((ny - 1, nx - 1), dtype=bool)
 
     eff_layers = 0 if matching_mode == "direct" else max_top_layers
     eff_model = "beer_lambert" if matching_mode in {"direct", "optical_conformal"} else optical_model
     gamut = build_multifilament_gamut(filaments, model=eff_model, layer_height_mm=layer_height_mm, max_top_layers=eff_layers)
 
-    if matching_mode == "hybrid_adaptive_roi" and roi_mask_nodes is not None:
-        roi_cell = roi_mask_nodes[:-1, :-1] | roi_mask_nodes[1:, 1:]
-        state_cell, sim_cell, _ = match_image_adaptive_swap_budget(target_cell, gamut, roi_mask=roi_cell, roi_dither_de_threshold=selective_dither_de)
-    elif matching_mode == "direct_bg_optical_roi" and roi_mask_nodes is not None:
-        roi_cell = roi_mask_nodes[:-1, :-1] | roi_mask_nodes[1:, 1:]
-        state_cell, sim_cell, _ = match_image_direct_bg_optical_roi(target_cell, gamut, roi_mask=roi_cell, roi_dither_de_threshold=selective_dither_de)
+    rot_to_bed = _rotation_matrix_to_z_up(paint_mask.mode)
+    pts_c_xyz = 0.25 * (
+        pts_flat[:-1, :-1] + pts_flat[:-1, 1:] + pts_flat[1:, :-1] + pts_flat[1:, 1:]
+    )
+    finite_pts_c = np.all(np.isfinite(pts_c_xyz), axis=-1)
+    cell_z_bed = np.zeros((ny - 1, nx - 1), dtype=np.float64)
+    if np.any(finite_pts_c):
+        pts_rot = pts_c_xyz[finite_pts_c] @ rot_to_bed[:3, :3].T
+        cell_z_bed[finite_pts_c] = pts_rot[:, 2]
+
+    smart_hybrid_stats: dict[str, object] = {}
+    if matching_mode == "smart_hybrid":
+        sh_cfg = smart_hybrid_config if isinstance(smart_hybrid_config, SmartHybridConfig) else SmartHybridConfig(
+            name="SMART_BALANCED",
+            roi_dither_de=selective_dither_de,
+        )
+        state_cell, sim_cell, smart_hybrid_stats = optimize_smart_hybrid_states(
+            target_cell,
+            gamut,
+            paint_cells,
+            cell_z_bed,
+            layer_height_mm,
+            roi_mask_cells=roi_cell,
+            roi_defined=roi_defined,
+            config=sh_cfg,
+        )
+    elif matching_mode == "hybrid_adaptive_roi" and roi_defined:
+        state_cell, sim_cell, smart_hybrid_stats = match_image_adaptive_swap_budget(
+            target_cell, gamut, roi_mask=roi_cell, roi_dither_de_threshold=selective_dither_de
+        )
+    elif matching_mode == "direct_bg_optical_roi" and roi_defined:
+        state_cell, sim_cell, smart_hybrid_stats = match_image_direct_bg_optical_roi(
+            target_cell, gamut, roi_mask=roi_cell, roi_dither_de_threshold=selective_dither_de
+        )
     else:
         dither = selective_dither_de if matching_mode in {"hybrid", "hybrid_adaptive_roi"} else 0.0
         state_cell, sim_cell = match_image_to_gamut(target_cell, gamut, selective_dither_de_threshold=dither)
@@ -1207,19 +1306,47 @@ def apply_nondestructive_surface_painting(
         residual_wall_failures=res_wall_failures,
     )
 
-    sim_nodal = np.zeros_like(target_nodal)
-    sim_nodal[:-1, :-1] = sim_cell
-    sim_nodal[-1, :-1] = sim_cell[-1, :]
-    sim_nodal[:-1, -1] = sim_cell[:, -1]
-    sim_nodal[-1, -1] = sim_cell[-1, -1]
-    t_val = target_nodal[paint_nodes][None, :, :] if np.any(paint_nodes) else target_nodal
-    s_val = sim_nodal[paint_nodes][None, :, :] if np.any(paint_nodes) else sim_nodal
-    metrics = evaluate_image_metrics(t_val, s_val, blur_sigma_px=1.0)
-    metrics["ssim"] = evaluate_image_metrics(
-        np.where(paint_nodes[..., None], target_nodal, 0.0),
-        np.where(paint_nodes[..., None], sim_nodal, 0.0),
-        blur_sigma_px=1.5,
-    )["ssim"]
+    core_tm = meshes["StructuralCore_F0"][0]
+    mat_tms = {f_idx: mm for mname, (mm, f_idx) in meshes.items() if mname != "StructuralCore_F0"}
+    post_clamp_sim_nodal, post_clamp_optics = reconstruct_post_clamp_optics(
+        core_tm,
+        mat_tms,
+        filaments,
+        target_nodal,
+        u_grid,
+        v_grid,
+        d_outer_g,
+        ncos_g,
+        valid_nodes,
+        paint_cells,
+        prot_nodes,
+        direct_fb_cells,
+        unpaintable_thin_cells,
+        paint_mask.mode,
+        optical_model=eff_model,
+        roi_mask_cells=roi_cell if roi_defined else None,
+        roi_defined=roi_defined,
+        pre_clamp_sim_cell=sim_cell,
+    )
+
+    rot_3x4 = rot_to_bed[:3, :4].tolist()
+    slot_mfs_bed: dict[int, m3d.Manifold] = {}
+    if not core_mf.is_empty():
+        slot_mfs_bed[0] = core_mf.transform(rot_3x4)
+    for f_idx, mmf in material_manifolds.items():
+        if not mmf.is_empty():
+            mf_b = mmf.transform(rot_3x4)
+            slot_mfs_bed[int(f_idx)] = (slot_mfs_bed[int(f_idx)] + mf_b) if int(f_idx) in slot_mfs_bed else mf_b
+    layer_cost_estimate = analyze_layer_cross_sections(slot_mfs_bed, layer_height_mm=layer_height_mm)
+
+    g_pc = post_clamp_optics["global_valid_surface"]
+    metrics: dict[str, float] = {
+        "mean_delta_e_2000": float(g_pc["mean_delta_e_2000"]),
+        "p95_delta_e_2000": float(g_pc["p95_delta_e_2000"]),
+        "ssim": float(g_pc["ssim"]),
+    }
+    if isinstance(post_clamp_optics.get("roi_post_clamp"), dict):
+        metrics["roi_mean_delta_e_2000"] = float(post_clamp_optics["roi_post_clamp"]["mean_delta_e_2000"])
 
     thin_fb_reported = int(direct_fb_cells.sum()) + int(unpaintable_thin_cells.sum())
     thickness_audit = {
@@ -1239,9 +1366,9 @@ def apply_nondestructive_surface_painting(
         core_manifold=core_mf,
         material_manifolds=material_manifolds,
         meshes=meshes,
-        simulated_srgb=sim_nodal,
+        simulated_srgb=post_clamp_sim_nodal,
         target_srgb=target_nodal,
-        metrics={k: round(v, 4) for k, v in metrics.items()},
+        metrics={k: round(float(v), 4) for k, v in metrics.items()},
         collision_audit=collision_audit,
         thickness_audit=thickness_audit,
         used_filament_indices=sorted(used_fils),
@@ -1249,6 +1376,10 @@ def apply_nondestructive_surface_painting(
         pre_repair_audit=pre_repair_audit,
         gate_passed=bool(collision_audit["gate_passed"]),
         gate_failures=list(collision_audit["gate_failures"]),
+        post_clamp_optics=post_clamp_optics,
+        layer_cost_estimate=layer_cost_estimate,
+        roi_summary=roi_summary,
+        smart_hybrid_stats=smart_hybrid_stats,
     )
 
 
@@ -1490,20 +1621,7 @@ def split_nondestructive_assembly_to_bed(
     slots = validate_ace_physical_slots(list(raw_slots))
 
     # Best-fit rotation bringing outward paint surface upward to +Z bed
-    if paint_axis == "+Z":
-        rot_mat = np.eye(4, dtype=np.float64)
-    elif paint_axis == "-Z":
-        rot_mat = trimesh.transformations.rotation_matrix(np.pi, [1.0, 0.0, 0.0])
-    elif paint_axis == "+X":
-        rot_mat = trimesh.geometry.align_vectors([1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
-    elif paint_axis == "-X":
-        rot_mat = trimesh.geometry.align_vectors([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
-    elif paint_axis == "+Y":
-        rot_mat = trimesh.geometry.align_vectors([0.0, 1.0, 0.0], [0.0, 0.0, 1.0])
-    elif paint_axis == "-Y":
-        rot_mat = trimesh.geometry.align_vectors([0.0, -1.0, 0.0], [0.0, 0.0, 1.0])
-    else:
-        rot_mat = np.eye(4, dtype=np.float64)
+    rot_mat = _rotation_matrix_to_z_up(paint_axis)
 
     base_parts_mf: list[tuple[str, m3d.Manifold, MaterialSpec]] = []
     if not result.core_manifold.is_empty():

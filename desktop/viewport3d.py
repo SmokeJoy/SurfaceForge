@@ -23,6 +23,7 @@ class Viewport3DWidget(QWidget):
     surface_selected = Signal(str)
     file_dropped = Signal(str)
     image_transform_changed = Signal(float, float, float)  # off_x, off_y, rot_deg
+    roi_regions_changed = Signal(list)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -42,6 +43,11 @@ class Viewport3DWidget(QWidget):
         self._show_uv_mode: bool = False
         self._clip_fraction: float = 1.0  # 1.0 = full Z height, <1.0 cuts top cross-section
         self._drag_artwork_mode: bool = False
+        self._draw_roi_mode: bool = False
+        self._roi_regions: list[dict] = []
+        self._uv_draw_rect_px: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._roi_drag_start = None
+        self._roi_drag_cur = None
         self._img_off_x: float = 0.0
         self._img_off_y: float = 0.0
         self._img_rot_deg: float = 0.0
@@ -78,10 +84,13 @@ class Viewport3DWidget(QWidget):
         self.btn_uv = QPushButton("2D UV")
         self.btn_uv.setCheckable(True)
         self.btn_uv.toggled.connect(self._toggle_uv)
+        self.btn_draw_roi = QPushButton("Disegna ROI")
+        self.btn_draw_roi.setCheckable(True)
+        self.btn_draw_roi.toggled.connect(self._toggle_draw_roi)
 
         bar1.addWidget(self._lbl_status)
         bar1.addStretch()
-        for b in (btn_front, btn_top, btn_reset, self.btn_wire, self.btn_uv):
+        for b in (btn_front, btn_top, btn_reset, self.btn_wire, self.btn_uv, self.btn_draw_roi):
             b.setMaximumHeight(24)
             bar1.addWidget(b)
 
@@ -156,6 +165,16 @@ class Viewport3DWidget(QWidget):
 
     def _toggle_drag_img(self, checked: bool) -> None:
         self._drag_artwork_mode = checked
+
+    def _toggle_draw_roi(self, checked: bool) -> None:
+        self._draw_roi_mode = checked
+        if checked and not self._show_uv_mode:
+            self.btn_uv.setChecked(True)
+
+    def set_roi_regions(self, regions: list[dict]) -> None:
+        self._roi_regions = [dict(r) for r in (regions or [])]
+        if self._show_uv_mode:
+            self._render()
 
     def _on_clip_changed(self, val: int) -> None:
         self._clip_fraction = val / 100.0
@@ -257,6 +276,9 @@ class Viewport3DWidget(QWidget):
         arr[..., 0], arr[..., 1], arr[..., 2] = 20, 23, 31
 
         if self._show_uv_mode and self._uv_srgb is not None:
+            from PySide6.QtCore import QPointF
+            from PySide6.QtGui import QColor, QPen, QPolygonF
+
             uv_u8 = np.round(np.flipud(np.clip(self._uv_srgb, 0.0, 1.0)) * 255.0).astype(np.uint8)
             uh, uw, _ = uv_u8.shape
             qimg_uv = QImage(uv_u8.data, uw, uh, uw * 3, QImage.Format.Format_RGB888).copy()
@@ -265,7 +287,43 @@ class Viewport3DWidget(QWidget):
             canvas_pix.fill(Qt.GlobalColor.transparent)
             painter = QPainter(canvas_pix)
             painter.fillRect(0, 0, w, h, Qt.GlobalColor.black)
-            painter.drawPixmap((w - pix_uv.width()) // 2, (h - pix_uv.height()) // 2, pix_uv)
+            ox = (w - pix_uv.width()) // 2
+            oy = (h - pix_uv.height()) // 2
+            self._uv_draw_rect_px = (ox, oy, pix_uv.width(), pix_uv.height())
+            painter.drawPixmap(ox, oy, pix_uv)
+
+            # Draw explicit ROI overlays in 2D UV mode
+            pen_roi = QPen(QColor(34, 211, 238), 2)
+            painter.setPen(pen_roi)
+            for reg in self._roi_regions:
+                if not reg.get("enabled", True):
+                    continue
+                pts = reg.get("points") or []
+                shape = str(reg.get("shape", "")).lower()
+                if shape == "rect" and len(pts) == 2:
+                    (u0, v0), (u1, v1) = pts
+                    x0 = ox + int(round(u0 * pix_uv.width()))
+                    x1 = ox + int(round(u1 * pix_uv.width()))
+                    y0 = oy + int(round((1.0 - v1) * pix_uv.height()))
+                    y1 = oy + int(round((1.0 - v0) * pix_uv.height()))
+                    painter.drawRect(x0, y0, max(2, x1 - x0), max(2, y1 - y0))
+                    painter.drawText(x0 + 4, max(y0 + 14, oy + 14), str(reg.get("name", "ROI")))
+                elif shape == "polygon" and len(pts) >= 3:
+                    poly = QPolygonF([
+                        QPointF(ox + float(u) * pix_uv.width(), oy + (1.0 - float(v)) * pix_uv.height())
+                        for u, v in pts
+                    ])
+                    painter.drawPolygon(poly)
+                    painter.drawText(int(poly[0].x()) + 4, int(poly[0].y()) + 14, str(reg.get("name", "ROI")))
+
+            if self._roi_drag_start is not None and self._roi_drag_cur is not None:
+                painter.setPen(QPen(QColor(250, 204, 21), 2, Qt.PenStyle.DashLine))
+                rx0 = int(min(self._roi_drag_start.x(), self._roi_drag_cur.x()))
+                ry0 = int(min(self._roi_drag_start.y(), self._roi_drag_cur.y()))
+                rw = int(abs(self._roi_drag_cur.x() - self._roi_drag_start.x()))
+                rh = int(abs(self._roi_drag_cur.y() - self._roi_drag_start.y()))
+                painter.drawRect(rx0, ry0, rw, rh)
+
             painter.setPen(Qt.GlobalColor.cyan)
             painter.drawText(14, 22, f"Vista 2D UV Simulazione Ottica | {self._info_text}")
             painter.end()
@@ -366,8 +424,42 @@ class Viewport3DWidget(QWidget):
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         self._last_pos = event.position()
         self._mouse_btn = event.button()
+        if self._draw_roi_mode and self._show_uv_mode and self._mouse_btn == Qt.MouseButton.LeftButton:
+            pos_canvas = self._canvas.mapFrom(self, event.position().toPoint())
+            self._roi_drag_start = pos_canvas
+            self._roi_drag_cur = pos_canvas
+            self._render()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._draw_roi_mode and self._show_uv_mode and self._roi_drag_start is not None and self._roi_drag_cur is not None:
+            ox, oy, pw, ph = self._uv_draw_rect_px
+            if pw > 10 and ph > 10:
+                u_a = float(np.clip((self._roi_drag_start.x() - ox) / pw, 0.0, 1.0))
+                u_b = float(np.clip((self._roi_drag_cur.x() - ox) / pw, 0.0, 1.0))
+                v_a = float(np.clip(1.0 - (self._roi_drag_start.y() - oy) / ph, 0.0, 1.0))
+                v_b = float(np.clip(1.0 - (self._roi_drag_cur.y() - oy) / ph, 0.0, 1.0))
+                u0, u1 = min(u_a, u_b), max(u_a, u_b)
+                v0, v1 = min(v_a, v_b), max(v_a, v_b)
+                if (u1 - u0) >= 0.02 and (v1 - v0) >= 0.02:
+                    self._roi_regions.append({
+                        "name": f"ROI_{len(self._roi_regions) + 1}",
+                        "shape": "rect",
+                        "points": [[round(u0, 4), round(v0, 4)], [round(u1, 4), round(v1, 4)]],
+                        "priority_weight": 1.0,
+                        "enabled": True,
+                    })
+                    self.roi_regions_changed.emit([dict(r) for r in self._roi_regions])
+            self._roi_drag_start = None
+            self._roi_drag_cur = None
+            self._render()
+        self._last_pos = None
+        self._mouse_btn = None
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._draw_roi_mode and self._show_uv_mode and self._roi_drag_start is not None:
+            self._roi_drag_cur = self._canvas.mapFrom(self, event.position().toPoint())
+            self._render()
+            return
         if self._last_pos is None:
             return
         delta = event.position() - self._last_pos
