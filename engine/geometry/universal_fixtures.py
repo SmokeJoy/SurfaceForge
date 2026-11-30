@@ -129,3 +129,74 @@ def make_oversize_1000mm_panel_fixture() -> dict[str, object]:
     mesh = manifold_to_trimesh(panel_mf)
     front_dir = rx[:3, :3] @ np.array([0.0, 0.0, 1.0])
     return {"mesh": mesh, "manifold": panel_mf, "front_dir": front_dir}
+
+
+def make_dense_curved_shell_1_6m_fixture(nx: int = 520, ny: int = 780) -> dict[str, object]:
+    """Generate a ~1.62M-triangle watertight curved shell (~44.6 x 261.1 x 387.9 mm) with 15 rear clips.
+
+    100% original procedural public geometry matching real-world dense CAD scale & triangle density
+    for memory, GPU rendering/compute, BVH, and 3MF streaming stress verification.
+    """
+    nx_i = max(64, int(nx))
+    ny_i = max(64, int(ny))
+    xs = np.linspace(0.0, 261.1, nx_i, dtype=np.float64)
+    ys = np.linspace(0.0, 387.9, ny_i, dtype=np.float64)
+    gx, gy = np.meshgrid(xs, ys)
+    dome = 40.6 * np.cos(0.42 * np.pi * (gx - 130.55) / 130.55) * np.cos(0.35 * np.pi * (gy - 193.95) / 193.95)
+    # Orient along X=depth (~44.6mm), Y=width (261.1mm), Z=height (387.9mm) just like vertical UAT shell
+    x_outer = dome + 4.0
+    x_inner = dome + 0.0
+    verts = np.vstack([
+        np.column_stack([x_outer.ravel(), gx.ravel(), gy.ravel()]),
+        np.column_stack([x_inner.ravel(), gx.ravel(), gy.ravel()]),
+    ])
+    off = nx_i * ny_i
+    jj, ii = np.meshgrid(np.arange(ny_i - 1, dtype=np.int64), np.arange(nx_i - 1, dtype=np.int64), indexing="ij")
+    a = (jj * nx_i + ii).ravel()
+    b = a + 1
+    c = a + nx_i + 1
+    d = a + nx_i
+    i0 = np.arange(nx_i - 1, dtype=np.int64)
+    i1 = (ny_i - 1) * nx_i + i0
+    j0 = np.arange(ny_i - 1, dtype=np.int64) * nx_i
+    j1 = j0 + (nx_i - 1)
+    faces = np.vstack([
+        np.column_stack([a, b, c]),
+        np.column_stack([a, c, d]),
+        np.column_stack([off + a, off + c, off + b]),
+        np.column_stack([off + a, off + d, off + c]),
+        np.column_stack([i0, off + i0 + 1, i0 + 1]),
+        np.column_stack([i0, off + i0, off + i0 + 1]),
+        np.column_stack([i1, i1 + 1, off + i1 + 1]),
+        np.column_stack([i1, off + i1 + 1, off + i1]),
+        np.column_stack([j0, j0 + nx_i, off + j0 + nx_i]),
+        np.column_stack([j0, off + j0 + nx_i, off + j0]),
+        np.column_stack([j1, off + j1 + nx_i, j1 + nx_i]),
+        np.column_stack([j1, off + j1, off + j1 + nx_i]),
+    ])
+    mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+
+    MeshCls = m3d.Mesh64 if hasattr(m3d, "Mesh64") else m3d.Mesh
+    m_obj = MeshCls(
+        vert_properties=np.ascontiguousarray(mesh.vertices, dtype=np.float64),
+        tri_verts=np.ascontiguousarray(mesh.faces, dtype=np.uint64),
+    )
+    shell_mf = m3d.Manifold(m_obj)
+
+    # Record 15 rear structural clip guard coordinates on the inner -X side
+    clip_coords: list[tuple[float, float, float]] = []
+    for cy in np.linspace(38.0, 223.0, 3):
+        for cz in np.linspace(45.0, 342.0, 5):
+            x_loc = float(40.6 * np.cos(0.42 * np.pi * (cy - 130.55) / 130.55) * np.cos(0.35 * np.pi * (cz - 193.95) / 193.95))
+            clip_coords.append((x_loc - 3.0, float(cy), float(cz)))
+
+    front_seed = int(np.argmax(mesh.vertices[:off, 0]))
+    # Pick first top-surface triangle belonging to front_seed vertex
+    front_face_hits = np.where(np.any(faces[: 2 * (nx_i - 1) * (ny_i - 1)] == front_seed, axis=1))[0]
+    front_seed_face = int(front_face_hits[0]) if len(front_face_hits) > 0 else 0
+    return {
+        "mesh": mesh,
+        "manifold": shell_mf,
+        "clip_coords": clip_coords,
+        "front_seed_face": front_seed_face,
+    }

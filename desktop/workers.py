@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+import gc
 from pathlib import Path
 import re
 import shutil
@@ -21,6 +22,8 @@ import trimesh
 
 from desktop.project_io import StudioProject
 from desktop.runtime_paths import resolve_output_dir, resolve_resource_path
+from engine.compute.gpu_backend import resolve_compute_backend
+from engine.compute.resource_monitor import MemoryBudgetExceededError, ResourceBudget, StageProfiler
 from engine.export.threemf import MaterialSpec, export_multimaterial_3mf, validate_3mf_archive
 from engine.geometry.conformal_layers import _build_cell_mask_solid, _cell_thickness_to_nodal, compute_surface_normals
 from engine.geometry.nondestructive_engine import (
@@ -35,7 +38,8 @@ from engine.geometry.nondestructive_engine import (
     trimesh_to_manifold,
     validate_ace_physical_slots,
 )
-from engine.geometry.surface_selection import validate_selection_for_mesh
+from engine.geometry.raycast_accel import SharedMeshRaycaster
+from engine.geometry.surface_selection import compute_mesh_identity, get_mesh_selection_index, validate_selection_for_mesh
 from engine.geometry.wavy_fixture import WavySurfaceSpec
 from engine.optics.beer_lambert import Filament
 from engine.optics.metrics import evaluate_image_metrics
@@ -185,9 +189,14 @@ def _sample_parts_for_viewport(
     for pname, mesh, spec in parts:
         if len(mesh.faces) == 0:
             continue
-        n_samp = max(1200, min(14000, len(mesh.faces) * 3))
-        pts, f_idx = mesh.sample(n_samp, return_index=True)
-        nrms = mesh.face_normals[f_idx]
+        if len(mesh.faces) > 30000:
+            v_step = max(1, len(mesh.vertices) // 6000)
+            pts = np.asarray(mesh.vertices, dtype=np.float64)[::v_step]
+            nrms = np.asarray(mesh.vertex_normals, dtype=np.float64)[::v_step]
+        else:
+            n_samp = max(1200, min(8000, len(mesh.faces) * 2))
+            pts, f_idx = mesh.sample(n_samp, return_index=True)
+            nrms = mesh.face_normals[f_idx]
         rgb01 = np.array([spec.rgb[0] / 255.0, spec.rgb[1] / 255.0, spec.rgb[2] / 255.0], dtype=np.float64)
         cols = np.tile(rgb01, (len(pts), 1))
         layers[pname] = (pts, cols, nrms)
@@ -218,6 +227,72 @@ def resolve_project_printer_profile(project: StudioProject) -> PrinterProfile:
     return get_printer_profile(prof_name)
 
 
+class MeshPrepWorker(QThread):
+    """Load dense CAD mesh, compute SHA-256, CSR selection index & shared raycaster off the GUI thread."""
+
+    progress = Signal(int, str)
+    finished_ok = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, model_path: str | Path, *, ram_limit_gb: float = 8.0, min_free_gb: float = 6.0) -> None:
+        super().__init__()
+        self.model_path = Path(model_path)
+        self.ram_limit_gb = float(ram_limit_gb)
+        self.min_free_gb = float(min_free_gb)
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        try:
+            profiler = StageProfiler()
+            budget = ResourceBudget(
+                preview_ram_limit_gb=self.ram_limit_gb,
+                final_ram_limit_gb=max(self.ram_limit_gb * 2.0, 16.0),
+                min_system_free_gb=self.min_free_gb,
+            )
+            profiler.begin("mesh_load", backend="cpu")
+            self.progress.emit(15, f"Caricamento modello {self.model_path.name}...")
+            loaded = trimesh.load(self.model_path, force="mesh")
+            if isinstance(loaded, trimesh.Scene):
+                parts = [g for g in loaded.geometry.values() if len(g.vertices) > 0]
+                loaded = trimesh.util.concatenate(parts) if parts else trimesh.Trimesh()
+            if len(loaded.faces) == 0:
+                raise ValueError(f"La mesh {self.model_path} non contiene triangoli.")
+            profiler.end("mesh_load")
+            budget.check_memory("mesh_load", mode="preview")
+            if self._cancelled:
+                return
+
+            profiler.begin("selection_index", backend="cpu")
+            self.progress.emit(55, f"Indicizzazione selezione CSR ({len(loaded.faces):,} facce)...")
+            sha = str(compute_mesh_identity(loaded)["mesh_sha256"])
+            get_mesh_selection_index(loaded)
+            profiler.end("selection_index")
+            if self._cancelled:
+                return
+
+            profiler.begin("raycaster_init", backend="cpu")
+            self.progress.emit(85, "Inizializzazione BVH raycaster condiviso...")
+            raycaster = SharedMeshRaycaster(loaded)
+            profiler.end("raycaster_init")
+            budget.check_memory("raycaster_init", mode="preview")
+
+            self.progress.emit(100, "Modello pronto per selezione GPU/CPU.")
+            self.finished_ok.emit(
+                {
+                    "mesh": loaded,
+                    "raycaster": raycaster,
+                    "mesh_sha256": sha,
+                    "model_path": str(self.model_path),
+                    "stage_profile": profiler.summary(),
+                }
+            )
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class EngineRunWorker(QThread):
     """Run SurfaceForge Non-Destructive or Conformal engine, splitting, and multi-part 3MF export off GUI thread."""
 
@@ -226,9 +301,17 @@ class EngineRunWorker(QThread):
     failed = Signal(str)
     cancelled = Signal()
 
-    def __init__(self, project: StudioProject) -> None:
+    def __init__(
+        self,
+        project: StudioProject,
+        *,
+        preloaded_mesh: trimesh.Trimesh | None = None,
+        preloaded_raycaster: SharedMeshRaycaster | None = None,
+    ) -> None:
         super().__init__()
         self.project = project
+        self._preloaded_mesh = preloaded_mesh
+        self._preloaded_raycaster = preloaded_raycaster
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -266,6 +349,23 @@ class EngineRunWorker(QThread):
                 r for r in list(getattr(self.project, "decor_regions", []) or [])
                 if bool(getattr(r, "enabled", True)) and list(getattr(r, "face_ids", []) or [])
             ]
+            workflow_mode = str(getattr(self.project, "selection_workflow_mode", "selected_surfaces") or "selected_surfaces")
+            if self.project.use_nondestructive_engine and workflow_mode == "selected_surfaces" and not raw_decor_regions:
+                raise GeometryGateError(
+                    "Nessuna superficie selezionata sulla mesh 3D (modalita 'selected_surfaces' attiva). "
+                    "Seleziona almeno una faccia/patch sulla mesh oppure aggiungi una regione prima di generare: "
+                    "il fallback automatico +Z e disabilitato."
+                )
+
+            budget = ResourceBudget(
+                preview_ram_limit_gb=float(getattr(self.project, "ram_preview_budget_gb", 8.0)),
+                final_ram_limit_gb=float(getattr(self.project, "ram_final_budget_gb", 16.0)),
+                min_system_free_gb=float(getattr(self.project, "ram_min_free_gb", 6.0)),
+                vram_budget_gb=float(getattr(self.project, "vram_budget_gb", 6.0)),
+            )
+            profiler = StageProfiler()
+            requested_backend = str(getattr(self.project, "compute_backend", "gpu_auto") or "gpu_auto")
+            resolved_backend = resolve_compute_backend(requested_backend)
 
             # Fail-closed Non-Destructive Engine path (default & required for functional parts)
             if self.project.use_nondestructive_engine:
@@ -276,8 +376,17 @@ class EngineRunWorker(QThread):
                 if not raw_decor_regions and not img_p.is_file():
                     raise FileNotFoundError(f"Immagine non trovata: {img_p}")
 
-                orig_mesh = trimesh.load(model_p, force="mesh")
+                budget.check_memory("pre_load", mode="final")
+                profiler.begin("load_prep", backend="cpu")
+                if self._preloaded_mesh is not None and len(self._preloaded_mesh.faces) > 0:
+                    orig_mesh = self._preloaded_mesh
+                    raycaster = self._preloaded_raycaster or SharedMeshRaycaster(orig_mesh)
+                else:
+                    orig_mesh = trimesh.load(model_p, force="mesh")
+                    raycaster = SharedMeshRaycaster(orig_mesh)
                 orig_mf = trimesh_to_manifold(orig_mesh, allow_repair=True)
+                profiler.end("load_prep")
+                budget.check_memory("post_load", mode="final")
 
                 if self._cancelled:
                     self.cancelled.emit()
@@ -372,6 +481,10 @@ class EngineRunWorker(QThread):
                         orig_manifold=orig_mf,
                         progress_cb=lambda pct, msg: self.progress.emit(min(76, 52 + int(0.24 * pct)), msg),
                         cancel_cb=lambda: bool(self._cancelled),
+                        raycaster=raycaster,
+                        compute_backend=resolved_backend["backend"],
+                        memory_guard=budget,
+                        profiler=profiler,
                     )
                 else:
                     nx = 84
@@ -397,6 +510,7 @@ class EngineRunWorker(QThread):
                         max_grid_cells=max_cells,
                         ram_budget_mb=ram_mb,
                     )
+                    profiler.begin("projection_booleans", backend=resolved_backend["backend"])
                     nd_res = apply_nondestructive_surface_painting(
                         orig_mesh,
                         pil_img,
@@ -416,7 +530,10 @@ class EngineRunWorker(QThread):
                         image_transform=(off_xy, img_sc, img_rot),
                         smart_hybrid_config=sh_cfg,
                         orig_manifold=orig_mf,
+                        compute_backend=resolved_backend["backend"],
+                        raycaster=raycaster,
                     )
+                    profiler.end("projection_booleans")
 
                 if self._cancelled:
                     self.cancelled.emit()
@@ -430,6 +547,7 @@ class EngineRunWorker(QThread):
 
                 export_mode = str(getattr(self.project, "export_mode", "integral") or "integral")
                 use_bed_export = (export_mode == "split_for_printer") or (not raw_decor_regions)
+                profiler.begin("export_3mf", backend="cpu")
                 if use_bed_export:
                     printer_prof = resolve_project_printer_profile(self.project)
                     auto_split_flag = True if export_mode == "split_for_printer" else bool(self.project.auto_split_kobra3)
@@ -454,23 +572,58 @@ class EngineRunWorker(QThread):
                         out_dir,
                         physical_slots=phys_slots,
                     )
+                profiler.end("export_3mf")
+                budget.check_memory("post_export", mode="final")
                 exported_3mfs = list(split_info["exported_paths"])
 
                 parts_preview: list[tuple[str, trimesh.Trimesh, MaterialSpec]] = []
+                final_meshes: dict[str, trimesh.Trimesh] = {}
+                filament_colors_rgb01: dict[str, tuple[float, float, float]] = {}
                 for mname, (mm, f_idx) in nd_res.meshes.items():
                     fil = filaments[f_idx]
+                    final_meshes[mname] = mm
+                    filament_colors_rgb01[mname] = (
+                        fil.rgb[0] / 255.0,
+                        fil.rgb[1] / 255.0,
+                        fil.rgb[2] / 255.0,
+                    )
                     parts_preview.append((mname, mm, MaterialSpec(fil.name, fil.rgb, int(phys_slots[f_idx]))))
 
                 pts_3d, cols_3d, nrms_3d, layers = _sample_parts_for_viewport(parts_preview)
                 core_m = nd_res.meshes.get("StructuralCore_F0", next(iter(nd_res.meshes.values())))[0]
-                prot_pts = core_m.sample(min(4000, max(500, len(core_m.faces))))
-                if len(prot_pts) > 0:
+                if len(core_m.vertices) > 0:
+                    c_step = max(1, len(core_m.vertices) // 4000)
+                    prot_pts = np.asarray(core_m.vertices, dtype=np.float64)[::c_step]
                     z_thresh = float(np.percentile(prot_pts[:, 2], 22))
                     prot_pts = prot_pts[prot_pts[:, 2] <= z_thresh]
+                else:
+                    prot_pts = np.zeros((0, 3), dtype=np.float64)
 
                 if self._cancelled:
                     self.cancelled.emit()
                     return
+
+                raw_ra = getattr(nd_res, "region_audit", None)
+                if isinstance(raw_ra, list):
+                    reg_list = [r for r in raw_ra if isinstance(r, dict)]
+                    reg_audit = raw_ra
+                elif isinstance(raw_ra, dict):
+                    reg_list = [r for r in (raw_ra.get("regions") or []) if isinstance(r, dict)]
+                    reg_audit = raw_ra
+                else:
+                    reg_list = []
+                    reg_audit = []
+                coverage_summary = {
+                    "painted_coverage_pct": float(
+                        sum(float(r.get("painted_coverage_pct", 0.0)) for r in reg_list) / max(len(reg_list), 1)
+                    ) if reg_list else 100.0,
+                    "low_coverage_warning": any(bool(r.get("low_coverage_warning", False)) for r in reg_list),
+                    "unpaintable_cells": int(sum(int(r.get("unpaintable_cells", 0)) for r in reg_list)),
+                    "paint_cells_count": int(sum(int(r.get("paint_cells_count", r.get("paint_cells", 0))) for r in reg_list)),
+                }
+
+                del orig_mf
+                gc.collect()
 
                 self.progress.emit(100, "Completato (Motore Non-Distruttivo)!")
                 self.finished_ok.emit({
@@ -488,17 +641,22 @@ class EngineRunWorker(QThread):
                     "collision_audit": nd_res.collision_audit,
                     "thickness_audit": nd_res.thickness_audit,
                     "pre_repair_audit": nd_res.pre_repair_audit,
-                    "region_audit": getattr(nd_res, "region_audit", {}),
+                    "region_audit": reg_audit,
+                    "coverage_audit": coverage_summary,
                     "unselected_faces_intact": getattr(nd_res, "unselected_faces_intact", {}),
                     "split_summary": split_info,
                     "exported_3mf": exported_3mfs,
                     "target_srgb": nd_res.target_srgb,
                     "simulated_srgb": nd_res.simulated_srgb,
+                    "final_meshes": final_meshes,
+                    "filament_colors_rgb01": filament_colors_rgb01,
                     "pts_3d": pts_3d,
                     "cols_3d": cols_3d,
                     "nrms_3d": nrms_3d,
                     "material_layers": layers,
                     "protected_pts": prot_pts,
+                    "compute_backend_used": resolved_backend["backend"],
+                    "stage_profile": profiler.summary(),
                 })
                 return
 

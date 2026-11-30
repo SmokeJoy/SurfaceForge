@@ -378,7 +378,7 @@ def test_u6_studio_gui_universal_workflow_headless_e2e(tmp_path: Path, monkeypat
     assert len(win.project.mesh_sha256) == 64
 
     # 1. Pick visible patch via viewport camera projection + raycast + patch grow
-    win.viewport3d.set_tool_mode("patch_curve")
+    win.viewport3d.set_tool_mode("patch")
     seed_front = int(fix_ob["front_seed_face"])  # type: ignore[arg-type]
     uv_pts, _ = win.viewport3d.project_world_points(win._loaded_mesh.triangles_center[seed_front : seed_front + 1])
     ray_o, ray_d = win.viewport3d.pixel_to_world_ray(float(uv_pts[0, 0]), float(uv_pts[0, 1]))

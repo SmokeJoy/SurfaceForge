@@ -26,11 +26,13 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSlider,
+    QStackedLayout,
     QVBoxLayout,
     QWidget,
 )
 import trimesh
 
+from desktop.gl_viewport import GLMeshCanvas, VIEW_MODES, probe_opengl_support
 from engine.geometry.surface_selection import (
     RegionParameterization,
     brush_select_faces,
@@ -41,6 +43,13 @@ from engine.geometry.surface_selection import (
     sample_artwork_for_uv,
     select_connected_body,
 )
+
+_VIEW_MODE_LABELS = [
+    ("original_solid", "Solido Originale"),
+    ("live_artwork", "Anteprima Grafica Live"),
+    ("optical_sim", "Simulazione Ottica"),
+    ("final_materials", "Materiali Finali"),
+]
 
 _TOOL_MODES = [
     ("orbit", "Orbita"),
@@ -66,7 +75,7 @@ class Viewport3DWidget(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMinimumSize(460, 420)
+        self.setMinimumSize(260, 220)
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
 
@@ -87,6 +96,7 @@ class Viewport3DWidget(QWidget):
         self._drag_artwork_mode: bool = False
         self._draw_roi_mode: bool = False
         self._tool_mode: str = "orbit"
+        self._view_mode: str = "original_solid"
 
         self._roi_regions: list[dict] = []
         self._uv_draw_rect_px: tuple[int, int, int, int] = (0, 0, 0, 0)
@@ -100,18 +110,28 @@ class Viewport3DWidget(QWidget):
         # Mesh & selection state
         self._mesh: trimesh.Trimesh | None = None
         self._render_mesh: trimesh.Trimesh | None = None
+        self._lod_orig_face_ids: np.ndarray | None = None
         self._visual_lod_active: bool = False
+        self._shared_raycaster = None
         self._center: np.ndarray = np.zeros(3, dtype=np.float64)
         self._radius_mm: float = 50.0
         self._selected_faces: set[int] = set()
         self._hover_faces: set[int] = set()
 
-        # Live texture overlays: list of dicts with face_ids, image (PIL), offset_xy, scale, rotation_deg, fit_mode, crop_uv, projection_mode, is_active
+        # Live texture overlays & caches
         self._live_region_overlays: list[dict] = []
         self._param_cache: dict[tuple[tuple[int, ...], str], RegionParameterization] = {}
         self._pil_image_cache: dict[str, Image.Image] = {}
+        self._gl_tex_cache: dict[tuple, np.ndarray] = {}
 
-        # Legacy point-cloud / post-engine inspection buffers
+        # Final solid meshes (post-engine material parts, NEVER dot clouds)
+        self._final_meshes: dict[str, trimesh.Trimesh] = {}
+        self._final_filament_colors: dict[str, tuple[float, float, float]] = {}
+        self._optical_sim_meshes: dict[str, trimesh.Trimesh] = {}
+        self._cpu_final_mesh: trimesh.Trimesh | None = None
+        self._cpu_final_colors: np.ndarray | None = None
+
+        # Legacy point-cloud fallback buffers (only used if set_mesh_data called directly without final meshes)
         self._points: np.ndarray | None = None
         self._normals: np.ndarray | None = None
         self._colors: np.ndarray | None = None
@@ -123,10 +143,41 @@ class Viewport3DWidget(QWidget):
         self._is_post_clamp_mode: bool = False
         self._info_text: str = "Trascina qui un file STL/OBJ/3MF o PNG/JPG"
 
-        self._canvas = QLabel(self)
-        self._canvas.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._canvas.setMouseTracking(True)
-        self._canvas.setStyleSheet("background-color: #14171f; border: 1px solid #2a3140; border-radius: 6px;")
+        # GPU OpenGL 3.3 Core canvas + CPU fallback stack
+        self._gpu_probe = probe_opengl_support()
+        self._canvas_host = QWidget(self)
+        self._canvas_host.setMouseTracking(True)
+        self._canvas_stack = QStackedLayout(self._canvas_host)
+        self._canvas_stack.setContentsMargins(0, 0, 0, 0)
+
+        self._cpu_canvas = QLabel(self._canvas_host)
+        self._cpu_canvas.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._cpu_canvas.setMouseTracking(True)
+        self._cpu_canvas.setStyleSheet("background-color: #14171f; border: 1px solid #2a3140; border-radius: 6px;")
+        self._canvas_stack.addWidget(self._cpu_canvas)
+
+        self._gl_canvas: GLMeshCanvas | None = None
+        if bool(self._gpu_probe.get("available")):
+            try:
+                self._gl_canvas = GLMeshCanvas(self._canvas_host)
+                self._gl_canvas.event_delegate = self._forward_gl_event
+                self._gl_canvas.gl_failed.connect(self._on_gl_failed)
+                self._canvas_stack.addWidget(self._gl_canvas)
+                self._canvas_stack.setCurrentWidget(self._gl_canvas)
+            except Exception:
+                self._gl_canvas = None
+                self._canvas_stack.setCurrentWidget(self._cpu_canvas)
+        else:
+            self._canvas_stack.setCurrentWidget(self._cpu_canvas)
+
+        self._canvas: QWidget = self._gl_canvas if self._gl_canvas is not None else self._cpu_canvas
+
+        self._lbl_hud = QLabel(self)
+        self._lbl_hud.setStyleSheet(
+            "color: #cbd5e1; background-color: #111827; border: 1px solid #1e293b; "
+            "border-radius: 4px; padding: 3px 8px; font-size: 11px;"
+        )
+        self._lbl_hud.setWordWrap(False)
 
         # Toolbar row 1: Camera & overlays
         bar1 = QHBoxLayout()
@@ -151,6 +202,13 @@ class Viewport3DWidget(QWidget):
 
         bar1.addWidget(self._lbl_status)
         bar1.addStretch()
+        bar1.addWidget(QLabel("Vista:"))
+        self.cb_view_mode = QComboBox()
+        for vcode, vlabel in _VIEW_MODE_LABELS:
+            self.cb_view_mode.addItem(vlabel, userData=vcode)
+        self.cb_view_mode.currentIndexChanged.connect(self._on_view_mode_changed)
+        self.cb_view_mode.setMaximumHeight(24)
+        bar1.addWidget(self.cb_view_mode)
         for b in (btn_front, btn_top, btn_reset, self.btn_wire, self.btn_uv, self.btn_draw_roi):
             b.setMaximumHeight(24)
             bar1.addWidget(b)
@@ -170,7 +228,7 @@ class Viewport3DWidget(QWidget):
         self.sp_patch_angle.setRange(2.0, 175.0)
         self.sp_patch_angle.setValue(35.0)
         self.sp_patch_angle.setSingleStep(5.0)
-        self.sp_patch_angle.setMaximumWidth(62)
+        self.sp_patch_angle.setMinimumWidth(78)
         bar2.addWidget(self.sp_patch_angle)
 
         bar2.addWidget(QLabel("Pennello mm:"))
@@ -178,7 +236,7 @@ class Viewport3DWidget(QWidget):
         self.sp_brush_radius.setRange(1.0, 200.0)
         self.sp_brush_radius.setValue(15.0)
         self.sp_brush_radius.setSingleStep(2.5)
-        self.sp_brush_radius.setMaximumWidth(62)
+        self.sp_brush_radius.setMinimumWidth(78)
         bar2.addWidget(self.sp_brush_radius)
 
         self.chk_distortion = QCheckBox("Distorsione")
@@ -224,7 +282,76 @@ class Viewport3DWidget(QWidget):
         layout.addLayout(bar1)
         layout.addLayout(bar2)
         layout.addLayout(bar3)
-        layout.addWidget(self._canvas, 1)
+        layout.addWidget(self._lbl_hud)
+        layout.addWidget(self._canvas_host, 1)
+
+    def is_gpu_rendering_active(self) -> bool:
+        return bool(self._gl_canvas is not None and not self._gl_canvas.gl_error_reason)
+
+    def gpu_renderer_name(self) -> str:
+        if self._gl_canvas is not None:
+            return self._gl_canvas.gl_renderer_name or str(self._gpu_probe.get("renderer", ""))
+        return ""
+
+    def vram_used_mb(self) -> float:
+        if self._gl_canvas is not None:
+            return float(self._gl_canvas.vram_used_mb())
+        return 0.0
+
+    def _on_gl_failed(self, _reason: str) -> None:
+        self._canvas_stack.setCurrentWidget(self._cpu_canvas)
+        self._canvas = self._cpu_canvas
+        self._render()
+
+    def _forward_gl_event(self, kind: str, event) -> bool:
+        if self._gl_canvas is None:
+            return False
+        if kind == "wheel":
+            self.wheelEvent(event)
+            return True
+        pos_in_self = QPointF(self._gl_canvas.mapTo(self, event.position().toPoint()))
+        mapped = QMouseEvent(
+            event.type(),
+            pos_in_self,
+            event.globalPosition(),
+            event.button(),
+            event.buttons(),
+            event.modifiers(),
+        )
+        if kind == "press":
+            self.mousePressEvent(mapped)
+        elif kind == "move":
+            self.mouseMoveEvent(mapped)
+        elif kind == "release":
+            self.mouseReleaseEvent(mapped)
+        return True
+
+    def _on_view_mode_changed(self, _idx: int) -> None:
+        mode = str(self.cb_view_mode.currentData() or "original_solid")
+        if mode in VIEW_MODES:
+            self._view_mode = mode
+        if self._gl_canvas is not None:
+            self._gl_canvas.set_view_mode(self._view_mode)
+        self._render()
+
+    def set_view_mode(self, mode: str) -> None:
+        normalized = str(mode).strip().lower()
+        if normalized not in VIEW_MODES:
+            raise ValueError(f"Unsupported view mode: {mode!r}")
+        idx = self.cb_view_mode.findData(normalized)
+        if idx >= 0:
+            self.cb_view_mode.setCurrentIndex(idx)
+        else:
+            self._view_mode = normalized
+            if self._gl_canvas is not None:
+                self._gl_canvas.set_view_mode(self._view_mode)
+            self._render()
+
+    def view_mode(self) -> str:
+        return self._view_mode
+
+    def set_shared_raycaster(self, raycaster) -> None:
+        self._shared_raycaster = raycaster
 
     def _on_tool_changed(self, _idx: int) -> None:
         self._tool_mode = str(self.cb_tool.currentData() or "orbit")
@@ -264,6 +391,8 @@ class Viewport3DWidget(QWidget):
 
     def _toggle_wireframe(self, checked: bool) -> None:
         self._wireframe = checked
+        if self._gl_canvas is not None:
+            self._gl_canvas.set_wireframe(checked)
         self._render()
 
     def _toggle_distortion(self, checked: bool) -> None:
@@ -294,10 +423,14 @@ class Viewport3DWidget(QWidget):
     def _on_clip_changed(self, val: int) -> None:
         self._clip_fraction = val / 100.0
         self._lbl_clip.setText(f"{val}%")
+        if self._gl_canvas is not None:
+            self._gl_canvas.set_z_clip_fraction(self._clip_fraction)
         self._render()
 
     def _on_layer_changed(self, text: str) -> None:
         self._active_layer_filter = text or "Tutti"
+        if self._gl_canvas is not None:
+            self._gl_canvas.set_single_layer_filter(self._active_layer_filter)
         self._render()
 
     def set_image_transform_state(self, off_x: float, off_y: float, rot_deg: float) -> None:
@@ -312,11 +445,212 @@ class Viewport3DWidget(QWidget):
 
     def set_selected_faces(self, face_ids: list[int]) -> None:
         self._selected_faces = {int(f) for f in face_ids}
+        if self._gl_canvas is not None:
+            self._gl_canvas.set_highlight_faces(sorted(self._selected_faces))
         self._render()
+
+    def _build_baked_overlay_rgba(
+        self,
+        pil_im: Image.Image,
+        ov: dict,
+        aspect: float,
+        tex_res: int = 512,
+    ) -> np.ndarray:
+        off = ov.get("image_offset_xy") if ov.get("image_offset_xy") is not None else (ov.get("offset_xy") or [0.0, 0.0])
+        crop = ov.get("image_crop_uv") if ov.get("image_crop_uv") is not None else (ov.get("crop_uv") or [0.0, 0.0, 1.0, 1.0])
+        sc = float(ov.get("image_scale") if ov.get("image_scale") is not None else ov.get("scale", 1.0))
+        rot = float(ov.get("image_rotation_deg") if ov.get("image_rotation_deg") is not None else ov.get("rotation_deg", 0.0))
+        fmode = str(ov.get("image_fit_mode") or ov.get("fit_mode") or "contain")
+        key = (
+            id(pil_im),
+            tuple(pil_im.size),
+            round(float(aspect), 4),
+            round(float(off[0]), 4),
+            round(float(off[1]), 4),
+            round(sc, 4),
+            round(rot, 3),
+            fmode,
+            tuple(round(float(c), 4) for c in crop),
+            int(tex_res),
+        )
+        if key in self._gl_tex_cache:
+            return self._gl_tex_cache[key]
+
+        us = np.linspace(0.0, 1.0, tex_res, dtype=np.float64)
+        vs = np.linspace(0.0, 1.0, tex_res, dtype=np.float64)
+        ug, vg = np.meshgrid(us, vs)
+        uv_flat = np.column_stack([ug.reshape(-1), vg.reshape(-1)])
+        rgb, in_art = sample_artwork_for_uv(
+            pil_im,
+            uv_flat,
+            region_aspect=aspect,
+            offset_xy=(float(off[0]), float(off[1])),
+            scale=sc,
+            rotation_deg=rot,
+            fit_mode=fmode,
+            crop_uv=(float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3])),
+            background_rgb=(0.18, 0.22, 0.28),
+        )
+        rgba = np.empty((tex_res, tex_res, 4), dtype=np.uint8)
+        rgba[:, :, :3] = np.clip(np.round(rgb * 255.0), 0, 255).astype(np.uint8).reshape(tex_res, tex_res, 3)
+        rgba[:, :, 3] = np.where(in_art.reshape(tex_res, tex_res), 255, 195).astype(np.uint8)
+        if len(self._gl_tex_cache) > 16:
+            self._gl_tex_cache.clear()
+        self._gl_tex_cache[key] = rgba
+        return rgba
+
+    def _sync_gl_live_overlays(self) -> None:
+        if self._gl_canvas is None:
+            return
+        if self._mesh is None or not self._live_region_overlays:
+            self._gl_canvas.set_live_overlays([])
+            return
+        verts = np.asarray(self._mesh.vertices, dtype=np.float32)
+        faces_all = np.asarray(self._mesh.faces, dtype=np.int64)
+        fnormals = np.asarray(self._mesh.face_normals, dtype=np.float32)
+        gl_items: list[dict] = []
+        for ov in self._live_region_overlays:
+            fids = [int(f) for f in (ov.get("face_ids") or []) if 0 <= int(f) < len(faces_all)]
+            if not fids:
+                continue
+            param = self._get_cached_param(fids, str(ov.get("projection_mode", "auto")))
+            if param is None:
+                continue
+            pil_im = self._load_pil_cached(ov.get("image") or ov.get("image_path"))
+            if pil_im is None:
+                continue
+
+            fids_arr = np.asarray(fids, dtype=np.int64)
+            f_sub = faces_all[fids_arr]
+            # Vectorized vertex UV lookup
+            uv_lookup = np.full((len(verts), 2), -1.0, dtype=np.float32)
+            for vi, (uu, vv) in param.vertex_uv.items():
+                if 0 <= int(vi) < len(uv_lookup):
+                    uv_lookup[int(vi), 0] = float(uu)
+                    uv_lookup[int(vi), 1] = float(vv)
+            tri_uvs = uv_lookup[f_sub]
+            valid_tri = np.all(tri_uvs >= -0.05, axis=(1, 2))
+            if not np.any(valid_tri):
+                continue
+            fids_v = fids_arr[valid_tri]
+            f_sub_v = f_sub[valid_tri]
+            tris_world = verts[f_sub_v]
+            tri_nrms = fnormals[fids_v]
+            tri_uvs_v = np.clip(tri_uvs[valid_tri], 0.0, 1.0)
+            rgba = self._build_baked_overlay_rgba(
+                pil_im,
+                ov,
+                aspect=param.span_u_mm / max(param.span_v_mm, 1e-4),
+            )
+            gl_items.append(
+                {
+                    "tris_world": tris_world,
+                    "tri_normals": tri_nrms,
+                    "tri_uvs": tri_uvs_v,
+                    "rgba": rgba,
+                    "alpha": 1.0,
+                }
+            )
+        self._gl_canvas.set_live_overlays(gl_items)
 
     def set_live_region_overlays(self, overlays: list[dict]) -> None:
         """Register active region overlays for live 3D texture preview directly on selected faces."""
         self._live_region_overlays = [dict(o) for o in (overlays or [])]
+        if self._live_region_overlays and not self._final_meshes and self._view_mode == "original_solid":
+            self._view_mode = "live_artwork"
+            idx = self.cb_view_mode.findData("live_artwork")
+            if idx >= 0:
+                self.cb_view_mode.blockSignals(True)
+                self.cb_view_mode.setCurrentIndex(idx)
+                self.cb_view_mode.blockSignals(False)
+            if self._gl_canvas is not None:
+                self._gl_canvas.set_view_mode(self._view_mode)
+        self._sync_gl_live_overlays()
+        self._render()
+
+    def set_final_solid_meshes(
+        self,
+        meshes_by_name: dict[str, trimesh.Trimesh],
+        filament_colors_rgb01: dict[str, tuple[float, float, float]] | None = None,
+        *,
+        optical_sim_meshes: dict[str, trimesh.Trimesh] | None = None,
+        show_base_underlay: bool = False,
+    ) -> None:
+        """Register actual final triangulated material meshes for real solid 3D rendering (never dots)."""
+        self._final_meshes = {k: m for k, m in (meshes_by_name or {}).items() if m is not None and len(m.faces) > 0}
+        self._final_filament_colors = dict(filament_colors_rgb01 or {})
+        self._optical_sim_meshes = {k: m for k, m in (optical_sim_meshes or {}).items() if m is not None and len(m.faces) > 0}
+        self._is_post_clamp_mode = bool(self._final_meshes)
+
+        gl_parts: list[dict] = []
+        cpu_meshes: list[trimesh.Trimesh] = []
+        cpu_cols_per_face: list[np.ndarray] = []
+
+        self.cb_layer.blockSignals(True)
+        self.cb_layer.clear()
+        self.cb_layer.addItem("Tutti")
+
+        for idx_p, (name, m_part) in enumerate(sorted(self._final_meshes.items())):
+            self.cb_layer.addItem(name)
+            rgb = self._final_filament_colors.get(name)
+            if rgb is None:
+                hue = (idx_p * 0.6180339887) % 1.0
+                c = QColor.fromHsvF(hue, 0.72, 0.88)
+                rgb = (float(c.redF()), float(c.greenF()), float(c.blueF()))
+            verts = np.asarray(m_part.vertices, dtype=np.float32)
+            faces = np.asarray(m_part.faces, dtype=np.uint32)
+            gl_parts.append(
+                {
+                    "name": name,
+                    "vertices": verts,
+                    "faces": faces,
+                    "normals": np.asarray(m_part.vertex_normals, dtype=np.float32),
+                    "rgb01": rgb,
+                }
+            )
+            # Build compact solid CPU fallback mesh (strided only if total > 24k tris)
+            cpu_meshes.append(m_part)
+            col_f = np.tile(np.asarray(rgb, dtype=np.float64), (len(faces), 1))
+            cpu_cols_per_face.append(col_f)
+
+        self._active_layer_filter = "Tutti"
+        self.cb_layer.setCurrentIndex(0)
+        self.cb_layer.blockSignals(False)
+
+        if cpu_meshes:
+            combined = trimesh.util.concatenate(cpu_meshes)
+            all_cols = np.vstack(cpu_cols_per_face)
+            if len(combined.faces) > 22000:
+                step = max(1, len(combined.faces) // 18000)
+                keep = np.arange(0, len(combined.faces), step, dtype=np.int64)
+                sub_f = combined.faces[keep]
+                used_v, inv_idx = np.unique(sub_f.reshape(-1), return_inverse=True)
+                self._cpu_final_mesh = trimesh.Trimesh(
+                    vertices=combined.vertices[used_v],
+                    faces=inv_idx.reshape(-1, 3),
+                    process=False,
+                )
+                self._cpu_final_colors = all_cols[keep]
+            else:
+                self._cpu_final_mesh = combined
+                self._cpu_final_colors = all_cols
+        else:
+            self._cpu_final_mesh = None
+            self._cpu_final_colors = None
+
+        if self._gl_canvas is not None:
+            self._gl_canvas.set_final_solid_meshes(gl_parts, show_base_underlay=show_base_underlay)
+            self._gl_canvas.set_single_layer_filter(self._active_layer_filter)
+
+        if self._final_meshes:
+            self._view_mode = "final_materials"
+            vidx = self.cb_view_mode.findData("final_materials")
+            if vidx >= 0:
+                self.cb_view_mode.blockSignals(True)
+                self.cb_view_mode.setCurrentIndex(vidx)
+                self.cb_view_mode.blockSignals(False)
+            if self._gl_canvas is not None:
+                self._gl_canvas.set_view_mode(self._view_mode)
         self._render()
 
     def set_material_layers(
@@ -377,53 +711,106 @@ class Viewport3DWidget(QWidget):
         self._info_text = info_text
         self._render()
 
-    def set_trimesh(self, mesh, default_rgb: tuple[float, float, float] = (0.45, 0.62, 0.85), info_text: str = "") -> None:
-        """Load solid triangular mesh (with optional visual LOD for >20k faces) while keeping exact picking mesh."""
+    def set_trimesh(
+        self,
+        mesh,
+        default_rgb: tuple[float, float, float] = (0.45, 0.62, 0.85),
+        info_text: str = "",
+        *,
+        raycaster=None,
+    ) -> None:
+        """Load solid triangular mesh onto GPU OpenGL (and lightweight strided CPU fallback for >20k tris)."""
         if isinstance(mesh, trimesh.Scene):
             parts = [g for g in mesh.geometry.values() if len(g.vertices) > 0]
             mesh = trimesh.util.concatenate(parts) if parts else trimesh.Trimesh()
         if len(mesh.faces) == 0:
             self._mesh = None
             self._render_mesh = None
+            self._lod_orig_face_ids = None
+            self._shared_raycaster = None
             self._points = None
+            self._final_meshes.clear()
+            self._cpu_final_mesh = None
+            self._cpu_final_colors = None
             self._info_text = "Mesh vuota"
             self._render()
             return
 
         self._mesh = mesh
+        self._shared_raycaster = raycaster
         self._param_cache.clear()
+        self._gl_tex_cache.clear()
         self._selected_faces.clear()
         self._hover_faces.clear()
         self._material_layers = {}
+        self._final_meshes = {}
+        self._optical_sim_meshes = {}
+        self._cpu_final_mesh = None
+        self._cpu_final_colors = None
         self._is_post_clamp_mode = False
 
-        # Visual LOD only when face count > 20,000 (exact raycast picking always uses self._mesh!)
+        # Lightweight CPU visual LOD only for dense meshes (picking always uses exact self._mesh!)
         if len(mesh.faces) > 20000:
-            try:
-                self._render_mesh = mesh.simplify_quadric_decimation(face_count=16000)
-                self._visual_lod_active = True
-            except Exception:
-                self._render_mesh = mesh
-                self._visual_lod_active = False
+            step = max(1, len(mesh.faces) // 18000)
+            keep_f = np.arange(0, len(mesh.faces), step, dtype=np.int64)
+            sub_f = mesh.faces[keep_f]
+            used_v, inv_idx = np.unique(sub_f.reshape(-1), return_inverse=True)
+            self._render_mesh = trimesh.Trimesh(
+                vertices=mesh.vertices[used_v],
+                faces=inv_idx.reshape(-1, 3),
+                process=False,
+            )
+            self._lod_orig_face_ids = keep_f
+            self._visual_lod_active = True
         else:
             self._render_mesh = mesh
+            self._lod_orig_face_ids = None
             self._visual_lod_active = False
 
         bmin, bmax = mesh.bounds
         self._center = 0.5 * (bmin + bmax)
         self._radius_mm = max(float(np.max(np.linalg.norm(mesh.vertices - self._center, axis=1))), 1.0)
 
-        n_samp = min(35000, max(len(mesh.vertices), 16000))
-        pts, f_idx = mesh.sample(n_samp, return_index=True)
-        nrms = mesh.face_normals[f_idx]
+        # Ultra-fast vertex subsample for emergency fallback (avoids costly mesh.sample on 1.6M tris)
+        verts_arr = np.asarray(mesh.vertices, dtype=np.float64)
+        v_step = max(1, len(verts_arr) // 16000)
+        pts = verts_arr[::v_step]
+        vnrms = np.asarray(mesh.vertex_normals, dtype=np.float64)[::v_step]
         cols = np.tile(np.asarray(default_rgb, dtype=np.float64), (len(pts), 1))
         ext = bmax - bmin
-        lod_tag = " [LOD visivo]" if self._visual_lod_active else ""
+        lod_tag = " [GPU Full]" if self.is_gpu_rendering_active() else (" [LOD CPU]" if self._visual_lod_active else "")
         txt = info_text or f"{len(mesh.vertices):,} vtx | {len(mesh.faces):,} facce | {ext[0]:.1f}x{ext[1]:.1f}x{ext[2]:.1f} mm{lod_tag}"
         self._points = pts - self._center
         self._colors = cols
-        self._normals = nrms
+        self._normals = vnrms
         self._info_text = txt
+
+        self.cb_layer.blockSignals(True)
+        self.cb_layer.clear()
+        self.cb_layer.addItem("Tutti")
+        self.cb_layer.setCurrentIndex(0)
+        self._active_layer_filter = "Tutti"
+        self.cb_layer.blockSignals(False)
+
+        self._view_mode = "original_solid"
+        vidx = self.cb_view_mode.findData("original_solid")
+        if vidx >= 0:
+            self.cb_view_mode.blockSignals(True)
+            self.cb_view_mode.setCurrentIndex(vidx)
+            self.cb_view_mode.blockSignals(False)
+
+        if self._gl_canvas is not None:
+            self._gl_canvas.clear_final_solid_meshes()
+            self._gl_canvas.set_base_mesh(
+                mesh.vertices,
+                mesh.faces,
+                normals=mesh.vertex_normals,
+                default_rgb01=default_rgb,
+            )
+            self._gl_canvas.set_highlight_faces([])
+            self._gl_canvas.set_live_overlays([])
+            self._gl_canvas.set_view_mode(self._view_mode)
+
         self._render()
 
     def _camera_params(self, w: int, h: int) -> tuple[np.ndarray, float, float, float]:
@@ -438,8 +825,8 @@ class Viewport3DWidget(QWidget):
 
     def project_world_points(self, pts_world: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Project (N, 3) world coordinates to (u_px, v_px) and valid mask matching current camera."""
-        w = max(self._canvas.width(), 440)
-        h = max(self._canvas.height(), 380)
+        w = max(self._canvas_host.width(), 440)
+        h = max(self._canvas_host.height(), 380)
         R, cam_d, scale, _ = self._camera_params(w, h)
         p_cam = (np.asarray(pts_world, dtype=np.float64) - self._center[None, :]) @ R.T
         z_depth = cam_d - p_cam[:, 2]
@@ -451,8 +838,8 @@ class Viewport3DWidget(QWidget):
 
     def pixel_to_world_ray(self, px: float, py: float) -> tuple[np.ndarray, np.ndarray]:
         """Convert canvas pixel coordinates (px, py) to exact perspective camera ray (origin, dir) in world mm."""
-        w = max(self._canvas.width(), 440)
-        h = max(self._canvas.height(), 380)
+        w = max(self._canvas_host.width(), 440)
+        h = max(self._canvas_host.height(), 380)
         R, cam_d, scale, _ = self._camera_params(w, h)
         dx_cam = (float(px) - 0.5 * w - self._pan_x) / max(scale, 1e-8)
         dy_cam = -(float(py) - 0.5 * h - self._pan_y) / max(scale, 1e-8)
@@ -495,9 +882,14 @@ class Viewport3DWidget(QWidget):
             return p - self._center, c, n
         return self._points, self._colors, self._normals
 
-    def _render_solid_mesh(self, w: int, h: int) -> QPixmap | None:
-        """Render solid triangular mesh with live barycentric artwork textures, hover/selection & distortion highlights."""
-        mesh = self._render_mesh
+    def _render_solid_mesh(self, w: int, h: int, *, render_final_solids: bool = False) -> QPixmap | None:
+        """Render solid triangular mesh (base CAD or final colored material parts) via CPU QPainter fallback."""
+        if render_final_solids and self._cpu_final_mesh is not None and len(self._cpu_final_mesh.faces) > 0:
+            mesh = self._cpu_final_mesh
+            final_face_cols = self._cpu_final_colors
+        else:
+            mesh = self._render_mesh
+            final_face_cols = None
         if mesh is None or len(mesh.faces) == 0:
             return None
         R, cam_d, scale, _ = self._camera_params(w, h)
@@ -540,11 +932,11 @@ class Viewport3DWidget(QWidget):
         diff_all = np.clip(np.abs(np.sum(n_cam * l_key, axis=1)), 0.0, 1.0)
         shade_f = 0.34 + 0.66 * diff_all
 
-        # Prepare per-face region membership, UV & distortion maps (using self._mesh indices if not LOD)
+        # Prepare per-face region membership, UV & distortion maps (maps LOD faces via _lod_orig_face_ids)
         face_to_region: dict[int, tuple[dict, RegionParameterization, Image.Image | None]] = {}
         distort_map: dict[int, float] = {}
         undecor_set: set[int] = set()
-        if not self._visual_lod_active and self._live_region_overlays:
+        if self._live_region_overlays:
             for ov in self._live_region_overlays:
                 fids = [int(f) for f in (ov.get("face_ids") or [])]
                 if not fids:
@@ -553,8 +945,8 @@ class Viewport3DWidget(QWidget):
                 if param is None:
                     continue
                 pil_im = self._load_pil_cached(ov.get("image") or ov.get("image_path"))
-                for fid in fids:
-                    face_to_region[fid] = (ov, param, pil_im)
+                for fid_orig in fids:
+                    face_to_region[fid_orig] = (ov, param, pil_im)
                 distort_map.update(param.distortion_per_face)
                 undecor_set.update(param.undecoratable_face_ids)
 
@@ -566,27 +958,32 @@ class Viewport3DWidget(QWidget):
 
         pen_wire = QPen(QColor(34, 211, 238, 120), 1)
         pen_solid = QPen(Qt.PenStyle.NoPen)
+        lod_map = self._lod_orig_face_ids
 
         for fid in order.tolist():
             s = float(shade_f[fid])
-            is_hover = fid in self._hover_faces
-            is_sel = fid in self._selected_faces
-            reg_info = face_to_region.get(fid)
-
-            if self._show_distortion and fid in distort_map:
-                d_val = distort_map[fid]
-                if fid in undecor_set:
-                    base_c = np.array([0.92, 0.22, 0.22])
-                else:
-                    base_c = np.array([0.2 + 0.75 * d_val, 0.78 * (1.0 - 0.6 * d_val), 0.35 * (1.0 - d_val)])
-            elif is_hover:
-                base_c = np.array([0.98, 0.80, 0.20])
-            elif is_sel and reg_info is None:
-                base_c = np.array([0.16, 0.78, 0.92])
-            elif reg_info is not None:
-                base_c = np.array([0.52, 0.56, 0.64])
+            if final_face_cols is not None:
+                base_c = final_face_cols[fid]
             else:
-                base_c = np.array([0.45, 0.60, 0.82])
+                orig_fid = int(lod_map[fid]) if lod_map is not None else int(fid)
+                is_hover = orig_fid in self._hover_faces
+                is_sel = orig_fid in self._selected_faces
+                reg_info = face_to_region.get(orig_fid)
+
+                if self._show_distortion and orig_fid in distort_map:
+                    d_val = distort_map[orig_fid]
+                    if orig_fid in undecor_set:
+                        base_c = np.array([0.92, 0.22, 0.22])
+                    else:
+                        base_c = np.array([0.2 + 0.75 * d_val, 0.78 * (1.0 - 0.6 * d_val), 0.35 * (1.0 - d_val)])
+                elif is_hover:
+                    base_c = np.array([0.98, 0.80, 0.20])
+                elif is_sel and reg_info is None:
+                    base_c = np.array([0.16, 0.78, 0.92])
+                elif reg_info is not None:
+                    base_c = np.array([0.52, 0.56, 0.64])
+                else:
+                    base_c = np.array([0.45, 0.60, 0.82])
 
             rgb = np.clip(np.round(base_c * s * 255.0), 0, 255).astype(int)
             painter.setBrush(QBrush(QColor(int(rgb[0]), int(rgb[1]), int(rgb[2]))))
@@ -604,17 +1001,19 @@ class Viewport3DWidget(QWidget):
         painter.end()
 
         # Live per-pixel barycentric UV texture compositing over visible textured region triangles
-        if face_to_region and not self._show_distortion:
+        if final_face_cols is None and face_to_region and not self._show_distortion and self._view_mode in {"live_artwork", "original_solid", "optical_sim"}:
             qimg = pix.toImage().convertToFormat(QImage.Format.Format_RGB888)
             bpl = qimg.bytesPerLine()
             ptr = qimg.bits()
             buf = np.frombuffer(ptr, dtype=np.uint8).reshape((h, bpl))
             img_arr = buf[:, : w * 3].reshape((h, w, 3)).copy()
+            orig_faces_all = np.asarray(self._mesh.faces, dtype=np.int64) if self._mesh is not None else faces_all
 
             # Group visible textured triangles by region identity to vectorize artwork lookup cleanly
-            by_region: dict[int, tuple[dict, RegionParameterization, Image.Image, list[int]]] = {}
+            by_region: dict[int, tuple[dict, RegionParameterization, Image.Image, list[tuple[int, int]]]] = {}
             for fid in order.tolist():
-                reg_info = face_to_region.get(fid)
+                orig_fid = int(lod_map[fid]) if lod_map is not None else int(fid)
+                reg_info = face_to_region.get(orig_fid)
                 if reg_info is None:
                     continue
                 ov, param, pil_im = reg_info
@@ -623,7 +1022,7 @@ class Viewport3DWidget(QWidget):
                 key_r = id(ov)
                 if key_r not in by_region:
                     by_region[key_r] = (ov, param, pil_im, [])
-                by_region[key_r][3].append(fid)
+                by_region[key_r][3].append((fid, orig_fid))
 
             for ov, param, pil_im, fids_r in by_region.values():
                 pix_ys: list[np.ndarray] = []
@@ -632,8 +1031,12 @@ class Viewport3DWidget(QWidget):
                 pix_sh: list[np.ndarray] = []
                 pix_sel: list[np.ndarray] = []
 
-                for fid in fids_r:
-                    v0_i, v1_i, v2_i = int(faces_all[fid, 0]), int(faces_all[fid, 1]), int(faces_all[fid, 2])
+                for fid, orig_fid in fids_r:
+                    v0_i, v1_i, v2_i = (
+                        int(orig_faces_all[orig_fid, 0]),
+                        int(orig_faces_all[orig_fid, 1]),
+                        int(orig_faces_all[orig_fid, 2]),
+                    )
                     uv0 = param.vertex_uv.get(v0_i)
                     uv1 = param.vertex_uv.get(v1_i)
                     uv2 = param.vertex_uv.get(v2_i)
@@ -668,7 +1071,7 @@ class Viewport3DWidget(QWidget):
                     pix_xs.append(bx0 + xx)
                     pix_uv.append(np.column_stack([u_px, v_px]))
                     pix_sh.append(np.full(len(iw0), float(shade_f[fid]), dtype=np.float64))
-                    pix_sel.append(np.full(len(iw0), fid in self._selected_faces, dtype=bool))
+                    pix_sel.append(np.full(len(iw0), orig_fid in self._selected_faces, dtype=bool))
 
                 if not pix_uv:
                     continue
@@ -678,16 +1081,19 @@ class Viewport3DWidget(QWidget):
                 sh_all = np.concatenate(pix_sh)
                 sel_all = np.concatenate(pix_sel)
 
-                off = ov.get("image_offset_xy") or [0.0, 0.0]
-                crop = ov.get("image_crop_uv") or [0.0, 0.0, 1.0, 1.0]
+                off = ov.get("image_offset_xy") if ov.get("image_offset_xy") is not None else (ov.get("offset_xy") or [0.0, 0.0])
+                crop = ov.get("image_crop_uv") if ov.get("image_crop_uv") is not None else (ov.get("crop_uv") or [0.0, 0.0, 1.0, 1.0])
+                sc = float(ov.get("image_scale") if ov.get("image_scale") is not None else ov.get("scale", 1.0))
+                rot = float(ov.get("image_rotation_deg") if ov.get("image_rotation_deg") is not None else ov.get("rotation_deg", 0.0))
+                fmode = str(ov.get("image_fit_mode") or ov.get("fit_mode") or "contain")
                 tex_rgb, in_art = sample_artwork_for_uv(
                     pil_im,
                     uv_all,
                     region_aspect=param.span_u_mm / max(param.span_v_mm, 1e-4),
                     offset_xy=(float(off[0]), float(off[1])),
-                    scale=float(ov.get("image_scale", 1.0)),
-                    rotation_deg=float(ov.get("image_rotation_deg", 0.0)),
-                    fit_mode=str(ov.get("image_fit_mode", "contain")),
+                    scale=sc,
+                    rotation_deg=rot,
+                    fit_mode=fmode,
                     crop_uv=(float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3])),
                     background_rgb=(0.18, 0.22, 0.28),
                 )
@@ -703,9 +1109,62 @@ class Viewport3DWidget(QWidget):
 
         return pix
 
+    def _hud_mode_label(self) -> str:
+        labels = {
+            "original_solid": "VISTA SOLIDA CAD",
+            "live_artwork": "ANTEPRIMA GRAFICA LIVE",
+            "optical_sim": "SIMULAZIONE OTTICA",
+            "final_materials": "MATERIALI FINALI (Solidi)",
+        }
+        base = labels.get(self._view_mode, "VISTA 3D")
+        backend = (
+            f"GPU: {self.gpu_renderer_name() or 'OpenGL 3.3'}"
+            if self.is_gpu_rendering_active()
+            else ("CPU LOD" if self._visual_lod_active else "CPU Fallback")
+        )
+        wire_tag = " [WIRE]" if self._wireframe else ""
+        layer_tag = f" [Layer: {self._active_layer_filter}]" if self._active_layer_filter != "Tutti" else ""
+        sel_tag = f" | Facce sel: {len(self._selected_faces):,}" if self._selected_faces else ""
+        return f"[{backend} | {base}]{wire_tag}{layer_tag} {self._info_text}{sel_tag}"
+
     def _render(self) -> None:
-        w = max(self._canvas.width(), 440)
-        h = max(self._canvas.height(), 380)
+        w = max(self._canvas_host.width(), 440)
+        h = max(self._canvas_host.height(), 380)
+        self._lbl_hud.setText(self._hud_mode_label())
+
+        use_gpu_view = bool(
+            self._gl_canvas is not None
+            and not self._gl_canvas.gl_error_reason
+            and not self._show_uv_mode
+            and not self._show_distortion
+            and len(self._lasso_points_px) < 2
+            and (self._mesh is not None or bool(self._final_meshes))
+        )
+        if use_gpu_view and self._gl_canvas is not None:
+            self._canvas_stack.setCurrentWidget(self._gl_canvas)
+            self._canvas = self._gl_canvas
+            self._gl_canvas.set_camera(
+                center=self._center,
+                radius=self._radius_mm,
+                yaw_deg=self._yaw_deg,
+                pitch_deg=self._pitch_deg,
+                zoom=self._zoom,
+                pan_x=self._pan_x,
+                pan_y=self._pan_y,
+            )
+            self._gl_canvas.set_wireframe(self._wireframe)
+            self._gl_canvas.set_z_clip_fraction(self._clip_fraction)
+            self._gl_canvas.set_single_layer_filter(self._active_layer_filter)
+            self._gl_canvas.set_view_mode(self._view_mode)
+            self._gl_canvas.set_highlight_faces(
+                sorted(self._selected_faces),
+                hover_face_ids=sorted(self._hover_faces),
+            )
+            self._gl_canvas.update()
+            return
+
+        self._canvas_stack.setCurrentWidget(self._cpu_canvas)
+        self._canvas = self._cpu_canvas
         arr = np.zeros((h, w, 3), dtype=np.uint8)
         arr[..., 0], arr[..., 1], arr[..., 2] = 20, 23, 31
 
@@ -763,14 +1222,38 @@ class Viewport3DWidget(QWidget):
             return
 
         # Use solid triangle renderer when displaying CAD mesh / live textures / selection tools
-        use_solid_mesh = (
-            self._render_mesh is not None
-            and len(self._render_mesh.faces) > 0
-            and not self._is_post_clamp_mode
+        render_final_cpu = (
+            self._cpu_final_mesh is not None
+            and len(self._cpu_final_mesh.faces) > 0
+            and self._view_mode in {"final_materials", "optical_sim"}
             and self._active_layer_filter == "Tutti"
         )
+        use_solid_mesh = (
+            render_final_cpu
+            or (
+                self._render_mesh is not None
+                and len(self._render_mesh.faces) > 0
+                and not self._is_post_clamp_mode
+                and self._active_layer_filter == "Tutti"
+            )
+        )
         if use_solid_mesh:
-            pix = self._render_solid_mesh(w, h) or QPixmap(w, h)
+            pix = self._render_solid_mesh(w, h, render_final_solids=render_final_cpu) or QPixmap(w, h)
+        elif self._active_layer_filter in self._final_meshes:
+            m_layer = self._final_meshes[self._active_layer_filter]
+            rgb_l = self._final_filament_colors.get(self._active_layer_filter, (0.72, 0.78, 0.88))
+            old_mesh, old_cols = self._cpu_final_mesh, self._cpu_final_colors
+            if len(m_layer.faces) > 18000:
+                step_l = max(1, len(m_layer.faces) // 16000)
+                kf = np.arange(0, len(m_layer.faces), step_l, dtype=np.int64)
+                sf = m_layer.faces[kf]
+                uv, inv = np.unique(sf.reshape(-1), return_inverse=True)
+                self._cpu_final_mesh = trimesh.Trimesh(vertices=m_layer.vertices[uv], faces=inv.reshape(-1, 3), process=False)
+            else:
+                self._cpu_final_mesh = m_layer
+            self._cpu_final_colors = np.tile(np.asarray(rgb_l, dtype=np.float64), (len(self._cpu_final_mesh.faces), 1))
+            pix = self._render_solid_mesh(w, h, render_final_solids=True) or QPixmap(w, h)
+            self._cpu_final_mesh, self._cpu_final_colors = old_mesh, old_cols
         else:
             pts, cols, nrms = self._active_cloud()
             if pts is not None and len(pts) > 0 and cols is not None and nrms is not None:
@@ -839,18 +1322,10 @@ class Viewport3DWidget(QWidget):
             poly_l = QPolygonF([QPointF(px, py) for px, py in self._lasso_points_px])
             painter.drawPolyline(poly_l)
 
-        mode_label = (
-            "[SIMULAZIONE OTTICA POST-CLAMP (da solidi finali)]"
-            if self._is_post_clamp_mode
-            else ("[ANTEPRIMA VISUALE LIVE — non simulazione ottica]" if self._live_region_overlays else "[VISTA SOLIDA CAD]")
-        )
-        wire_tag = " [WIRE]" if self._wireframe else ""
-        layer_tag = f" [Layer: {self._active_layer_filter}]" if self._active_layer_filter != "Tutti" else ""
-        sel_tag = f" | Facce sel: {len(self._selected_faces)}" if self._selected_faces else ""
         painter.setPen(QColor(226, 232, 240))
-        painter.drawText(14, 22, f"{mode_label} {self._info_text}{wire_tag}{layer_tag}{sel_tag}")
+        painter.drawText(14, 22, f"{self._hud_mode_label()}")
         painter.end()
-        self._canvas.setPixmap(pix)
+        self._cpu_canvas.setPixmap(pix)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -867,8 +1342,30 @@ class Viewport3DWidget(QWidget):
                 self.file_dropped.emit(lp)
 
     def _canvas_xy(self, event: QMouseEvent) -> tuple[float, float]:
-        pt = self._canvas.mapFrom(self, event.position().toPoint())
+        pt = self._canvas_host.mapFrom(self, event.position().toPoint())
         return float(pt.x()), float(pt.y())
+
+    def _pick_face_fast(self, px: float, py: float) -> int | None:
+        if self._mesh is None:
+            return None
+        if (
+            self._gl_canvas is not None
+            and not self._gl_canvas.gl_error_reason
+            and not self._show_uv_mode
+        ):
+            try:
+                fid = self._gl_canvas.pick_face_at_pixel(int(round(px)), int(round(py)))
+                if fid is not None and 0 <= int(fid) < len(self._mesh.faces):
+                    return int(fid)
+            except Exception:
+                pass
+        orig_w, dir_w = self.pixel_to_world_ray(px, py)
+        fid, _ = pick_visible_face(self._mesh, orig_w, dir_w)
+        return int(fid) if fid is not None else None
+
+    def release_gpu_resources(self) -> None:
+        if self._gl_canvas is not None:
+            self._gl_canvas.release_gpu_resources()
 
     def _apply_brush_at(self, px: float, py: float, *, mode: str) -> None:
         if self._mesh is None:
@@ -890,8 +1387,7 @@ class Viewport3DWidget(QWidget):
     def _apply_click_pick(self, px: float, py: float, *, modifiers: Qt.KeyboardModifier) -> None:
         if self._mesh is None:
             return
-        orig_w, dir_w = self.pixel_to_world_ray(px, py)
-        fid, _ = pick_visible_face(self._mesh, orig_w, dir_w)
+        fid = self._pick_face_fast(px, py)
         if fid is None:
             return
         if self._tool_mode == "triangle":
@@ -964,8 +1460,8 @@ class Viewport3DWidget(QWidget):
             self._render()
 
         if len(self._lasso_points_px) >= 3 and self._mesh is not None and self._tool_mode in {"lasso_add", "lasso_remove"}:
-            w = max(self._canvas.width(), 440)
-            h = max(self._canvas.height(), 380)
+            w = max(self._canvas_host.width(), 440)
+            h = max(self._canvas_host.height(), 380)
             R, cam_d, _, _ = self._camera_params(w, h)
             cam_origin = self._center + (np.array([0.0, 0.0, cam_d], dtype=np.float64) @ R)
             op = "remove" if self._tool_mode == "lasso_remove" else "add"
@@ -1000,14 +1496,14 @@ class Viewport3DWidget(QWidget):
             and self._mesh is not None
             and self._tool_mode in {"patch", "triangle", "body"}
             and not self._is_post_clamp_mode
-            and len(self._mesh.faces) <= 12000
+            and (len(self._mesh.faces) <= 20000 or self.is_gpu_rendering_active())
         ):
             px, py = self._canvas_xy(event)
-            orig_w, dir_w = self.pixel_to_world_ray(px, py)
-            fid, _ = pick_visible_face(self._mesh, orig_w, dir_w)
+            fid = self._pick_face_fast(px, py)
             new_hover: set[int] = set()
             if fid is not None:
-                if self._tool_mode == "triangle":
+                if len(self._mesh.faces) > 20000 or self._tool_mode == "triangle":
+                    # Single hovered face highlight on dense meshes keeps mouse tracking 60 FPS
                     new_hover = {int(fid)}
                 elif self._tool_mode == "body":
                     new_hover = set(select_connected_body(self._mesh, int(fid)))

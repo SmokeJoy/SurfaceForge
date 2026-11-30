@@ -148,11 +148,13 @@ def match_image_to_gamut(
     gamut: MultiFilamentGamut,
     top_k_ciede2000: int = 8,
     selective_dither_de_threshold: float = 0.0,
+    compute_backend: str = "cpu",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Match an (H, W, 3) sRGB image to the optical LUT using CIELAB k-NN + CIEDE2000 refinement.
 
-    If ``selective_dither_de_threshold > 0``, applies ordered Bayer 4x4 micro-dithering
-    between the 1st and 2nd best states ONLY where Delta E2000 exceeds the threshold.
+    When ``compute_backend`` is ``"gpu_auto"`` or ``"gpu"``, accelerates the CIELAB top-K candidate
+    search via OpenGL 4.3 Compute on supported GPUs with automatic chunked CPU fallback and identical
+    exact CIEDE2000 refinement.
     Returns ``(state_indices (H, W), simulated_srgb (H, W, 3))``.
     """
     h, w, _ = target_srgb.shape
@@ -160,21 +162,36 @@ def match_image_to_gamut(
     t_lab = linear_rgb_to_lab(t_lin).reshape(-1, 3)
 
     k = min(top_k_ciede2000, len(gamut.lab))
-    _, cand_idx = gamut.tree.query(t_lab, k=k, workers=-1)
-    if k == 1:
-        cand_idx = cand_idx[:, None]
+    req_b = str(compute_backend or "cpu").strip().lower()
+    if req_b in {"gpu_auto", "gpu", "gpu_opengl_compute"}:
+        from engine.compute.gpu_backend import gpu_match_lab_to_gamut
 
-    # Refine with exact CIEDE2000 across top-K candidates
-    cand_lab = gamut.lab[cand_idx]  # (N, K, 3)
-    de00 = delta_e_2000(t_lab[:, None, :], cand_lab)  # (N, K)
-    order = np.argsort(de00, axis=1)
-    best_pos = order[:, 0]
-    best_state = cand_idx[np.arange(len(t_lab)), best_pos]
-    best_de = de00[np.arange(len(t_lab)), best_pos]
+        cand_idx, _, _ = gpu_match_lab_to_gamut(t_lab, gamut.lab, top_k=k, prefer_gpu=True)
+    else:
+        _, cand_idx = gamut.tree.query(t_lab, k=k, workers=-1)
+        if k == 1:
+            cand_idx = cand_idx[:, None]
 
-    if selective_dither_de_threshold > 0.0 and k >= 2:
-        second_pos = order[:, 1]
-        second_state = cand_idx[np.arange(len(t_lab)), second_pos]
+    # Refine with exact CIEDE2000 across top-K candidates in bounded chunks to avoid large RAM spikes
+    n_px = len(t_lab)
+    chunk_px = 65536
+    best_state = np.empty(n_px, dtype=np.int64)
+    best_de = np.empty(n_px, dtype=np.float64)
+    second_state = np.empty(n_px, dtype=np.int64) if (selective_dither_de_threshold > 0.0 and k >= 2) else None
+    for s0 in range(0, n_px, chunk_px):
+        s1 = min(n_px, s0 + chunk_px)
+        c_chunk = cand_idx[s0:s1]
+        cand_lab = gamut.lab[c_chunk]  # (C, K, 3)
+        de00 = delta_e_2000(t_lab[s0:s1, None, :], cand_lab)  # (C, K)
+        order = np.argsort(de00, axis=1)
+        rows = np.arange(s1 - s0)
+        best_pos = order[:, 0]
+        best_state[s0:s1] = c_chunk[rows, best_pos]
+        best_de[s0:s1] = de00[rows, best_pos]
+        if second_state is not None:
+            second_state[s0:s1] = c_chunk[rows, order[:, 1]]
+
+    if second_state is not None:
         # Compute projection blend weight alpha along Lab segment [best, second]
         lab_a = gamut.lab[best_state]
         lab_b = gamut.lab[second_state]
@@ -346,6 +363,7 @@ def match_image_adaptive_swap_budget(
     bg_max_top_layers: int = 3,
     bg_swap_budget_penalty: float = 2.2,
     max_bg_active_states: int = 24,
+    compute_backend: str = "cpu",
 ) -> tuple[np.ndarray, np.ndarray, dict[str, object]]:
     """Adaptive hybrid color matcher (Strategy D): protects facial/subject ROI at full precision
     while aggressively pruning rare optical states outside the ROI to reduce filament swaps.
@@ -364,6 +382,7 @@ def match_image_adaptive_swap_budget(
         gamut,
         top_k_ciede2000=top_k_ciede2000,
         selective_dither_de_threshold=roi_dither_de_threshold,
+        compute_backend=compute_backend,
     )
     if np.all(roi):
         return full_state, full_sim, {"roi_fraction": 1.0, "unique_states_total": int(len(np.unique(full_state))), "unique_states_bg": 0}

@@ -7,10 +7,13 @@ from dataclasses import dataclass
 import hashlib
 import math
 from typing import Callable
+import weakref
 
 import numpy as np
 from PIL import Image
 import trimesh
+
+from engine.geometry.raycast_accel import SharedMeshRaycaster
 
 
 @dataclass
@@ -81,12 +84,92 @@ def validate_selection_for_mesh(
     return True, "Selezione valida sulla mesh corrente.", valid
 
 
+class MeshSelectionIndex:
+    """Compact CSR face adjacency + shared BVH raycaster for dense 1M+ triangle meshes."""
+
+    def __init__(self, mesh: trimesh.Trimesh) -> None:
+        self.mesh = mesh
+        self.n_faces = int(len(mesh.faces))
+        self.raycaster = SharedMeshRaycaster(mesh, default_chunk_size=1024)
+        self._indptr: np.ndarray | None = None
+        self._indices: np.ndarray | None = None
+
+    def ensure_csr(self) -> tuple[np.ndarray, np.ndarray]:
+        if self._indptr is not None and self._indices is not None:
+            return self._indptr, self._indices
+        if self.n_faces == 0:
+            self._indptr = np.zeros(1, dtype=np.int32)
+            self._indices = np.zeros(0, dtype=np.int32)
+            return self._indptr, self._indices
+
+        pairs = np.asarray(self.mesh.face_adjacency, dtype=np.int32)
+        if len(pairs) == 0:
+            self._indptr = np.zeros(self.n_faces + 1, dtype=np.int32)
+            self._indices = np.zeros(0, dtype=np.int32)
+            return self._indptr, self._indices
+
+        deg = np.bincount(pairs.ravel(), minlength=self.n_faces).astype(np.int32)
+        indptr = np.empty(self.n_faces + 1, dtype=np.int32)
+        indptr[0] = 0
+        np.cumsum(deg, out=indptr[1:])
+        src = np.concatenate([pairs[:, 0], pairs[:, 1]])
+        dst = np.concatenate([pairs[:, 1], pairs[:, 0]])
+        order = np.argsort(src, kind="mergesort")
+        indices = np.ascontiguousarray(dst[order], dtype=np.int32)
+        # Drop duplicate trimesh adjacency cache once compact CSR is built
+        self.mesh._cache.delete("face_adjacency")
+        self.mesh._cache.delete("face_adjacency_edges")
+        self._indptr = indptr
+        self._indices = indices
+        return indptr, indices
+
+
+_SELECTION_INDEX_CACHE: weakref.WeakKeyDictionary[trimesh.Trimesh, MeshSelectionIndex] = weakref.WeakKeyDictionary()
+
+
+def get_mesh_selection_index(mesh: trimesh.Trimesh) -> MeshSelectionIndex:
+    """Return cached MeshSelectionIndex (CSR adjacency + shared BVH) for mesh."""
+    idx = _SELECTION_INDEX_CACHE.get(mesh)
+    if idx is None or idx.n_faces != len(mesh.faces):
+        idx = MeshSelectionIndex(mesh)
+        try:
+            _SELECTION_INDEX_CACHE[mesh] = idx
+        except TypeError:
+            pass
+    return idx
+
+
+def encode_face_ids_rle(face_ids: list[int] | np.ndarray) -> list[list[int]]:
+    """Compress sorted unique triangle IDs into [[start, length], ...] RLE spans for lightweight project/undo I/O."""
+    if len(face_ids) == 0:
+        return []
+    arr = np.unique(np.asarray(face_ids, dtype=np.int64))
+    if len(arr) == 0:
+        return []
+    diffs = np.diff(arr)
+    breaks = np.where(diffs != 1)[0]
+    starts = np.concatenate([[0], breaks + 1])
+    ends = np.concatenate([breaks, [len(arr) - 1]])
+    return [[int(arr[s]), int(arr[e] - arr[s] + 1)] for s, e in zip(starts, ends)]
+
+
+def decode_face_ids_rle(runs: list[list[int]] | list[tuple[int, int]]) -> list[int]:
+    """Expand [[start, length], ...] RLE spans back to sorted face ID list."""
+    if not runs:
+        return []
+    parts = [np.arange(int(s), int(s) + int(ln), dtype=np.int64) for s, ln in runs if int(ln) > 0]
+    if not parts:
+        return []
+    return np.concatenate(parts).tolist()
+
+
 def pick_visible_face(
     mesh: trimesh.Trimesh,
     ray_origin: np.ndarray,
     ray_dir: np.ndarray,
     *,
     facing_cos_tol: float = 1e-6,
+    raycaster: SharedMeshRaycaster | None = None,
 ) -> tuple[int | None, np.ndarray | None]:
     """Raycast against solid triangles and return the closest visible front-facing (face_id, hit_point)."""
     if len(mesh.faces) == 0:
@@ -98,7 +181,8 @@ def pick_visible_face(
         return None, None
     d = (d / dn).reshape(1, 3)
 
-    locs, _, tri_ids = mesh.ray.intersects_location(orig, d, multiple_hits=True)
+    rc = raycaster or get_mesh_selection_index(mesh).raycaster
+    locs, _, tri_ids = rc.intersects_location_chunked(orig, d, multiple_hits=True)
     if len(tri_ids) == 0:
         return None, None
 
@@ -121,24 +205,15 @@ def pick_visible_face(
     return closest_tid, closest_pt
 
 
-def _build_face_adjacency_map(mesh: trimesh.Trimesh) -> dict[int, list[int]]:
-    adj: dict[int, list[int]] = {i: [] for i in range(len(mesh.faces))}
-    pairs = np.asarray(mesh.face_adjacency, dtype=np.int64)
-    for a, b in pairs:
-        ia, ib = int(a), int(b)
-        adj[ia].append(ib)
-        adj[ib].append(ia)
-    return adj
-
-
 def grow_contiguous_patch(
     mesh: trimesh.Trimesh,
     seed_face_id: int,
     *,
     angle_threshold_deg: float = 35.0,
     max_seed_normal_angle_deg: float = 85.0,
+    selection_index: MeshSelectionIndex | None = None,
 ) -> list[int]:
-    """Expand contiguous surface patch by topology & normal dihedral continuity without wrapping to rear."""
+    """Expand contiguous surface patch via compact CSR topology & dihedral continuity without wrapping to rear."""
     n_faces = int(len(mesh.faces))
     if not (0 <= seed_face_id < n_faces):
         return []
@@ -147,37 +222,54 @@ def grow_contiguous_patch(
     cos_step = float(math.cos(math.radians(max(0.5, min(179.0, angle_threshold_deg)))))
     cos_seed = float(math.cos(math.radians(max(1.0, min(179.0, max_seed_normal_angle_deg)))))
 
-    adj = _build_face_adjacency_map(mesh)
-    visited = {int(seed_face_id)}
+    idx = selection_index or get_mesh_selection_index(mesh)
+    indptr, indices = idx.ensure_csr()
+    visited = np.zeros(n_faces, dtype=bool)
+    visited[int(seed_face_id)] = True
     q: deque[int] = deque([int(seed_face_id)])
+    out: list[int] = [int(seed_face_id)]
     while q:
         cur = q.popleft()
         cur_n = normals[cur]
-        for nb in adj.get(cur, ()):
-            if nb in visited:
+        s0, s1 = int(indptr[cur]), int(indptr[cur + 1])
+        for nb in indices[s0:s1].tolist():
+            if visited[nb]:
                 continue
             nb_n = normals[nb]
             if float(np.dot(cur_n, nb_n)) >= cos_step and float(np.dot(seed_n, nb_n)) >= cos_seed:
-                visited.add(nb)
+                visited[nb] = True
                 q.append(nb)
-    return sorted(visited)
+                out.append(nb)
+    out.sort()
+    return out
 
 
-def select_connected_body(mesh: trimesh.Trimesh, seed_face_id: int) -> list[int]:
-    """Select all triangles topologically connected to seed_face_id (whole shell/body)."""
+def select_connected_body(
+    mesh: trimesh.Trimesh,
+    seed_face_id: int,
+    *,
+    selection_index: MeshSelectionIndex | None = None,
+) -> list[int]:
+    """Select all triangles topologically connected to seed_face_id using compact CSR BFS."""
     n_faces = int(len(mesh.faces))
     if not (0 <= seed_face_id < n_faces):
         return []
-    adj = _build_face_adjacency_map(mesh)
-    visited = {int(seed_face_id)}
+    idx = selection_index or get_mesh_selection_index(mesh)
+    indptr, indices = idx.ensure_csr()
+    visited = np.zeros(n_faces, dtype=bool)
+    visited[int(seed_face_id)] = True
     q: deque[int] = deque([int(seed_face_id)])
+    out: list[int] = [int(seed_face_id)]
     while q:
         cur = q.popleft()
-        for nb in adj.get(cur, ()):
-            if nb not in visited:
-                visited.add(nb)
+        s0, s1 = int(indptr[cur]), int(indptr[cur + 1])
+        for nb in indices[s0:s1].tolist():
+            if not visited[nb]:
+                visited[nb] = True
                 q.append(nb)
-    return sorted(visited)
+                out.append(nb)
+    out.sort()
+    return out
 
 
 def select_faces_by_axis(mesh: trimesh.Trimesh, axis_mode: str, min_normal_cos: float = 0.25) -> list[int]:
@@ -194,15 +286,17 @@ def select_faces_by_axis(mesh: trimesh.Trimesh, axis_mode: str, min_normal_cos: 
     if ax is None or len(mesh.faces) == 0:
         return []
     dots = np.asarray(mesh.face_normals, dtype=np.float64) @ ax
-    return [int(i) for i in np.where(dots >= float(min_normal_cos))[0]]
+    return np.where(dots >= float(min_normal_cos))[0].astype(np.int64).tolist()
 
 
 def _are_faces_visible_from_origin(
     mesh: trimesh.Trimesh,
     candidate_face_ids: np.ndarray,
     cam_origin: np.ndarray,
+    *,
+    raycaster: SharedMeshRaycaster | None = None,
 ) -> np.ndarray:
-    """Confirm each candidate triangle's centroid is directly visible from cam_origin without occlusion."""
+    """Confirm each candidate triangle's centroid is directly visible from cam_origin in bounded chunks."""
     if len(candidate_face_ids) == 0:
         return np.zeros(0, dtype=bool)
     centroids = np.asarray(mesh.triangles_center[candidate_face_ids], dtype=np.float64)
@@ -214,17 +308,15 @@ def _are_faces_visible_from_origin(
     dirs[valid_d] = vecs[valid_d] / dists[valid_d, None]
 
     origins = np.broadcast_to(cam, dirs.shape)
-    locs, rids, tri_ids = mesh.ray.intersects_location(origins, dirs, multiple_hits=False)
+    rc = raycaster or get_mesh_selection_index(mesh).raycaster
+    locs, rids, tri_ids = rc.intersects_location_chunked(origins, dirs, multiple_hits=False, chunk_size=2048)
     visible = np.zeros(len(candidate_face_ids), dtype=bool)
-    for loc, rid, tid in zip(locs, rids, tri_ids):
-        r_idx = int(rid)
-        if int(tid) == int(candidate_face_ids[r_idx]):
-            visible[r_idx] = True
-        else:
-            # Allow tiny coplanar/vertex tie if distance matches hit within tolerance
-            hit_d = float(np.linalg.norm(loc - cam[0]))
-            if abs(hit_d - float(dists[r_idx])) <= 1e-2:
-                visible[r_idx] = True
+    if len(rids) == 0:
+        return visible
+    direct_hit = tri_ids == candidate_face_ids[rids]
+    visible[rids[direct_hit]] = True
+    tie_mask = (~direct_hit) & (np.abs(np.linalg.norm(locs - cam[0], axis=1) - dists[rids]) <= 1e-2)
+    visible[rids[tie_mask]] = True
     return visible
 
 

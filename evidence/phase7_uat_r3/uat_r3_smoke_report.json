@@ -1,0 +1,94 @@
+{
+  "studio_version": "0.2 Beta Candidate",
+  "core_version": "0.7.1b1",
+  "is_frozen": true,
+  "gpu_rendering_active": true,
+  "gpu_renderer_name": "NVIDIA GeForce RTX 4060/PCIe/SSE2",
+  "picked_faces_via_real_click": 782,
+  "splitter_narrow_width_px": 270,
+  "splitter_wide_width_px": 520,
+  "final_view_mode": "final_materials",
+  "final_solid_mesh_parts": 7,
+  "compute_backend_used": "gpu_opengl_compute",
+  "coverage_audit": {
+    "low_coverage_warning": false,
+    "paint_cells_count": 1247,
+    "painted_coverage_pct": 100.0,
+    "unpaintable_cells": 0
+  },
+  "stage_profile": {
+    "cpu_threads_logical": 12,
+    "gpu_name": "NVIDIA GeForce RTX 4060",
+    "min_sys_avail_gb": 4.14,
+    "peak_process_private_mb": 1166.14,
+    "peak_process_ws_mb": 443.98,
+    "peak_vram_used_mb": 4749.0,
+    "stages": [
+      {
+        "backend": "cpu",
+        "dt_s": 0.0029,
+        "notes": "",
+        "peak_working_set_mb": 379.45,
+        "private_mb": 1138.41,
+        "stage": "load_prep",
+        "sys_avail_gb": 4.2,
+        "vram_total_mb": 8188.0,
+        "vram_used_mb": 4749.0,
+        "working_set_mb": 335.94
+      },
+      {
+        "backend": "cpu",
+        "dt_s": 0.0007,
+        "notes": "",
+        "peak_working_set_mb": 379.45,
+        "private_mb": 1138.41,
+        "stage": "manifold_build",
+        "sys_avail_gb": 4.2,
+        "vram_total_mb": 8188.0,
+        "vram_used_mb": 4749.0,
+        "working_set_mb": 335.02
+      },
+      {
+        "backend": "gpu_opengl_compute",
+        "dt_s": 1.6501,
+        "notes": "",
+        "peak_working_set_mb": 443.98,
+        "private_mb": 1166.14,
+        "stage": "region_Regione_1",
+        "sys_avail_gb": 4.17,
+        "vram_total_mb": 8188.0,
+        "vram_used_mb": 4738.0,
+        "working_set_mb": 366.21
+      },
+      {
+        "backend": "cpu",
+        "dt_s": 0.8186,
+        "notes": "",
+        "peak_working_set_mb": 443.98,
+        "private_mb": 1121.9,
+        "stage": "export_3mf",
+        "sys_avail_gb": 4.15,
+        "vram_total_mb": 8188.0,
+        "vram_used_mb": 4738.0,
+        "working_set_mb": 374.06
+      }
+    ],
+    "sys_total_gb": 31.29,
+    "total_elapsed_s": 3.1,
+    "vram_total_mb": 8188.0
+  },
+  "metrics_simulated": {
+    "mean_delta_e_2000": 13.4856,
+    "p95_delta_e_2000": 41.2939,
+    "ssim": 0.5764
+  },
+  "exported_3mf_names": [
+    "studio_integral_design.3mf"
+  ],
+  "screenshots": [
+    "01_initial_selection_live.png",
+    "02_resized_fullscreen.png",
+    "03_final_solid_materials.png",
+    "04_comparison_tab.png"
+  ]
+}

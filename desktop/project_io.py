@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from engine.geometry.surface_selection import decode_face_ids_rle, encode_face_ids_rle
+
 
 @dataclass
 class FilamentSlotConfig:
@@ -71,6 +73,12 @@ class StudioProject:
     ram_budget_mb: int = 2048
     decor_regions: list[DecorRegionProjectConfig] = field(default_factory=list)
     region_overlap_policy: str = "reject"  # "reject" | "priority"
+    selection_workflow_mode: str = "selected_surfaces"  # "selected_surfaces" | "legacy_axis"
+    compute_backend: str = "gpu_auto"  # "gpu_auto" | "cpu_only"
+    ram_preview_budget_gb: float = 8.0
+    ram_final_budget_gb: float = 16.0
+    ram_min_free_gb: float = 6.0
+    vram_budget_gb: float = 6.0
     roi_regions: list[dict[str, Any]] = field(default_factory=list)
     roi_coord_space: str = "image"  # "image" | "uv_grid"
     smart_hybrid_profile: str = "SMART_QUALITY"
@@ -109,12 +117,23 @@ class StudioProject:
             quality_preset="BALANCED",
             use_nondestructive_engine=True,
             min_structural_wall_mm=1.60,
+            selection_workflow_mode="legacy_axis",
             filaments=fils,
             notes="Demo SurfaceForge Studio v0.2 Beta Candidate. Motore booleano non-distruttivo attivo; parametri filamenti simulated fino a misura reale Coupon V1/V2.",
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        compact_regions: list[dict[str, Any]] = []
+        for r in data.get("decor_regions", []) or []:
+            rc = dict(r)
+            fids = [int(f) for f in (rc.get("face_ids") or [])]
+            rc["face_ids_rle"] = encode_face_ids_rle(fids)
+            if len(fids) > 5000:
+                rc["face_ids"] = []
+            compact_regions.append(rc)
+        data["decor_regions"] = compact_regions
+        return data
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "StudioProject":
@@ -125,10 +144,13 @@ class StudioProject:
             for f in data.pop("filaments", [])
         ]
         valid_r = DecorRegionProjectConfig.__dataclass_fields__
-        regs = [
-            DecorRegionProjectConfig(**{k: v for k, v in r.items() if k in valid_r})
-            for r in data.pop("decor_regions", [])
-        ]
+        regs = []
+        for r in data.pop("decor_regions", []):
+            rc = dict(r)
+            rle = rc.get("face_ids_rle")
+            if not rc.get("face_ids") and rle:
+                rc["face_ids"] = decode_face_ids_rle(rle)
+            regs.append(DecorRegionProjectConfig(**{k: v for k, v in rc.items() if k in valid_r}))
         return cls(filaments=fils, decor_regions=regs, **{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
 
     def save(self, path: str | Path) -> Path:

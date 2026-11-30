@@ -13,6 +13,7 @@ from collections import defaultdict
 import numpy as np
 import trimesh
 
+from engine.geometry.raycast_accel import SharedMeshRaycaster
 from engine.optics.beer_lambert import (
     Filament,
     linear_rgb_to_lab,
@@ -73,11 +74,14 @@ def _extract_material_segments_along_rays(
     origins: np.ndarray,
     dirs: np.ndarray,
     mode: str,
+    *,
+    raycaster: SharedMeshRaycaster | None = None,
 ) -> dict[int, list[tuple[float, float]]]:
-    """Ray-cast a watertight solid and extract outside->inside depth segments [(d_enter, d_exit), ...]."""
+    """Ray-cast a watertight solid in bounded chunks and extract outside->inside depth segments."""
     if len(mesh.faces) == 0:
         return {}
-    locs, rids, tri_ids = mesh.ray.intersects_location(origins, dirs, multiple_hits=True)
+    rc = raycaster or SharedMeshRaycaster(mesh, default_chunk_size=1024)
+    locs, rids, tri_ids = rc.intersects_location_chunked(origins, dirs, multiple_hits=True, chunk_size=1024)
     buckets: dict[int, list[tuple[float, float, float]]] = defaultdict(list)
     for loc, rid, tid in zip(locs, rids, tri_ids):
         if mode == "cylindrical_radial":

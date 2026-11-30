@@ -19,8 +19,8 @@ ROOT = get_bundle_root()
 if not is_frozen() and str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from PySide6.QtCore import QEventLoop, QTimer
-from PySide6.QtGui import QIcon
+from PySide6.QtCore import QEventLoop, QPoint, QTimer
+from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication
 from desktop import STUDIO_VERSION, __version__
 from desktop.logging_utils import setup_studio_logging
@@ -32,6 +32,30 @@ def _pump_qt(app: QApplication, ticks: int = 8) -> None:
     for _ in range(ticks):
         app.processEvents()
         time.sleep(0.02)
+
+
+def _grab_window_with_gl(win: MainWindow) -> QPixmap:
+    """Grab MainWindow pixmap and composite active OpenGL 3D framebuffer on Windows."""
+    from PySide6.QtCore import Qt
+
+    pix = win.grab()
+    glc = getattr(win.viewport3d, "_gl_canvas", None)
+    if glc is not None and glc.isVisible() and glc.is_gl_ready():
+        try:
+            fb_img = glc.grabFramebuffer()
+            if not fb_img.isNull():
+                fb_pix = QPixmap.fromImage(fb_img).scaled(
+                    glc.size(),
+                    Qt.AspectRatioMode.IgnoreAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                offset = glc.mapTo(win, QPoint(0, 0))
+                painter = QPainter(pix)
+                painter.drawPixmap(offset, fb_pix)
+                painter.end()
+        except Exception:
+            pass
+    return pix
 
 
 def _wait_worker(app: QApplication, worker, timeout_ms: int = 180000) -> tuple[str, object]:
@@ -209,7 +233,7 @@ def _run_universal_smoke(app: QApplication, win: MainWindow, smoke_dir: Path, lo
     win.right_tabs.setCurrentIndex(0)
     win._handle_dropped_file(str(ob_stl))
     win.viewport3d.set_angles(-26.0, 22.0)
-    win.viewport3d.set_tool_mode("patch_curve")
+    win.viewport3d.set_tool_mode("patch")
     _pump_qt(app, 10)
 
     assert win._loaded_mesh is not None
@@ -345,12 +369,158 @@ def _run_universal_smoke(app: QApplication, win: MainWindow, smoke_dir: Path, lo
     return 0
 
 
+def _run_uat_r3_smoke(app: QApplication, win: MainWindow, smoke_dir: Path, logger) -> int:
+    """Native Windows/GPU smoke verification of P7-UAT-R3 UX, mouse pick, GPU view, splitter & solid output."""
+    from PIL import Image, ImageDraw
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    import numpy as np
+    from engine.geometry.universal_fixtures import make_oblique_curved_multiface_fixture
+
+    smoke_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["SURFACEFORGE_USER_DATA_DIR"] = str(smoke_dir)
+    assets_dir = smoke_dir / "_assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+
+    # Clear legacy/demo regions to test clean selected_surfaces UX from scratch
+    win.project.selection_workflow_mode = "selected_surfaces"
+    win.project.decor_regions = []
+    win._active_region_idx = -1
+
+    fix = make_oblique_curved_multiface_fixture()
+    stl_p = assets_dir / "uat_r3_curved_panel.stl"
+    fix["mesh"].export(stl_p)
+
+    # Asymmetric high-contrast artwork (TL=Red, TR=Green, BL=Blue, BR=Yellow + asym notch)
+    art = np.zeros((256, 256, 3), dtype=np.uint8)
+    art[:128, :128] = [235, 35, 45]    # Top-Left Red
+    art[:128, 128:] = [35, 210, 75]    # Top-Right Green
+    art[128:, :128] = [35, 110, 240]   # Bottom-Left Blue
+    art[128:, 128:] = [245, 205, 30]   # Bottom-Right Yellow
+    pil_art = Image.fromarray(art)
+    draw = ImageDraw.Draw(pil_art)
+    draw.rectangle([16, 16, 86, 86], outline=(255, 255, 255), width=5)
+    draw.ellipse([104, 104, 152, 152], fill=(245, 245, 245))
+    art_p = assets_dir / "uat_r3_asym_quadrants.png"
+    pil_art.save(art_p)
+
+    win.left_tabs.setCurrentIndex(0)
+    win.right_tabs.setCurrentIndex(0)
+    win.ed_model.setText(str(stl_p))
+    win._load_mesh_into_studio(stl_p, check_invalidation=True, sync=True)
+    win.viewport3d.set_angles(-26.0, 22.0)
+    win.viewport3d.set_tool_mode("patch")
+    win.viewport3d.sp_patch_angle.setValue(42.0)
+    _pump_qt(app, 14)
+
+    assert win._loaded_mesh is not None
+    seed_f = int(fix["front_seed_face"])
+    pt = win._loaded_mesh.triangles_center[seed_f : seed_f + 1]
+    uv_px, _ = win.viewport3d.project_world_points(pt)
+    target_pt = QPointF(float(uv_px[0, 0]), float(uv_px[0, 1]))
+    canvas_w = win.viewport3d._canvas_host
+    pos_in_vp = QPointF(canvas_w.mapTo(win.viewport3d, target_pt.toPoint()))
+    press_ev = QMouseEvent(
+        QMouseEvent.Type.MouseButtonPress,
+        pos_in_vp,
+        win.viewport3d.mapToGlobal(pos_in_vp.toPoint()),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    rel_ev = QMouseEvent(
+        QMouseEvent.Type.MouseButtonRelease,
+        pos_in_vp,
+        win.viewport3d.mapToGlobal(pos_in_vp.toPoint()),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    win.viewport3d.mousePressEvent(press_ev)
+    win.viewport3d.mouseReleaseEvent(rel_ev)
+    _pump_qt(app, 10)
+
+    picked_count = sum(len(r.face_ids) for r in win.project.decor_regions)
+    if picked_count <= 0:
+        logger.error("UAT-R3 smoke: real QMouseEvent click seleziono 0 facce.")
+        return 21
+
+    win._handle_dropped_file(str(art_p))
+    win.cb_fit_mode.setCurrentText("contain")
+    win.sp_res_mm_px.setValue(2.5)
+    win.ed_outdir.setText("exports_uat_r3")
+    _pump_qt(app, 14)
+    _grab_window_with_gl(win).save(str(smoke_dir / "01_initial_selection_live.png"))
+
+    # Resize main splitter freely (narrow -> wide) and verify fullscreen 3D toggle
+    win.main_splitter.setSizes([270, max(500, win.width() - 270)])
+    _pump_qt(app, 6)
+    narrow_w = win.left_tabs.width()
+    win.main_splitter.setSizes([520, max(450, win.width() - 520)])
+    _pump_qt(app, 6)
+    wide_w = win.left_tabs.width()
+    win.btn_fullscreen_3d.setChecked(True)
+    _pump_qt(app, 10)
+    _grab_window_with_gl(win).save(str(smoke_dir / "02_resized_fullscreen.png"))
+    win.btn_fullscreen_3d.setChecked(False)
+    win.reset_layout()
+    _pump_qt(app, 8)
+
+    # Run non-destructive engine & capture solid colored final materials
+    win._sync_project_from_ui()
+    win._on_run_engine()
+    if win._engine_worker is None:
+        logger.error("UAT-R3 smoke: EngineRunWorker non avviato.")
+        return 22
+    st_eng, pl_eng = _wait_worker(app, win._engine_worker, timeout_ms=240000)
+    if st_eng != "ok" or not isinstance(pl_eng, dict):
+        logger.error("UAT-R3 smoke: engine fallito (%s): %s", st_eng, pl_eng)
+        return 23
+
+    win.right_tabs.setCurrentIndex(0)
+    win.left_tabs.setCurrentIndex(2)
+    _pump_qt(app, 14)
+    _grab_window_with_gl(win).save(str(smoke_dir / "03_final_solid_materials.png"))
+
+    win.right_tabs.setCurrentIndex(1)
+    win.compare_splitter.setSizes([420, 420])
+    _pump_qt(app, 10)
+    _grab_window_with_gl(win).save(str(smoke_dir / "04_comparison_tab.png"))
+
+    report = {
+        "studio_version": STUDIO_VERSION,
+        "core_version": __version__,
+        "is_frozen": is_frozen(),
+        "gpu_rendering_active": win.viewport3d.is_gpu_rendering_active(),
+        "gpu_renderer_name": win.viewport3d.gpu_renderer_name(),
+        "picked_faces_via_real_click": picked_count,
+        "splitter_narrow_width_px": narrow_w,
+        "splitter_wide_width_px": wide_w,
+        "final_view_mode": win.viewport3d.view_mode(),
+        "final_solid_mesh_parts": len(win.viewport3d._final_meshes),
+        "compute_backend_used": pl_eng.get("compute_backend_used"),
+        "coverage_audit": pl_eng.get("coverage_audit"),
+        "stage_profile": pl_eng.get("stage_profile"),
+        "metrics_simulated": pl_eng.get("metrics"),
+        "exported_3mf_names": [Path(p).name for p in list(pl_eng.get("exported_3mf") or [])],
+        "screenshots": [
+            "01_initial_selection_live.png",
+            "02_resized_fullscreen.png",
+            "03_final_solid_materials.png",
+            "04_comparison_tab.png",
+        ],
+    }
+    (smoke_dir / "uat_r3_smoke_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     logger = setup_studio_logging()
     args = list(argv) if argv is not None else list(sys.argv[1:])
 
     smoke_dir_str = os.environ.get("SURFACEFORGE_BETA_SMOKE_DIR", "").strip()
     univ_smoke_dir_str = os.environ.get("SURFACEFORGE_UNIVERSAL_SMOKE_DIR", "").strip()
+    uat_r3_smoke_dir_str = os.environ.get("SURFACEFORGE_UAT_R3_SMOKE_DIR", "").strip()
     proj_arg: str | None = None
     i = 0
     while i < len(args):
@@ -360,6 +530,10 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if args[i] == "--universal-smoke-dir" and i + 1 < len(args):
             univ_smoke_dir_str = args[i + 1]
+            i += 2
+            continue
+        if args[i] == "--uat-r3-smoke-dir" and i + 1 < len(args):
+            uat_r3_smoke_dir_str = args[i + 1]
             i += 2
             continue
         if not args[i].startswith("-") and proj_arg is None:
@@ -384,6 +558,8 @@ def main(argv: list[str] | None = None) -> int:
     win = MainWindow(initial_project=proj)
     win.show()
 
+    if uat_r3_smoke_dir_str:
+        return _run_uat_r3_smoke(app, win, Path(uat_r3_smoke_dir_str), logger)
     if univ_smoke_dir_str:
         return _run_universal_smoke(app, win, Path(univ_smoke_dir_str), logger)
     if smoke_dir_str:
