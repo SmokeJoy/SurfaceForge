@@ -2,7 +2,7 @@
 
 **Versione corrente**: `0.2.0-beta.dev` (Core `0.7.1-p1` — **Phase 7 P1 SMART HYBRID + P0 Accepted Gates**, branch `phase7/p1-smart-hybrid`)
 **Repository GitHub**: `SmokeJoy/SurfaceForge`
-**Ambito revisione corrente**: **P0 generic engine accettato tecnicamente su PR #2 (`673df1a`)**; **P1-Core (SMART HYBRID, ROI esplicita, ottica post-clamp da solidi, costi sezione-layer Z `Manifold.slice`, parser G-code `M82`/`M83`/`G92`, Studio GUI Beta)** implementato e verificato su `phase7/p1-smart-hybrid` (nessun merge di PR #2, nessuna stampa fisica, nessun invio G-code, nessun packaging anticipato).
+**Ambito revisione corrente**: **P0 generic engine accettato tecnicamente su [PR #2](https://github.com/SmokeJoy/SurfaceForge/pull/2) (`673df1a`)**; **P1-Core (SMART HYBRID, ROI esplicita, ottica post-clamp da solidi, costi sezione-layer Z `Manifold.slice`, parser G-code `M82`/`M83`/`G92`, Studio GUI Beta)** implementato e raccolto nella [Draft PR #3](https://github.com/SmokeJoy/SurfaceForge/pull/3) su `phase7/p1-smart-hybrid` (nessun merge di PR #2, nessuna stampa fisica, nessun invio G-code, nessun packaging anticipato).
 
 ## Distinzione rigorosa: Gate Generic Engine (P0 + P1) vs Gate Specifico Progetto PS5
 1. **Gate Generic Engine (`P0 + P1-Core`)**:
