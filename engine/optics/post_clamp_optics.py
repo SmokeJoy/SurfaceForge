@@ -137,6 +137,7 @@ def reconstruct_post_clamp_optics(
     roi_mask_cells: np.ndarray | None = None,
     roi_defined: bool = False,
     pre_clamp_sim_cell: np.ndarray | None = None,
+    air_gap_tol_mm: float = 0.05,
 ) -> tuple[np.ndarray, dict[str, object]]:
     """Reconstruct actual post-clamp simulated sRGB & regional metrics directly from final CAD solids."""
     ny, nx = u_grid.shape
@@ -195,6 +196,8 @@ def reconstruct_post_clamp_optics(
     has_decor_flat = np.zeros(n_rays, dtype=bool)
     has_optical_stack_flat = np.zeros(n_rays, dtype=bool)
     exposed_core_only_flat = np.zeros(n_rays, dtype=bool)
+    ray_no_hit_flat = np.zeros(n_rays, dtype=bool)
+    air_gap_stopped_cells = 0
 
     for rid in np.where(valid_flat)[0]:
         ray_spans: list[tuple[float, float, int]] = []
@@ -202,19 +205,27 @@ def reconstruct_post_clamp_optics(
             for s_enter, s_exit in mat_rays.get(int(rid), ()):
                 ray_spans.append((s_enter, s_exit, f_idx))
         if not ray_spans:
+            ray_no_hit_flat[rid] = True
             continue
 
         # Sort from exterior toward interior (descending score s_enter)
         ray_spans.sort(key=lambda x: x[0], reverse=True)
         outer_s = ray_spans[0][0]
-        # Keep the surface optical neighborhood within 2.5 mm from outer face
+        prev_s_exit: float | None = None
         local_layers: list[tuple[int, float]] = []
         for s_enter, s_exit, f_idx in ray_spans:
+            # Stop optical stack at any internal air gap / hollow cavity (> air_gap_tol_mm)
+            if prev_s_exit is not None and (prev_s_exit - s_enter) > float(air_gap_tol_mm):
+                if (outer_s - s_enter) <= 3.5:
+                    air_gap_stopped_cells += 1
+                break
             if outer_s - s_enter > 2.5:
                 break
             thick_perp = (s_enter - s_exit) * float(ncos_flat[rid])
             if thick_perp <= 1e-4:
+                prev_s_exit = min(prev_s_exit, s_exit) if prev_s_exit is not None else s_exit
                 continue
+            prev_s_exit = s_exit
             if local_layers and local_layers[-1][0] == f_idx:
                 prev_f, prev_t = local_layers[-1]
                 local_layers[-1] = (prev_f, prev_t + thick_perp)
@@ -226,6 +237,7 @@ def reconstruct_post_clamp_optics(
                 break
 
         if not local_layers:
+            ray_no_hit_flat[rid] = True
             continue
 
         if local_layers[0][0] == 0 and not any(f != 0 for f, _ in local_layers):
@@ -256,13 +268,15 @@ def reconstruct_post_clamp_optics(
     sim_nodal[:-1, -1] = sim_cell[:, -1]
     sim_nodal[-1, -1] = sim_cell[-1, -1]
 
-    # Disjoint per-cell classification over valid_cells
-    has_decor = has_decor_flat.reshape(ch, cw) & valid_cells
+    # Disjoint per-cell classification over valid_cells, keeping no-hit rays explicitly separate!
+    ray_unavailable = valid_cells & ray_no_hit_flat.reshape(ch, cw)
+    eval_valid_cells = valid_cells & (~ray_unavailable)
+    has_decor = has_decor_flat.reshape(ch, cw) & eval_valid_cells
     has_opt_stack = has_optical_stack_flat.reshape(ch, cw) & has_decor
-    exposed_core = valid_cells & (~has_decor)
+    exposed_core = eval_valid_cells & (~has_decor)
 
-    protected_mask = (prot_cells & (~has_decor)) | (paint_cells & exposed_core)
-    unpainted_mask = valid_cells & (~has_decor) & (~protected_mask)
+    protected_mask = (prot_cells & exposed_core) | (paint_cells & exposed_core)
+    unpainted_mask = eval_valid_cells & (~has_decor) & (~protected_mask)
     painted_optical_mask = has_opt_stack
     painted_direct_mask = has_decor & (~has_opt_stack)
     painted_all_mask = painted_optical_mask | painted_direct_mask
@@ -270,18 +284,22 @@ def reconstruct_post_clamp_optics(
     total_valid = max(int(valid_cells.sum()), 1)
     breakdown = {
         "valid_object_cells": int(valid_cells.sum()),
+        "evaluated_cells": int(eval_valid_cells.sum()),
+        "ray_no_hit_unavailable_cells": int(ray_unavailable.sum()),
+        "air_gap_stopped_cells": int(air_gap_stopped_cells),
         "painted_total_cells": int(painted_all_mask.sum()),
         "painted_optical_stack_cells": int(painted_optical_mask.sum()),
         "painted_direct_solid_cells": int(painted_direct_mask.sum()),
-        "direct_fallback_cells": int((direct_fb_cells & valid_cells).sum()),
+        "direct_fallback_cells": int((direct_fb_cells & eval_valid_cells).sum()),
         "protected_core_exposed_cells": int(protected_mask.sum()),
-        "unpainted_thin_or_steep_cells": int((unpainted_mask | (unpaintable_thin_cells & (~has_decor))).sum()),
+        "unpainted_thin_or_steep_cells": int(unpainted_mask.sum()),
         "painted_coverage_pct": round(100.0 * float(painted_all_mask.sum()) / total_valid, 2),
         "protected_area_pct": round(100.0 * float(protected_mask.sum()) / total_valid, 2),
         "unpainted_area_pct": round(100.0 * float(unpainted_mask.sum()) / total_valid, 2),
+        "unavailable_area_pct": round(100.0 * float(ray_unavailable.sum()) / total_valid, 2),
     }
 
-    global_metrics = _masked_color_metrics(target_cell, sim_cell, valid_cells) or {
+    global_metrics = _masked_color_metrics(target_cell, sim_cell, eval_valid_cells) or {
         "cell_count": 0,
         "mean_delta_e_2000": 0.0,
         "p95_delta_e_2000": 0.0,
@@ -292,21 +310,26 @@ def reconstruct_post_clamp_optics(
     roi_metrics = None
     bg_metrics = None
     if roi_defined and roi_mask_cells is not None:
-        roi_valid = valid_cells & roi_mask_cells.astype(bool)
-        bg_valid = valid_cells & (~roi_mask_cells.astype(bool))
+        roi_valid = eval_valid_cells & roi_mask_cells.astype(bool)
+        bg_valid = eval_valid_cells & (~roi_mask_cells.astype(bool))
         roi_metrics = _masked_color_metrics(target_cell, sim_cell, roi_valid)
         bg_metrics = _masked_color_metrics(target_cell, sim_cell, bg_valid)
 
     pre_vs_post_shift = None
-    if pre_clamp_sim_cell is not None and np.any(valid_cells):
-        pre_lab = linear_rgb_to_lab(srgb_to_linear(np.clip(pre_clamp_sim_cell[valid_cells], 0.0, 1.0)))
-        post_lab = linear_rgb_to_lab(srgb_to_linear(np.clip(sim_cell[valid_cells], 0.0, 1.0)))
+    if pre_clamp_sim_cell is not None and np.any(eval_valid_cells):
+        pre_lab = linear_rgb_to_lab(srgb_to_linear(np.clip(pre_clamp_sim_cell[eval_valid_cells], 0.0, 1.0)))
+        post_lab = linear_rgb_to_lab(srgb_to_linear(np.clip(sim_cell[eval_valid_cells], 0.0, 1.0)))
         pre_vs_post_shift = round(float(np.mean(delta_e_2000(pre_lab, post_lab))), 4)
 
     report = {
         "reconstructed_from": "final_cad_solids_raycast",
         "optical_model": optical_model,
         "calibration_source": "simulated_literature_prior_not_measured",
+        "air_gap_tolerance_mm": float(air_gap_tol_mm),
+        "approximation_note": (
+            "Valutazione 1D lungo il raggio per centro cella sui solidi finali (<= 3 strati entro 2.5 mm, "
+            "interrotta su gap aria > air_gap_tol_mm); raggi senza hit marcati unavailable separatamente."
+        ),
         "roi_defined": bool(roi_defined),
         "coverage_breakdown": breakdown,
         "global_valid_surface": global_metrics,

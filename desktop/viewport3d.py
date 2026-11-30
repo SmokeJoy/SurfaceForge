@@ -447,6 +447,7 @@ class Viewport3DWidget(QWidget):
                         "points": [[round(u0, 4), round(v0, 4)], [round(u1, 4), round(v1, 4)]],
                         "priority_weight": 1.0,
                         "enabled": True,
+                        "coord_space": "uv_grid",
                     })
                     self.roi_regions_changed.emit([dict(r) for r in self._roi_regions])
             self._roi_drag_start = None

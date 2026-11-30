@@ -37,16 +37,15 @@
 
 ## 6. Fase 7 P1 — **SMART HYBRID vs Baseline P0** (`shell_with_clips_fixture.stl`, `0.12 mm`, `0.4 mm`, ROI centrale `[0.25..0.75]^2`)
 
-Confronto eseguito su geometria, artwork, palette (8 colori), orientamento (`+Z`), ugello (`0.4 mm`), layer (`0.12 mm`) e profilo Kobra 3 identici (`evidence/phase7_p1_smart_hybrid/p1_pareto_benchmark.json`).
-Le sezioni sono calcolate via `Manifold.slice(z_k)` sui solidi post-clamp (`analyze_layer_cross_sections`), le metriche ottiche sono ricostruite dai solidi CAD finali (`reconstruct_post_clamp_optics`, **`SIMULATED`** da prior letteratura), e tempi/cambi/scarti reali derivano da **`AnycubicSlicerNext.exe` (`ESTIMATED_SLICER_OFFLINE`, nessun invio in macchina, nessuna stampa fisica)**.
+Confronto eseguito su geometria, artwork, palette (8 colori), orientamento (`+Z`), ugello (`0.4 mm`), layer (`0.12 mm`) e profilo Kobra 3 identici (`evidence/phase7_p1_smart_hybrid/p1_pareto_benchmark.json`, anteprime visive in `evidence/phase7_p1_smart_hybrid/06_visual_comparison_sheet.png`).
+Le sezioni sono calcolate via `Manifold.slice(z_k)` (incluso ultimo layer parziale) sui solidi post-clamp (`analyze_layer_cross_sections`), le metriche ottiche sono ricostruite dai solidi CAD finali (`reconstruct_post_clamp_optics` con stop su air-gap/cavità, **`SIMULATED`** da prior letteratura), e tempi/cambi/scarti reali derivano da **`AnycubicSlicerNext.exe` (`ESTIMATED_SLICER_OFFLINE`, tutti i 4 profili verificati con `dialect_status=SUPPORTED` & `slot_verification_passed=True`, zero invio in macchina, nessuna stampa fisica)**.
 
-| Profilo | Pareto | Gate P0 | ROI ΔE2000 (post-clamp) | Globale ΔE2000 (post-clamp) | Swap st. (`Manifold.slice`) | Cambi Reali Slicer | Tempo Stimato Slicer | Scarto Slicer (g) | Peso (g) |
-|---|---|---|---:|---:|---:|---:|---|---:|---:|
-| **`P0_BASELINE`** (`hybrid`) | Non-Dom | PASS | 5.5792 | **6.5000** | 393 | 389 | 13h 51m 17s | 182.80 | 80.98 |
-| **`SMART_QUALITY`** (`smart_hybrid`) | Non-Dom | PASS | 5.5917 | 7.4115 | 252 (`-141`) | — | — | — | — |
-| **`SMART_BALANCED`** (`smart_hybrid`) | **Non-Dom** | PASS | **5.5416** (`-0.0376`) | 10.7394 | 221 (`-172`) | **219 (`-170` / `-43.7%`)** | **10h 7m 43s (`-3h 43m`)** | **118.38 (`-35.2%`)** | 71.99 |
-| **`SMART_FAST`** (`smart_hybrid`) | **Non-Dom** | PASS | **5.5757** (`-0.0035`) | 17.3635 | 187 (`-206`) | **186 (`-203` / `-52.2%`)** | **9h 25m 56s (`-4h 25m`)** | **105.86 (`-42.1%`)** | 69.90 |
+| Profilo | Pareto (Est. / Val. Offline) | Guard ΔGlob <= 4.5 | ROI ΔE2000 (post-clamp) | Globale ΔE2000 (post-clamp) | Swap St. (`Manifold.slice`) | Cambi Reali Slicer | Tempo Stimato Slicer | Scarto Slicer (g) |
+|---|---|---|---:|---:|---:|---:|---|---:|
+| **`P0_BASELINE`** (`hybrid`) | Non-Dom / Non-Dom | Base | 5.5226 | **6.5000** | 396 | 389 | 13h 51m 09s | 182.80 |
+| **`SMART_QUALITY` (Raccomandato)** | **Non-Dom / Non-Dom** | **PASS (`+1.92`)** | **5.5092** (`-0.0134`) | **8.4212** | 225 (`-171`) | **222 (`-167` / `-42.9%`)** | **10h 14m 26s (`-3h 36m`)** | **119.53 (`-34.6%`)** |
+| **`SMART_BALANCED`** | Non-Dom / Non-Dom | Opt-in (`+6.51`) | 5.4815 (`-0.0411`) | 13.0071 | 186 (`-210`) | 182 (`-207` / `-53.2%`) | 9h 19m 33s (`-4h 31m`) | 104.35 (`-42.9%`) |
+| **`SMART_FAST`** | Non-Dom / Non-Dom | Opt-in (`+14.11`) | 5.5214 (`-0.0012`) | 20.6137 | 144 (`-252`) | 141 (`-248` / `-63.8%`) | 8h 27m 47s (`-5h 23m`) | 88.80 (`-51.4%`) |
 
-- **Accuratezza modello sezioni layer `Manifold.slice` vs G-code reale Anycubic**: `393` vs `389` (`1.0%`), `221` vs `219` (`0.9%`), `187` vs `186` (`0.5%`).
-- **Compromessi espliciti**: il risparmio di `-43.7%..52.2%` cambi colore mantiene invariata la fedeltà nella ROI protetta (`ΔROI <= 0`), degradando controllatamente solo lo sfondo fuori ROI (`Globale ΔE2000` da `6.50` a `10.74` / `17.36`).
-- **Distinzione storica**: i numeri di questa sezione P1 (`P0_BASELINE` / `SMART_*`) rappresentano la nuova baseline post-clamp P0 e non vanno confrontati 1:1 senza contesto con i prototipi pre-P0 delle sezioni 1–5.
+- **Profilo raccomandato di default**: **`SMART_QUALITY`** (riduce del **42.9%** i cambi colore e di **3h 36m** il tempo stimato slicer preservando integralmente la ROI `ΔE2000 = 5.51` e contenendo la deriva globale a `+1.92`). `SMART_BALANCED` e `SMART_FAST` restano selezionabili in modalità opt-in con avviso esplicito `HIGH_BACKGROUND_DEGRADATION_OPT_IN`.
+- **Distinzione storica**: i numeri di questa sezione P1 (`P0_BASELINE` / `SMART_*`) rappresentano la nuova baseline post-clamp P0/P1 e non vanno confrontati 1:1 senza contesto con i prototipi pre-P0 delle sezioni 1–5.

@@ -599,8 +599,9 @@ class MainWindow(QMainWindow):
         regs = list(getattr(self.project, "roi_regions", []) or [])
         self.roi_table.setRowCount(len(regs))
         for r, reg in enumerate(regs):
+            cs_label = reg.get("coord_space") or self.project.roi_coord_space
             self.roi_table.setItem(r, 0, QTableWidgetItem(str(reg.get("name", f"ROI_{r+1}"))))
-            self.roi_table.setItem(r, 1, QTableWidgetItem(str(reg.get("shape", "rect"))))
+            self.roi_table.setItem(r, 1, QTableWidgetItem(f"{reg.get('shape', 'rect')} [{cs_label}]"))
             self.roi_table.setItem(r, 2, QTableWidgetItem(json.dumps(reg.get("points", []))))
         if regs:
             self.lbl_roi_status.setText(f"{len(regs)} ROI esplicite attive ({self.project.roi_coord_space})")
@@ -618,6 +619,7 @@ class MainWindow(QMainWindow):
             "points": [[min(u0, u1), min(v0, v1)], [max(u0, u1), max(v0, v1)]],
             "priority_weight": 1.0,
             "enabled": True,
+            "coord_space": str(self.project.roi_coord_space),
         }
         try:
             validated = validate_roi_regions([cand])[0]

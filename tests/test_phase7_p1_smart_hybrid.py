@@ -345,3 +345,116 @@ def test_p1_6_studio_gui_roi_editor_and_pareto_report_e2e_headless(tmp_path: Pat
     assert "CONFRONTO PARETO SMART HYBRID vs BASELINE P0" in win.txt_report.toPlainText()
     assert len(win.project.last_pareto_report.get("candidates", [])) == 4
     win.close()
+
+
+# ---------------------------------------------------------------------------
+# P7-P1-R1 Final MVP Verification Regression Tests
+# ---------------------------------------------------------------------------
+
+def test_p1_r1_1_nonsquare_rotated_scaled_offset_roi_pixel_overlap(tmp_path: Path) -> None:
+    from engine.optics.roi import transform_artwork_and_roi_to_grid
+
+    # Non-square 160x90 dark image with a bright yellow off-center rectangle at normalized image UV:
+    # u in [0.58, 0.84], v in [0.20, 0.50] (where v=0 is bottom in normalized space -> y in top-down [45, 72])
+    w, h = 160, 90
+    arr = np.full((h, w, 3), 24, dtype=np.uint8)
+    x0, x1 = int(0.58 * w), int(0.84 * w)
+    y0, y1 = int((1.0 - 0.50) * h), int((1.0 - 0.20) * h)
+    arr[y0:y1, x0:x1] = [250, 230, 30]
+    img_p = tmp_path / "nonsquare_marker.png"
+    Image.fromarray(arr, mode="RGB").save(img_p)
+
+    roi_reg = ExplicitRoiRegion(name="OffCenterMarker", shape="rect", points=[[0.58, 0.20], [0.84, 0.50]])
+    art_nodal, roi_mask, meta = transform_artwork_and_roi_to_grid(
+        img_p,
+        120,
+        96,
+        offset_xy=(-0.18, 0.14),
+        scale=0.75,
+        rotation_deg=33.0,
+        roi_regions=[roi_reg],
+        default_coord_space="image",
+    )
+    assert meta["roi_defined"] is True
+    # Detect actual transformed bright yellow marker pixels in art_nodal
+    marker_px = (art_nodal[..., 0] > 0.70) & (art_nodal[..., 1] > 0.65) & (art_nodal[..., 2] < 0.30)
+    assert int(marker_px.sum()) >= 20
+    inter = int(np.sum(marker_px & roi_mask))
+    union = int(np.sum(marker_px | roi_mask))
+    iou = inter / max(union, 1)
+    recall = inter / int(marker_px.sum())
+    assert iou >= 0.82, f"Expected exact pixel overlap IoU >= 0.82 after non-square rotation/scale/offset, got {iou:.3f}"
+    assert recall >= 0.90, f"Expected marker recall >= 0.90 inside ROI mask, got {recall:.3f}"
+
+
+def test_p1_r1_2_partial_final_layer_and_flush_mm3_units() -> None:
+    # Core height 1.00 mm, second slot block spans ONLY trailing partial layer z in [1.02, 1.15] at lh=0.50 mm
+    core = m3d.Manifold.cube([20.0, 20.0, 1.00], center=False)
+    top_cap = m3d.Manifold.cube([20.0, 20.0, 0.13], center=False).translate([0.0, 0.0, 1.02])
+    est = analyze_layer_cross_sections(
+        {0: core, 1: top_cap},
+        layer_height_mm=0.50,
+        flush_volume_mm3_per_swap=280.0,
+        pla_density_g_per_cm3=1.24,
+    )
+    # Must NOT drop trailing partial layer [1.00, 1.15]! Total layers = 3 (0.25, 0.75, 1.075)
+    assert est["total_layers"] == 3
+    assert 1 in est["active_slots_overall"]
+    assert est["estimated_inter_layer_swaps"] == 1
+    assert est["flush_volume_mm3_per_swap"] == pytest.approx(280.0)
+    assert est["estimated_flush_waste_mm3"] == pytest.approx(280.0)
+    # 280 mm^3 * 1.24 / 1000 = 0.3472 g -> 0.35 g
+    assert est["estimated_flush_waste_g"] == pytest.approx(round(280.0 * 1.24 / 1000.0, 2))
+    assert est["flush_filament_length_mm_per_swap"] > 100.0
+
+
+def test_p1_r1_4_post_clamp_hollow_cavity_air_gap_and_no_hit_separation() -> None:
+    from engine.optics.post_clamp_optics import reconstruct_post_clamp_optics
+
+    # Build hollow sandwich mesh along +Z:
+    # Left/center x in [-20, 10]: white outer plate z in [3.0, 3.6], HOLLOW AIR GAP z in [2.0, 3.0], black core base z in [0.0, 2.0].
+    # Right x in [10, 20]: empty air (no geometry at all!), while valid_nodes marks whole grid True to verify no-hit classification!
+    white_plate = manifold_to_trimesh(m3d.Manifold.cube([30.0, 30.0, 0.6], center=True).translate([-5.0, 0.0, 3.3]))
+    black_core = manifold_to_trimesh(m3d.Manifold.cube([30.0, 30.0, 2.0], center=True).translate([-5.0, 0.0, 1.0]))
+
+    fils = [
+        Filament("CoreBlack", (15, 15, 18), td_mm=0.35),
+        Filament("WhiteSkin", (245, 245, 242), td_mm=2.40),
+    ]
+    nx, ny = 24, 16
+    xs = np.linspace(-18.0, 18.0, nx)
+    ys = np.linspace(-12.0, 12.0, ny)
+    ug, vg = np.meshgrid(xs, ys)
+    target = np.ones((ny, nx, 3), dtype=np.float64) * 0.92
+    d_outer = np.full((ny, nx), 3.6)
+    ncos = np.ones((ny, nx), dtype=np.float64)
+    valid_nodes = np.ones((ny, nx), dtype=bool)
+    paint_cells = np.zeros((ny - 1, nx - 1), dtype=bool)
+    prot_nodes = np.zeros((ny, nx), dtype=bool)
+    direct_fb = np.zeros((ny - 1, nx - 1), dtype=bool)
+    unpaint = np.zeros((ny - 1, nx - 1), dtype=bool)
+
+    sim_nodal, rep = reconstruct_post_clamp_optics(
+        black_core,
+        {1: white_plate},
+        fils,
+        target,
+        ug,
+        vg,
+        d_outer,
+        ncos,
+        valid_nodes,
+        paint_cells,
+        prot_nodes,
+        direct_fb,
+        unpaint,
+        "+Z",
+        optical_model="kubelka_munk",
+        air_gap_tol_mm=0.05,
+    )
+    bd = rep["coverage_breakdown"]
+    assert bd["air_gap_stopped_cells"] > 0, "Air gap between outer white shell and rear black plate MUST stop optical stack!"
+    assert bd["ray_no_hit_unavailable_cells"] > 0, "No-hit rays on right open region MUST be separated as unavailable!"
+    # Left outer white shell must NOT be darkened by the black core separated by the 2.0 mm air cavity
+    left_luma = float(np.mean(sim_nodal[3:-3, 2:10]))
+    assert left_luma > 0.85, f"Hollow white skin over air cavity should remain bright white (>0.85), got {left_luma:.3f}"

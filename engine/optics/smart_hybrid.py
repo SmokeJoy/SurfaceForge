@@ -10,6 +10,7 @@ Key guarantees (review P7-R4 #6098909942):
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -77,20 +78,48 @@ SMART_HYBRID_CANDIDATES: dict[str, SmartHybridConfig] = {
 }
 
 
+def _default_flush_volume_mm3() -> float:
+    """Read mean off-diagonal flush volume (mm^3) from versioned Kobra 3 profile if present, else 280.0 mm^3."""
+    prof = Path(__file__).resolve().parent.parent.parent / "profiles" / "anycubic_kobra3_dual_ace_v1" / "process_012_hybrid_v1.json"
+    if prof.is_file():
+        try:
+            data = json.loads(prof.read_text(encoding="utf-8"))
+            raw = data.get("flush_volumes_matrix")
+            if isinstance(raw, list) and len(raw) >= 4:
+                n = int(round(math.sqrt(len(raw))))
+                if n * n == len(raw) and n > 1:
+                    vals = [
+                        float(raw[r * n + c])
+                        for r in range(n)
+                        for c in range(n)
+                        if r != c
+                    ]
+                    if vals:
+                        return float(np.mean(vals))
+        except Exception:
+            pass
+    return 280.0
+
+
 def analyze_layer_cross_sections(
     slot_manifolds_bed: dict[int, m3d.Manifold],
     layer_height_mm: float,
     *,
     min_section_area_mm2: float = 1e-3,
-    flush_mm_per_swap: float = 280.0,
+    flush_volume_mm3_per_swap: float | None = None,
+    pla_density_g_per_cm3: float = 1.24,
     swap_cycle_s: float = 55.0,
 ) -> dict[str, object]:
     """Compute exact planar cross-section active slots at every print slice Z_k using Manifold.slice().
 
-    NEVER relies on global min/max Z bounding boxes of materials. Estimates sequential intra-layer
-    and inter-layer filament swaps using 1-layer lookahead ordering.
+    - Samples ALL layers including any non-integer trailing partial layer via ceil().
+    - NEVER relies on global min/max Z bounding boxes of materials.
+    - Distinguishes flush VOLUME (mm^3) from equivalent 1.75mm filament LENGTH (mm).
     """
     lh = max(float(layer_height_mm), 0.02)
+    flush_vol_mm3 = float(flush_volume_mm3_per_swap) if flush_volume_mm3_per_swap is not None else _default_flush_volume_mm3()
+    fil_area_mm2 = math.pi * (1.75 / 2.0) ** 2
+    flush_len_mm = flush_vol_mm3 / fil_area_mm2
     non_empty = {int(s): mf for s, mf in slot_manifolds_bed.items() if mf is not None and not mf.is_empty()}
     if not non_empty:
         return {
@@ -102,6 +131,10 @@ def analyze_layer_cross_sections(
             "estimated_intra_layer_swaps": 0,
             "estimated_inter_layer_swaps": 0,
             "estimated_total_swaps": 0,
+            "flush_volume_mm3_per_swap": round(flush_vol_mm3, 2),
+            "flush_filament_length_mm_per_swap": round(flush_len_mm, 2),
+            "pla_density_g_per_cm3": float(pla_density_g_per_cm3),
+            "estimated_flush_waste_mm3": 0.0,
             "estimated_flush_waste_g": 0.0,
             "estimated_swap_time_s": 0.0,
             "active_slots_overall": [],
@@ -118,12 +151,15 @@ def analyze_layer_cross_sections(
         z_maxs.append(float(bb[5]))
     z_lo = min(z_mins)
     z_hi = max(z_maxs)
-    n_layers = max(1, int(math.floor((z_hi - z_lo) / lh)) if (z_hi - z_lo) > 1e-5 else 1)
+    span_z = max(z_hi - z_lo, 0.0)
+    n_layers = max(1, int(math.ceil((span_z - 1e-6) / lh)) if span_z > 1e-5 else 1)
 
     layer_slots: list[list[int]] = []
     slot_bboxes = {s: mf.bounding_box() for s, mf in non_empty.items()}
     for k in range(n_layers):
-        zk = min(z_lo + (k + 0.5) * lh, z_hi - 1e-4)
+        z_bot_k = z_lo + k * lh
+        z_top_k = min(z_lo + (k + 1) * lh, z_hi)
+        zk = 0.5 * (z_bot_k + z_top_k) if z_top_k > z_bot_k else min(z_bot_k, z_hi)
         active_k: list[int] = []
         for s in sorted(non_empty):
             bb = slot_bboxes[s]
@@ -149,26 +185,22 @@ def analyze_layer_cross_sections(
 
         next_set = set(layer_slots[k + 1]) if (k + 1) < len(layer_slots) else set()
         if cur_tool is None:
-            # First active layer starts already loaded with first slot -> only intra-layer swaps
             intra_swaps += max(0, len(s_k) - 1)
             shared = [s for s in s_k if s in next_set]
             cur_tool = shared[-1] if shared else s_k[-1]
             continue
 
         if cur_tool in s_k:
-            # Slicer starts layer k with cur_tool -> 0 inter-layer swaps!
             rem = [s for s in s_k if s != cur_tool]
             intra_swaps += len(rem)
             if rem:
                 shared_rem = [s for s in rem if s in next_set]
                 cur_tool = shared_rem[-1] if shared_rem else rem[-1]
         else:
-            # Must switch tool between layer k-1 and k
             inter_swaps += 1
             if len(s_k) == 1:
                 cur_tool = s_k[0]
             else:
-                # Start on one tool in s_k not necessarily in next_set, end on shared if possible
                 shared = [s for s in s_k if s in next_set]
                 non_shared = [s for s in s_k if s not in next_set]
                 order_k = non_shared + shared if non_shared else list(s_k)
@@ -176,8 +208,8 @@ def analyze_layer_cross_sections(
                 intra_swaps += len(s_k) - 1
 
     total_swaps = intra_swaps + inter_swaps
-    fil_g_per_mm = math.pi * (1.75 / 2.0) ** 2 * 1.24 / 1000.0
-    flush_g = round(total_swaps * float(flush_mm_per_swap) * fil_g_per_mm, 2)
+    total_flush_mm3 = round(total_swaps * flush_vol_mm3, 2)
+    flush_g = round(total_flush_mm3 * (float(pla_density_g_per_cm3) / 1000.0), 2)
     swap_time_s = round(total_swaps * float(swap_cycle_s), 1)
     multimaterial_layers = sum(1 for s_k in layer_slots if len(s_k) > 1)
 
@@ -191,6 +223,10 @@ def analyze_layer_cross_sections(
         "estimated_intra_layer_swaps": intra_swaps,
         "estimated_inter_layer_swaps": inter_swaps,
         "estimated_total_swaps": total_swaps,
+        "flush_volume_mm3_per_swap": round(flush_vol_mm3, 2),
+        "flush_filament_length_mm_per_swap": round(flush_len_mm, 2),
+        "pla_density_g_per_cm3": float(pla_density_g_per_cm3),
+        "estimated_flush_waste_mm3": total_flush_mm3,
         "estimated_flush_waste_g": flush_g,
         "estimated_swap_time_s": swap_time_s,
         "active_slots_overall": sorted(active_overall),
@@ -368,6 +404,8 @@ def optimize_smart_hybrid_states(
     sim_grid = gamut.srgb[state_grid]
     return state_grid, sim_grid, {
         "config_name": cfg.name,
+        "optimization_method": "heuristic_surface_z_bucket_pruning",
+        "optimization_honesty_note": "Euristico pre-booleano su bucket Z di superficie; il costo per sezioni piane esatte e' calcolato a posteriori sui solidi finali (stima, non ottimizzazione globale esatta).",
         "roi_defined": bool(roi_defined),
         "bg_cells": int(bg_cells.sum()),
         "roi_cells": int(roi.sum()),
@@ -423,6 +461,8 @@ def run_smart_hybrid_pareto_benchmark(
     ny: int = 56,
     orig_manifold: m3d.Manifold | None = None,
     candidates: list[SmartHybridConfig] | None = None,
+    roi_mask_nodes: np.ndarray | None = None,
+    roi_summary_override: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Compare P0_BASELINE and SMART HYBRID profiles on identical CAD/artwork/palette/layer/orientation."""
     from engine.geometry.nondestructive_engine import apply_nondestructive_surface_painting
@@ -449,8 +489,10 @@ def run_smart_hybrid_pareto_benchmark(
             selective_dither_de=cfg.roi_dither_de,
             nx=nx,
             ny=ny,
-            roi_regions=roi_regions,
+            roi_mask_nodes=roi_mask_nodes,
+            roi_regions=None if roi_mask_nodes is not None else roi_regions,
             roi_coord_space=roi_coord_space,
+            roi_summary_override=roi_summary_override,
             image_transform=image_transform,
             smart_hybrid_config=cfg,
             orig_manifold=orig_manifold,

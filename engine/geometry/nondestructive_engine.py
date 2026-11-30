@@ -945,6 +945,7 @@ def apply_nondestructive_surface_painting(
     roi_mask_nodes: np.ndarray | None = None,
     roi_regions: list[object] | None = None,
     roi_coord_space: str = "uv_grid",
+    roi_summary_override: dict[str, object] | None = None,
     image_transform: tuple[tuple[float, float], float, float] | None = None,
     smart_hybrid_config: object | None = None,
     orig_manifold: m3d.Manifold | None = None,
@@ -1126,7 +1127,22 @@ def apply_nondestructive_surface_painting(
     target_nodal = np.flipud(np.asarray(rgb_img, dtype=np.float64) / 255.0)
     target_cell = 0.25 * (target_nodal[:-1, :-1] + target_nodal[:-1, 1:] + target_nodal[1:, :-1] + target_nodal[1:, 1:])
 
-    if roi_regions:
+    if roi_mask_nodes is not None:
+        eff_roi_nodes = np.asarray(roi_mask_nodes, dtype=bool)
+        roi_defined = bool(np.any(eff_roi_nodes))
+        if roi_summary_override is not None:
+            roi_summary = dict(roi_summary_override)
+            roi_summary["roi_defined"] = roi_defined
+        else:
+            roi_summary = {
+                "roi_defined": roi_defined,
+                "roi_scope": "EXPLICIT_NODE_MASK" if roi_defined else "UNIFORM_FULL_SURFACE",
+                "roi_area_fraction": round(float(np.mean(eff_roi_nodes)), 4),
+                "active_region_count": 1 if roi_defined else 0,
+                "coord_space": roi_coord_space,
+                "region_names": ["explicit_node_mask"] if roi_defined else [],
+            }
+    elif roi_regions:
         off_xy, img_sc, img_rot = image_transform if image_transform is not None else ((0.0, 0.0), 1.0, 0.0)
         eff_roi_nodes, roi_summary = rasterize_roi_regions(
             roi_regions,
@@ -1136,18 +1152,8 @@ def apply_nondestructive_surface_painting(
             image_scale=img_sc,
             image_rotation_deg=img_rot,
             coord_space=roi_coord_space,
+            source_image_size=image.size,
         )
-    elif roi_mask_nodes is not None:
-        eff_roi_nodes = np.asarray(roi_mask_nodes, dtype=bool)
-        roi_defined = bool(np.any(eff_roi_nodes))
-        roi_summary = {
-            "roi_defined": roi_defined,
-            "roi_scope": "EXPLICIT_NODE_MASK" if roi_defined else "UNIFORM_FULL_SURFACE",
-            "roi_area_fraction": round(float(np.mean(eff_roi_nodes)), 4),
-            "active_region_count": 1 if roi_defined else 0,
-            "coord_space": "uv_grid",
-            "region_names": ["explicit_node_mask"] if roi_defined else [],
-        }
     else:
         eff_roi_nodes = np.zeros((ny, nx), dtype=bool)
         roi_summary = {

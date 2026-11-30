@@ -40,7 +40,7 @@ from engine.optics.multifilament import (
     match_image_to_gamut,
 )
 from engine.optics.quality_presets import get_quality_preset
-from engine.optics.roi import rasterize_roi_regions
+from engine.optics.roi import rasterize_roi_regions, transform_artwork_and_roi_to_grid
 from engine.optics.smart_hybrid import SmartHybridConfig, run_smart_hybrid_pareto_benchmark
 from engine.printability.plate_splitter import evaluate_plate_fit, find_optimal_split_lines
 from engine.slicer.anycubic_profiles import slice_with_versioned_profile, verify_gcode_model_slots
@@ -158,19 +158,16 @@ def apply_image_transform_to_grid(
     rotation_deg: float = 0.0,
 ) -> np.ndarray:
     """Place, scale, and rotate PNG/JPEG artwork onto (ny, nx) nodal array preserving aspect ratio."""
-    src = Image.open(img_path).convert("RGB")
-    if abs(rotation_deg) > 1e-3:
-        src = src.rotate(-rotation_deg, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=(24, 24, 26))
-    sw, sh = src.size
-    canvas = Image.new("RGB", (nx, ny), (24, 24, 26))
-    fit_ratio = min(nx / max(sw, 1), ny / max(sh, 1)) * max(scale, 0.05)
-    nw = max(4, int(round(sw * fit_ratio)))
-    nh = max(4, int(round(sh * fit_ratio)))
-    resized = src.resize((nw, nh), Image.Resampling.LANCZOS)
-    px = int(round((nx - nw) * 0.5 + offset_xy[0] * nx * 0.5))
-    py = int(round((ny - nh) * 0.5 + offset_xy[1] * ny * 0.5))
-    canvas.paste(resized, (px, py))
-    return np.flipud(np.asarray(canvas, dtype=np.float64) / 255.0)
+    art_nodal, _, _ = transform_artwork_and_roi_to_grid(
+        img_path,
+        nx,
+        ny,
+        offset_xy=offset_xy,
+        scale=scale,
+        rotation_deg=rotation_deg,
+        roi_regions=None,
+    )
+    return art_nodal
 
 
 def _sample_parts_for_viewport(
@@ -265,11 +262,18 @@ class EngineRunWorker(QThread):
                 self.progress.emit(28, "Analisi spessori locali & zone protette (Motore Non-Distruttivo)...")
                 nx = 84
                 ny = 64
-                transformed = apply_image_transform_to_grid(
-                    img_p, 240, 180,
-                    offset_xy=(float(self.project.image_offset_xy[0]), float(self.project.image_offset_xy[1])),
-                    scale=float(self.project.image_scale),
-                    rotation_deg=float(self.project.image_rotation_deg),
+                off_xy = (float(self.project.image_offset_xy[0]), float(self.project.image_offset_xy[1]))
+                img_sc = float(self.project.image_scale)
+                img_rot = float(self.project.image_rotation_deg)
+                transformed, roi_nodes_aligned, roi_summary_aligned = transform_artwork_and_roi_to_grid(
+                    img_p,
+                    nx,
+                    ny,
+                    offset_xy=off_xy,
+                    scale=img_sc,
+                    rotation_deg=img_rot,
+                    roi_regions=list(getattr(self.project, "roi_regions", [])),
+                    default_coord_space=str(getattr(self.project, "roi_coord_space", "image")),
                 )
                 pil_img = Image.fromarray(np.round(np.flipud(transformed) * 255.0).astype(np.uint8))
 
@@ -283,9 +287,6 @@ class EngineRunWorker(QThread):
                 )
 
                 self.progress.emit(52, "Esecuzione booleane esatte manifold3d + ottica Kubelka-Munk + post-clamp...")
-                off_xy = (float(self.project.image_offset_xy[0]), float(self.project.image_offset_xy[1]))
-                img_sc = float(self.project.image_scale)
-                img_rot = float(self.project.image_rotation_deg)
                 sh_cfg = SmartHybridConfig(
                     name="STUDIO_SMART_HYBRID",
                     bg_max_top_layers=int(getattr(self.project, "smart_hybrid_bg_max_top_layers", 2)),
@@ -306,8 +307,9 @@ class EngineRunWorker(QThread):
                     selective_dither_de=preset.selective_dither_de,
                     nx=nx,
                     ny=ny,
-                    roi_regions=list(getattr(self.project, "roi_regions", [])),
+                    roi_mask_nodes=roi_nodes_aligned,
                     roi_coord_space=str(getattr(self.project, "roi_coord_space", "image")),
+                    roi_summary_override=roi_summary_aligned,
                     image_transform=(off_xy, img_sc, img_rot),
                     smart_hybrid_config=sh_cfg,
                     orig_manifold=orig_mf,
@@ -792,8 +794,15 @@ class ParetoBenchmarkWorker(QThread):
             off_xy = (float(self.project.image_offset_xy[0]), float(self.project.image_offset_xy[1]))
             img_sc = float(self.project.image_scale)
             img_rot = float(self.project.image_rotation_deg)
-            transformed = apply_image_transform_to_grid(
-                img_p, 192, 144, offset_xy=off_xy, scale=img_sc, rotation_deg=img_rot
+            transformed, roi_nodes_aligned, roi_summary_aligned = transform_artwork_and_roi_to_grid(
+                img_p,
+                self.nx,
+                self.ny,
+                offset_xy=off_xy,
+                scale=img_sc,
+                rotation_deg=img_rot,
+                roi_regions=list(getattr(self.project, "roi_regions", [])),
+                default_coord_space=str(getattr(self.project, "roi_coord_space", "image")),
             )
             pil_img = Image.fromarray(np.round(np.flipud(transformed) * 255.0).astype(np.uint8))
             prot_boxes = [
@@ -814,7 +823,8 @@ class ParetoBenchmarkWorker(QThread):
                 filaments,
                 paint_mask=pmask,
                 protected_mask=prot_mask,
-                roi_regions=list(getattr(self.project, "roi_regions", [])),
+                roi_mask_nodes=roi_nodes_aligned,
+                roi_summary_override=roi_summary_aligned,
                 roi_coord_space=str(getattr(self.project, "roi_coord_space", "image")),
                 image_transform=(off_xy, img_sc, img_rot),
                 layer_height_mm=float(self.project.layer_height_mm),
