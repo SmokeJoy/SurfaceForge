@@ -1300,6 +1300,26 @@ def _reload_3mf_manifolds_and_verify(
             mfs_simp_cache[idx_m] = ms if not ms.is_empty() else mfs[idx_m]
         return mfs_simp_cache[idx_m]
 
+    exact_part_match: dict[int, m3d.Manifold] = {}
+    if expected_part_manifolds is not None and len(reloaded_part_entries) == len(mfs):
+        for idx_p, (pname, _slot_i, got_mf, vs_tx, fs_tx) in enumerate(reloaded_part_entries):
+            exp_pair = expected_part_manifolds.get(pname)
+            if exp_pair is None:
+                continue
+            exp_mf, _ = exp_pair
+            if got_mf.status() == m3d.Error.NoError and abs(float(got_mf.volume()) - float(exp_mf.volume())) <= 1e-5:
+                exp_mesh_raw = exp_mf.to_mesh64() if hasattr(exp_mf, "to_mesh64") else exp_mf.to_mesh()
+                exp_v = np.asarray(exp_mesh_raw.vert_properties[:, :3], dtype=np.float64)
+                exp_f = np.asarray(exp_mesh_raw.tri_verts, dtype=np.int64)
+                if (
+                    len(vs_tx) == len(exp_v)
+                    and len(fs_tx) == len(exp_f)
+                    and np.array_equal(fs_tx, exp_f)
+                    and (len(vs_tx) == 0 or float(np.max(np.abs(vs_tx - exp_v))) <= 1e-7)
+                ):
+                    exact_part_match[idx_p] = exp_mf
+                del exp_mesh_raw, exp_v, exp_f
+
     max_pw = 0.0
     reloaded_overlaps_valid = True
     for i in range(len(mfs)):
@@ -1317,6 +1337,7 @@ def _reload_3mf_manifolds_and_verify(
                 )
                 if (not ok_iv or iv is None) or iv > MAX_OVERLAP_ABS_MM3:
                     # XML roundtrip strips shared originalID; confirm via volume-preserving 0.1nm harmonization
+                    # or exact vertex/face provenance against the pre-XML solids (with originalID intact).
                     vol_i = float(mfs[i].volume())
                     vol_j = float(mfs[j].volume())
                     si = _get_simp(i)
@@ -1328,31 +1349,48 @@ def _reload_3mf_manifolds_and_verify(
                         and abs(float(sj.volume()) - vol_j) <= 1e-4
                     )
                     inter_s = (si ^ sj) if vol_preserved else m3d.Manifold()
+                    simp_fails: list[str] = []
+                    ivs: float | None = None
+                    ok_ivs = False
                     if vol_preserved and inter_s.status() == m3d.Error.NoError:
                         raw_ivs = float(inter_s.volume()) if not inter_s.is_empty() else 0.0
-                        simp_fails: list[str] = []
                         ivs, ok_ivs = _check_signed_volume_constituent(
                             raw_ivs, f"reloaded_simplified_overlap_{i}_{j}", failures=simp_fails
                         )
-                        if ok_ivs and ivs is not None and ivs <= MAX_OVERLAP_ABS_MM3:
-                            iv = ivs
-                            ok_iv = True
-                        elif not ok_iv or iv is None:
-                            reloaded_overlaps_valid = False
-                            failures.extend(local_fails)
-                            failures.extend(simp_fails)
-                        elif ok_ivs and ivs is not None:
-                            iv = min(iv, ivs)
+                    resolved_clean = False
+                    if ok_ivs and ivs is not None and ivs <= MAX_OVERLAP_ABS_MM3:
+                        iv = ivs
+                        ok_iv = True
+                        resolved_clean = True
+                    elif i in exact_part_match and j in exact_part_match:
+                        inter_exp = exact_part_match[i] ^ exact_part_match[j]
+                        if inter_exp.status() == m3d.Error.NoError:
+                            raw_ive = float(inter_exp.volume()) if not inter_exp.is_empty() else 0.0
+                            ive, ok_ive = _check_signed_volume_constituent(
+                                raw_ive, f"prexml_exact_overlap_{i}_{j}", failures=[]
+                            )
+                            if ok_ive and ive is not None and ive <= MAX_OVERLAP_ABS_MM3:
+                                iv = ive
+                                ok_iv = True
+                                resolved_clean = True
+                    if not resolved_clean:
+                        if vol_preserved and inter_s.status() == m3d.Error.NoError:
+                            if not ok_iv or iv is None:
+                                reloaded_overlaps_valid = False
+                                failures.extend(local_fails)
+                                failures.extend(simp_fails)
+                            elif ok_ivs and ivs is not None:
+                                iv = min(iv, ivs)
+                            else:
+                                reloaded_overlaps_valid = False
+                                failures.extend(simp_fails)
                         else:
                             reloaded_overlaps_valid = False
-                            failures.extend(simp_fails)
-                    else:
-                        reloaded_overlaps_valid = False
-                        failures.extend(local_fails)
-                        if vol_preserved and inter_s.status() != m3d.Error.NoError:
-                            failures.append(
-                                f"3MF reloaded simplified overlap {i}^{j} returned invalid status {inter_s.status()}."
-                            )
+                            failures.extend(local_fails)
+                            if vol_preserved and inter_s.status() != m3d.Error.NoError:
+                                failures.append(
+                                    f"3MF reloaded simplified overlap {i}^{j} returned invalid status {inter_s.status()}."
+                                )
                 if ok_iv and iv is not None:
                     max_pw = max(max_pw, iv)
 
@@ -1367,7 +1405,7 @@ def _reload_3mf_manifolds_and_verify(
             )
         slots_ok = True
         part_sum_valid = True
-        for pname, slot_i, got_mf, vs_tx, fs_tx in reloaded_part_entries:
+        for idx_p, (pname, slot_i, got_mf, vs_tx, fs_tx) in enumerate(reloaded_part_entries):
             exp_pair = expected_part_manifolds.get(pname)
             if exp_pair is None:
                 continue
@@ -1376,19 +1414,7 @@ def _reload_3mf_manifolds_and_verify(
                 slots_ok = False
                 failures.append(f"3MF part {pname} slot mismatch: expected {exp_slot}, got {slot_i}.")
 
-            exact_match = False
-            if got_mf.status() == m3d.Error.NoError and abs(float(got_mf.volume()) - float(exp_mf.volume())) <= 1e-5:
-                exp_mesh_raw = exp_mf.to_mesh64() if hasattr(exp_mf, "to_mesh64") else exp_mf.to_mesh()
-                exp_v = np.asarray(exp_mesh_raw.vert_properties[:, :3], dtype=np.float64)
-                exp_f = np.asarray(exp_mesh_raw.tri_verts, dtype=np.int64)
-                if (
-                    len(vs_tx) == len(exp_v)
-                    and len(fs_tx) == len(exp_f)
-                    and np.array_equal(fs_tx, exp_f)
-                    and float(np.max(np.abs(vs_tx - exp_v))) <= 1e-7
-                ):
-                    exact_match = True
-                del exp_mesh_raw, exp_v, exp_f
+            exact_match = idx_p in exact_part_match
 
             if exact_match:
                 sd_p: float | None = 0.0
