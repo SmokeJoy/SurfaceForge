@@ -66,7 +66,7 @@
 
 | Gate | Stato | Evidenza Verificata |
 |---|---|---|
-| **1. SOFTWARE PASS** | **PASS (`104+3 skip` pubblico / `20/20` nativo GPU)** | `pytest -v` (`30/30` P0 + `9/9` P1 + `3/3` Beta + `6/6` Universal + `6+1 nativo` UAT-R3 + `20/20` nativo RTX 4060 UAT-R4/R5/R6), determinismo 3× (`640.669` facce) + 2 variazioni (`1.63M` tri, `0` violazioni, roundtrip 3MF `0.0 mm³`), EXE Windows `8BAC6311...` (`654` file) + smoke RTX 4060, `audit_public_release.py --strict` (`0` violazioni su `246` file). |
+| **1. SOFTWARE PASS** | **PASS (`104+3 skip` pubblico / `20/20` nativo GPU)** | `pytest -v` (`30/30` P0 + `9/9` P1 + `3/3` Beta + `6/6` Universal + `6+1 nativo` UAT-R3 + `20/20` nativo RTX 4060 UAT-R4/R5/R6), determinismo 3× (`640.669` facce) + 2 variazioni (`1.63M` tri, `0` violazioni, roundtrip 3MF `0.0 mm³`), EXE Windows `9A004A3C...` (`654` file) + smoke RTX 4060, `audit_public_release.py --strict` (`0` violazioni su `246` file). |
 | **2. DECORATIVE GEOMETRY PASS** | **PASS (`SIMULATED` / `7/7` + ottica post-clamp)** | Ottica ricostruita dai solidi CAD finali (`reconstruct_post_clamp_optics`), `7/7` fixture (`overlap <= 8.35e-14 mm³`). |
 | **3. FUNCTIONAL GEOMETRY PASS** | **PASS (Generic Engine + SMART HYBRID) / BLOCKED (PS5)** | Invarianti P0 preservati su tutte le configurazioni SMART HYBRID; PS5 invariato (`Cover_Opposta FULL PROTECTED SPLIT BLOCKED`, `Cover_Disc_Superiore BLOCKED NotManifold`). |
 | **4. SLICER PASS** | **PASS (`SLICER OFFLINE` Windows + verifica slot/dialetto)** | `AnycubicSlicerNext.exe` reale su `P0_BASELINE`, `SMART_BALANCED`, `SMART_FAST` + P0 `[1, 4, 7]` / batch `2/2`. |

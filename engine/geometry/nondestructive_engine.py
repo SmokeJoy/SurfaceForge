@@ -2466,9 +2466,10 @@ def split_nondestructive_assembly_to_bed(
         raise GeometryGateError("Cannot split empty assembly with zero solids.")
 
     # Full assembly union bounds in rotated bed frame (never core-only!)
+    is_identity_rot = bool(np.allclose(rot_mat, np.eye(4), atol=1e-12))
     rot_3x4 = rot_mat[:3, :4].tolist()
     inv_rot_3x4 = np.linalg.inv(rot_mat)[:3, :4].tolist()
-    rot_mfs = [(pname, mf.transform(rot_3x4), spec) for pname, mf, spec in base_parts_mf]
+    rot_mfs = [(pname, mf if is_identity_rot else mf.transform(rot_3x4), spec) for pname, mf, spec in base_parts_mf]
     rot_union_mf = _union_core_and_parts([rmf for _, rmf, _ in rot_mfs])
     rot_union_mesh = manifold_to_trimesh(rot_union_mf)
     bmin, bmax = rot_union_mesh.bounds
@@ -2538,14 +2539,24 @@ def split_nondestructive_assembly_to_bed(
                         x0, x1 = float(xs_cuts[ix]), float(xs_cuts[ix + 1])
                         y0, y1 = float(ys_cuts[iy]), float(ys_cuts[iy + 1])
                         z0, z1 = float(zs_cuts[iz]), float(zs_cuts[iz + 1])
-                        c_box = m3d.Manifold.cube([x1 - x0, y1 - y0, z1 - z0], center=True).translate(
-                            [0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1)]
-                        )
                         tile_parts: list[tuple[str, m3d.Manifold, MaterialSpec]] = []
                         for pname, rmf, spec in rot_mfs:
-                            clipped = rmf ^ c_box
+                            clipped = rmf
+                            if ix > 0 and not clipped.is_empty():
+                                clipped = clipped.trim_by_plane([1.0, 0.0, 0.0], x0)
+                            if ix < len(xs_cuts) - 2 and not clipped.is_empty():
+                                clipped = clipped.trim_by_plane([-1.0, 0.0, 0.0], -x1)
+                            if iy > 0 and not clipped.is_empty():
+                                clipped = clipped.trim_by_plane([0.0, 1.0, 0.0], y0)
+                            if iy < len(ys_cuts) - 2 and not clipped.is_empty():
+                                clipped = clipped.trim_by_plane([0.0, -1.0, 0.0], -y1)
+                            if iz > 0 and not clipped.is_empty():
+                                clipped = clipped.trim_by_plane([0.0, 0.0, 1.0], z0)
+                            if iz < len(zs_cuts) - 2 and not clipped.is_empty():
+                                clipped = clipped.trim_by_plane([0.0, 0.0, -1.0], -z1)
                             if not clipped.is_empty() and float(clipped.volume()) > 1e-4:
-                                tile_parts.append((pname, clipped.transform(inv_rot_3x4), spec))
+                                out_mf = clipped if is_identity_rot else clipped.transform(inv_rot_3x4)
+                                tile_parts.append((pname, out_mf, spec))
                         if not tile_parts:
                             continue
                         mod_idx += 1
