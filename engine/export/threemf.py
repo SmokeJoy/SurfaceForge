@@ -43,7 +43,7 @@ def _stream_write_vertices_and_triangles(writer, mesh: trimesh.Trimesh, *, chunk
     for s0 in range(0, n_v, chunk_rows):
         s1 = min(n_v, s0 + chunk_rows)
         lines = [
-            f'          <vertex x="{v[0]:.15f}" y="{v[1]:.15f}" z="{v[2]:.15f}"/>'
+            f'          <vertex x="{v[0]:.17g}" y="{v[1]:.17g}" z="{v[2]:.17g}"/>'
             for v in verts[s0:s1]
         ]
         writer.write("\n".join(lines))
@@ -82,6 +82,10 @@ def export_multimaterial_3mf(
     center_xy = 0.5 * (all_bounds.min(axis=0)[:2] + all_bounds.max(axis=0)[:2])
     shift_x = float(bed_center_xy[0] - center_xy[0])
     shift_y = float(bed_center_xy[1] - center_xy[1])
+    if abs(shift_x) < 1e-12:
+        shift_x = 0.0
+    if abs(shift_y) < 1e-12:
+        shift_y = 0.0
 
     content_types = """<?xml version="1.0" encoding="UTF-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -151,7 +155,7 @@ def export_multimaterial_3mf(
             writer.write("    </object>\n")
             writer.write("  </resources>\n")
             writer.write("  <build>\n")
-            writer.write(f'    <item objectid="{assembly_id}" transform="1 0 0 0 1 0 0 0 1 {shift_x:.15f} {shift_y:.15f} 0"/>\n')
+            writer.write(f'    <item objectid="{assembly_id}" transform="1 0 0 0 1 0 0 0 1 {shift_x:.17g} {shift_y:.17g} 0"/>\n')
             writer.write("  </build>\n")
             writer.write("</model>\n")
             writer.flush()

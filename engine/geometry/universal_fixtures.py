@@ -200,3 +200,58 @@ def make_dense_curved_shell_1_6m_fixture(nx: int = 520, ny: int = 780) -> dict[s
         "clip_coords": clip_coords,
         "front_seed_face": front_seed_face,
     }
+
+
+def make_adversarial_steep_thin_wall_fixture() -> dict[str, object]:
+    """Generate a watertight oblique/curved shell (~120x100x26 mm) with an abrupt curved inner step/rib
+    creating sub-cell thickness gradients (~1.92 mm near rib transition) for P7-UAT-R5 regression testing.
+    """
+    nx_i, ny_i = 96, 80
+    xs = np.linspace(-60.0, 60.0, nx_i, dtype=np.float64)
+    ys = np.linspace(-50.0, 50.0, ny_i, dtype=np.float64)
+    gx, gy = np.meshgrid(xs, ys)
+    # Convex curved outer dome + steep diagonal shoulder where wall thickness drops from 3.4 mm -> 1.90 mm
+    z_out = 18.0 * np.cos(0.38 * np.pi * gx / 60.0) * np.cos(0.30 * np.pi * gy / 50.0)
+    rib_step = 1.45 * (0.5 + 0.5 * np.tanh((gx + 0.35 * gy - 6.0) / 1.8))
+    wall = 3.35 - rib_step  # 3.35 mm on left, sharp transition to 1.90 mm on right rib shoulder
+    z_in = z_out - wall
+
+    verts = np.vstack([
+        np.column_stack([gx.ravel(), gy.ravel(), z_out.ravel()]),
+        np.column_stack([gx.ravel(), gy.ravel(), z_in.ravel()]),
+    ])
+    off = nx_i * ny_i
+    jj, ii = np.meshgrid(np.arange(ny_i - 1, dtype=np.int64), np.arange(nx_i - 1, dtype=np.int64), indexing="ij")
+    a = (jj * nx_i + ii).ravel()
+    b = a + 1
+    c = a + nx_i + 1
+    d = a + nx_i
+    i0 = np.arange(nx_i - 1, dtype=np.int64)
+    i1 = (ny_i - 1) * nx_i + i0
+    j0 = np.arange(ny_i - 1, dtype=np.int64) * nx_i
+    j1 = j0 + (nx_i - 1)
+    faces = np.vstack([
+        np.column_stack([a, b, c]),
+        np.column_stack([a, c, d]),
+        np.column_stack([off + a, off + c, off + b]),
+        np.column_stack([off + a, off + d, off + c]),
+        np.column_stack([i0, off + i0 + 1, i0 + 1]),
+        np.column_stack([i0, off + i0, off + i0 + 1]),
+        np.column_stack([i1, i1 + 1, off + i1 + 1]),
+        np.column_stack([i1, off + i1 + 1, off + i1]),
+        np.column_stack([j0, j0 + nx_i, off + j0 + nx_i]),
+        np.column_stack([j0, off + j0 + nx_i, off + j0]),
+        np.column_stack([j1, off + j1 + nx_i, j1 + nx_i]),
+        np.column_stack([j1, off + j1, off + j1 + nx_i]),
+    ])
+    mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+    # Apply an oblique 3D rotation to exercise non-axis-aligned transforms & world-space booleans
+    rot = trimesh.transformations.euler_matrix(0.28, -0.34, 0.22, "sxyz")
+    mesh.apply_transform(rot)
+    top_count = 2 * (nx_i - 1) * (ny_i - 1)
+    selected_faces = list(range(top_count))
+    return {
+        "mesh": mesh,
+        "selected_faces": selected_faces,
+        "front_seed_face": top_count // 2,
+    }

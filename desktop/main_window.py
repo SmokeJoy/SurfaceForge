@@ -46,6 +46,7 @@ from desktop.project_io import DecorRegionProjectConfig, FilamentSlotConfig, Stu
 from desktop.runtime_paths import (
     get_autosave_path,
     get_default_exports_dir,
+    get_user_data_dir,
     resolve_output_dir,
     resolve_resource_path,
 )
@@ -149,6 +150,7 @@ class MainWindow(QMainWindow):
         self._loaded_model_path: Path | None = None
         self._pending_model_path: Path | None = None
         self._last_failed_model_msg: str = ""
+        self._last_failed_diagnostic: dict | None = None
         self._active_region_idx: int = 0 if self.project.decor_regions else -1
         self._syncing_region_ui = False
         self._last_exported_3mfs: list[str] = []
@@ -1646,7 +1648,7 @@ class MainWindow(QMainWindow):
         self.txt_report.setPlainText(("\n\n".join([prev, "\n".join(lines)]) if prev else "\n".join(lines)))
         self.statusBar().showMessage("Confronto Pareto SMART HYBRID vs Baseline P0 completato (stimato post-clamp).")
 
-    def _on_run_engine(self) -> None:
+    def _on_run_engine(self, _checked: bool = False, *, conservative_extra_margin_mm: float = 0.0) -> None:
         self._push_undo_snapshot()
         wf_mode = str(getattr(self.project, "selection_workflow_mode", "selected_surfaces") or "selected_surfaces")
         has_sel_faces = any(
@@ -1668,6 +1670,8 @@ class MainWindow(QMainWindow):
         self._last_module_layouts = []
         self._last_preview_3mfs = []
         self._last_nd_result = None
+        self._last_failed_diagnostic = None
+        self.viewport3d.set_problem_cells(None, None, None)
         self.btn_split_plates.setEnabled(False)
         self._set_busy(True)
         self.progress.setValue(0)
@@ -1675,12 +1679,46 @@ class MainWindow(QMainWindow):
             self.project,
             preloaded_mesh=self._loaded_mesh,
             preloaded_raycaster=self._loaded_raycaster,
+            conservative_extra_margin_mm=float(conservative_extra_margin_mm),
         )
         self._engine_worker.progress.connect(self._on_worker_progress)
         self._engine_worker.finished_ok.connect(self._on_engine_finished)
+        self._engine_worker.failed_diagnostic.connect(self._on_engine_failed_diagnostic)
         self._engine_worker.failed.connect(self._on_worker_error)
         self._engine_worker.cancelled.connect(self._on_worker_cancelled)
         self._engine_worker.start()
+
+    def _on_engine_failed_diagnostic(self, diag: dict) -> None:
+        """Preserve active mesh/selection/live artwork and highlight offending zones on 3D geometry gate failure."""
+        self._last_failed_diagnostic = dict(diag or {})
+        reduced = self._last_failed_diagnostic.get("reduced_cells_world_xyz") or []
+        excluded = self._last_failed_diagnostic.get("excluded_cells_world_xyz") or []
+        failed = self._last_failed_diagnostic.get("failed_cells_world_xyz") or []
+        self.viewport3d.set_problem_cells(reduced, excluded, failed)
+        awr = self._last_failed_diagnostic.get("adaptive_wall_repair") or {}
+        ca = self._last_failed_diagnostic.get("collision_audit") or {}
+        rep_txt = (
+            "=== GATE GEOMETRICO FALLITO (EXPORT 3MF BLOCCATO) ===\n"
+            f"Selezione 3D e anteprima live preservate (nessun export obsoleto emesso).\n"
+            f"Zone Critiche evidenziate in 3D: ridotte={len(reduced)}, escluse={len(excluded)}, fallite={len(failed)}.\n"
+            f"Errori:\n" + "\n".join(f" - {f}" for f in (self._last_failed_diagnostic.get("failures") or [])) + "\n\n"
+            f"Adattamento Locale Spessore:\n{json.dumps({k: v for k, v in awr.items() if 'world_xyz' not in k}, indent=2)}\n\n"
+            f"Audit Volumi & Complementarità:\n{json.dumps(ca, indent=2)}\n"
+        )
+        self.txt_report.setPlainText(rep_txt)
+        self.statusBar().showMessage(
+            f"Gate geometrico fallito: evidenziate {len(failed)} celle critiche in 3D (anteprima preservata)."
+        )
+
+    def save_last_diagnostic_report(self, out_dir: Path | str | None = None) -> Path | None:
+        """Persist last failed diagnostic bundle cleanly inside local user data directory."""
+        if not self._last_failed_diagnostic:
+            return None
+        target_dir = Path(out_dir) if out_dir is not None else (get_user_data_dir() / "diagnostics")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        out_path = target_dir / "last_geometry_gate_diagnostic.json"
+        out_path.write_text(json.dumps(self._last_failed_diagnostic, indent=2), encoding="utf-8")
+        return out_path
 
     def _on_split_plates(self) -> None:
         if self._last_nd_result is None:
@@ -1817,12 +1855,21 @@ class MainWindow(QMainWindow):
         stage_prof = res.get("stage_profile") or {}
         be_details = res.get("compute_backend_details") or {}
         cov_audit = res.get("coverage_audit") or {}
+        awr_ok = res.get("adaptive_wall_repair") or {}
+        self._last_failed_diagnostic = None
+        self.viewport3d.set_problem_cells(
+            awr_ok.get("reduced_cells_world_xyz"),
+            awr_ok.get("excluded_cells_world_xyz"),
+            awr_ok.get("failed_cells_world_xyz"),
+        )
+        awr_summary = {k: v for k, v in awr_ok.items() if "world_xyz" not in k}
         rep_txt = (
             f"=== REPORT VERIFICA FUNZIONALE ({res['elapsed_s']} s | {res['engine_used']} | backend={res.get('compute_backend_used', 'cpu')}) ===\n"
             f"Export Kind: {res.get('export_kind', 'unknown')} | Fit Macchina Certificato: {res.get('machine_fit_certified', False)}\n"
             f"Backend Calcolo (dettaglio): {json.dumps(be_details, indent=2)}\n"
             f"RAM Process Tree WS: {stage_prof.get('process_tree_ws_mb', 'N/D')} MB | Low-Memory Mode: {cov_audit.get('low_memory_mode', False)}\n"
-            f"Backend per Fase: {json.dumps(stage_prof.get('per_stage_backends', {}), indent=2)}\n\n"
+            f"Backend per Fase: {json.dumps(stage_prof.get('per_stage_backends', {}), indent=2)}\n"
+            f"Adattamento Locale Spessore: {json.dumps(awr_summary, indent=2)}\n\n"
             f"Copertura Proiezione:\n{json.dumps(cov_audit, indent=2)}\n\n"
             f"Profilo Risorse & Fasi:\n{json.dumps(stage_prof, indent=2)}\n\n"
             f"Regioni & Facce Intatte:\n{json.dumps({'region_audit': res.get('region_audit', {}), 'unselected_faces_intact': res.get('unselected_faces_intact', {})}, indent=2)}\n\n"
@@ -1889,5 +1936,27 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         LOGGER.error("Errore worker: %s", msg)
         if os.environ.get("SURFACEFORGE_NO_DIALOGS") != "1":
-            QMessageBox.critical(self, "Errore SurfaceForge", msg)
+            if self._last_failed_diagnostic is not None:
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Critical)
+                box.setWindowTitle("Gate Geometrico Bloccato — Azioni Diagnostiche")
+                box.setText(
+                    "L'esportazione 3MF è stata bloccata per proteggere l'integrità strutturale.\n"
+                    "Le zone critiche sono evidenziate in rosso/ambra nella vista 3D e la selezione resta attiva.\n\n"
+                    + msg
+                )
+                btn_recalc = box.addButton("Ricalcola Conservativamente (+0.10 mm)", QMessageBox.ButtonRole.AcceptRole)
+                btn_save = box.addButton("Salva Report Diagnostico Locale", QMessageBox.ButtonRole.ActionRole)
+                box.addButton("Chiudi", QMessageBox.ButtonRole.RejectRole)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked is btn_save:
+                    saved_p = self.save_last_diagnostic_report()
+                    if saved_p is not None:
+                        self.statusBar().showMessage(f"Report diagnostico locale salvato: {saved_p}")
+                elif clicked is btn_recalc:
+                    self._on_run_engine(conservative_extra_margin_mm=0.10)
+                    return
+            else:
+                QMessageBox.critical(self, "Errore SurfaceForge", msg)
         self.statusBar().showMessage("Operazione interrotta con errore.")

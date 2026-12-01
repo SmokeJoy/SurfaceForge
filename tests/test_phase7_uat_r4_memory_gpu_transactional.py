@@ -83,6 +83,7 @@ def test_r4_advisory_low_memory_mode_halves_chunks(monkeypatch: pytest.MonkeyPat
 
 
 def test_r4_transactional_mainwindow_rollback_on_low_ram(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("SURFACEFORGE_USER_DATA_DIR", str(tmp_path / "user_data"))
     from PySide6.QtWidgets import QApplication
     from desktop.main_window import MainWindow
     import engine.compute.resource_monitor as rm

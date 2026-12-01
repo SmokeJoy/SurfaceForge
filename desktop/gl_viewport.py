@@ -287,6 +287,11 @@ class GLMeshCanvas(QtOpenGLWidgets.QOpenGLWidget):
         self._material_parts_dirty = False
         self._material_parts_gpu: list[_MaterialPartGpuItem] = []
 
+        self._pending_problem_markers: tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None] = (None, None, None)
+        self._problem_markers_dirty = False
+        self._problem_markers_gpu: _MeshGpuBuffers | None = None
+        self._show_problem_cells = True
+
         # View and state controls
         self._view_mode = "original_solid"
         self._wireframe = False
@@ -337,6 +342,8 @@ class GLMeshCanvas(QtOpenGLWidgets.QOpenGLWidget):
             total += item.vram_bytes
         for part in self._material_parts_gpu:
             total += part.buffers.vram_bytes
+        if self._problem_markers_gpu is not None:
+            total += self._problem_markers_gpu.vram_bytes
         return float(total) / (1024.0 * 1024.0)
 
     def set_camera(
@@ -474,6 +481,27 @@ class GLMeshCanvas(QtOpenGLWidgets.QOpenGLWidget):
     def clear_final_solid_meshes(self) -> None:
         self._pending_material_parts = []
         self._material_parts_dirty = True
+        self.update()
+
+    def set_problem_markers(
+        self,
+        reduced_xyz: np.ndarray | list[list[float]] | None = None,
+        excluded_xyz: np.ndarray | list[list[float]] | None = None,
+        failed_xyz: np.ndarray | list[list[float]] | None = None,
+    ) -> None:
+        """Upload 3D octahedron markers highlighting depth-reduced (amber) and excluded/failed (red) cells."""
+        def _norm(arr) -> np.ndarray | None:
+            if arr is None or len(arr) == 0:
+                return None
+            out = np.asarray(arr, dtype=np.float32).reshape(-1, 3)
+            return out[:1500] if len(out) > 1500 else out
+
+        self._pending_problem_markers = (_norm(reduced_xyz), _norm(excluded_xyz), _norm(failed_xyz))
+        self._problem_markers_dirty = True
+        self.update()
+
+    def set_show_problem_cells(self, show: bool) -> None:
+        self._show_problem_cells = bool(show)
         self.update()
 
     # ------------------------------------------------------------------
@@ -627,6 +655,8 @@ class GLMeshCanvas(QtOpenGLWidgets.QOpenGLWidget):
         self._hover_gpu = None
         self._destroy_overlays_gpu()
         self._destroy_material_parts_gpu()
+        self._destroy_mesh_gpu(self._problem_markers_gpu)
+        self._problem_markers_gpu = None
         self._pick_fbo = None
         self._pick_image_cache = None
         self._pick_cache_valid = False
@@ -917,6 +947,57 @@ class GLMeshCanvas(QtOpenGLWidgets.QOpenGLWidget):
 
         self._upload_overlays_if_dirty()
         self._upload_material_parts_if_dirty()
+        self._upload_problem_markers_if_dirty()
+
+    def _upload_problem_markers_if_dirty(self) -> None:
+        if not self._problem_markers_dirty:
+            return
+        self._problem_markers_dirty = False
+        self._destroy_mesh_gpu(self._problem_markers_gpu)
+        self._problem_markers_gpu = None
+        red_pts, exc_pts, fail_pts = self._pending_problem_markers
+        groups: list[tuple[np.ndarray, tuple[float, float, float], float]] = []
+        r_base = max(0.85, 0.008 * float(self._radius))
+        if red_pts is not None and len(red_pts) > 0:
+            groups.append((red_pts, (0.98, 0.76, 0.14), r_base))
+        if exc_pts is not None and len(exc_pts) > 0:
+            groups.append((exc_pts, (0.95, 0.36, 0.22), r_base * 1.1))
+        if fail_pts is not None and len(fail_pts) > 0:
+            groups.append((fail_pts, (0.98, 0.16, 0.16), r_base * 1.35))
+        if not groups:
+            return
+
+        unit_v = np.array(
+            [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]],
+            dtype=np.float32,
+        )
+        unit_f = np.array(
+            [[0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4], [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5]],
+            dtype=np.uint32,
+        )
+        v_list: list[np.ndarray] = []
+        n_list: list[np.ndarray] = []
+        c_list: list[np.ndarray] = []
+        f_list: list[np.ndarray] = []
+        v_off = 0
+        for pts, rgb, rad in groups:
+            n_pts = len(pts)
+            verts = pts[:, None, :] + unit_v[None, :, :] * float(rad)
+            nrms = np.broadcast_to(unit_v[None, :, :], (n_pts, 6, 3)).copy()
+            cols = np.empty((n_pts, 6, 3), dtype=np.float32)
+            cols[..., 0], cols[..., 1], cols[..., 2] = rgb
+            faces = unit_f[None, :, :] + (np.arange(n_pts, dtype=np.uint32) * 6 + np.uint32(v_off))[:, None, None]
+            v_list.append(verts.reshape(-1, 3))
+            n_list.append(nrms.reshape(-1, 3))
+            c_list.append(cols.reshape(-1, 3))
+            f_list.append(faces.reshape(-1, 3))
+            v_off += n_pts * 6
+        self._problem_markers_gpu = self._upload_indexed_mesh(
+            np.vstack(v_list),
+            np.vstack(n_list),
+            np.vstack(c_list),
+            np.vstack(f_list),
+        )
 
     # ------------------------------------------------------------------
     # Rendering
@@ -1031,6 +1112,24 @@ class GLMeshCanvas(QtOpenGLWidgets.QOpenGLWidget):
                 self._prog_overlay.release()
                 gl.glDisable(_GL_POLYGON_OFFSET_FILL)
                 gl.glDisable(_GL_BLEND)
+
+        if self._show_problem_cells and self._problem_markers_gpu is not None:
+            gl.glPolygonMode(_GL_FRONT_AND_BACK, _GL_FILL)
+            gl.glEnable(_GL_POLYGON_OFFSET_FILL)
+            gl.glPolygonOffset(-3.0, -3.0)
+            self._prog_mesh.bind()
+            self._prog_mesh.setUniformValue("u_mvp", mvp)
+            self._prog_mesh.setUniformValue("u_model_view", mv)
+            gl.glUniform1f(self._prog_mesh.uniformLocation("u_z_clip_max"), float(z_cut))
+            gl.glUniform1i(self._prog_mesh.uniformLocation("u_use_clip"), int(use_clip))
+            gl.glUniform1i(self._prog_mesh.uniformLocation("u_unlit"), 1)
+            gl.glUniform1f(self._prog_mesh.uniformLocation("u_alpha"), 1.0)
+            gl.glUniform1i(self._prog_mesh.uniformLocation("u_use_override_color"), 0)
+            self._problem_markers_gpu.vao.bind()
+            gl.glDrawElements(_GL_TRIANGLES, self._problem_markers_gpu.index_count, _GL_UNSIGNED_INT, shiboken6.VoidPtr(0))
+            self._problem_markers_gpu.vao.release()
+            self._prog_mesh.release()
+            gl.glDisable(_GL_POLYGON_OFFSET_FILL)
 
         gl.glPolygonMode(_GL_FRONT_AND_BACK, _GL_FILL)
 

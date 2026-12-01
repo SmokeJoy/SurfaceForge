@@ -318,6 +318,7 @@ class EngineRunWorker(QThread):
     progress = Signal(int, str)
     finished_ok = Signal(dict)
     failed = Signal(str)
+    failed_diagnostic = Signal(dict)
     cancelled = Signal()
 
     def __init__(
@@ -326,11 +327,13 @@ class EngineRunWorker(QThread):
         *,
         preloaded_mesh: trimesh.Trimesh | None = None,
         preloaded_raycaster: SharedMeshRaycaster | None = None,
+        conservative_extra_margin_mm: float = 0.0,
     ) -> None:
         super().__init__()
         self.project = project
         self._preloaded_mesh = preloaded_mesh
         self._preloaded_raycaster = preloaded_raycaster
+        self._conservative_extra_margin_mm = float(conservative_extra_margin_mm)
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -514,6 +517,7 @@ class EngineRunWorker(QThread):
                         compute_backend=requested_backend,
                         memory_guard=budget,
                         profiler=profiler,
+                        conservative_extra_margin_mm=self._conservative_extra_margin_mm,
                     )
                 else:
                     nx = 84
@@ -561,6 +565,7 @@ class EngineRunWorker(QThread):
                         orig_manifold=orig_mf,
                         compute_backend=requested_backend,
                         raycaster=raycaster,
+                        conservative_extra_margin_mm=self._conservative_extra_margin_mm,
                     )
                     profiler.end("projection_booleans")
 
@@ -570,6 +575,19 @@ class EngineRunWorker(QThread):
 
                 # Block export strictly if any geometry/overlap/wall gate failed
                 if not nd_res.gate_passed:
+                    awr_fail = dict((nd_res.thickness_audit or {}).get("adaptive_wall_repair") or {})
+                    diag_payload = {
+                        "failures": list(nd_res.gate_failures),
+                        "collision_audit": dict(nd_res.collision_audit or {}),
+                        "thickness_audit": dict(nd_res.thickness_audit or {}),
+                        "region_audit": list(nd_res.region_audit or []) if isinstance(nd_res.region_audit, list) else nd_res.region_audit,
+                        "stage_profile": profiler.summary(),
+                        "adaptive_wall_repair": awr_fail,
+                        "reduced_cells_world_xyz": list(awr_fail.get("reduced_cells_world_xyz") or []),
+                        "excluded_cells_world_xyz": list(awr_fail.get("excluded_cells_world_xyz") or []),
+                        "failed_cells_world_xyz": list(awr_fail.get("failed_cells_world_xyz") or []),
+                    }
+                    self.failed_diagnostic.emit(diag_payload)
                     raise GeometryGateError(
                         "Gate geometrico P0 FALLITO (export 3MF bloccato): " + "; ".join(nd_res.gate_failures)
                     )
@@ -681,6 +699,7 @@ class EngineRunWorker(QThread):
                     "smart_hybrid_stats": nd_res.smart_hybrid_stats,
                     "collision_audit": nd_res.collision_audit,
                     "thickness_audit": nd_res.thickness_audit,
+                    "adaptive_wall_repair": (nd_res.thickness_audit or {}).get("adaptive_wall_repair", {}),
                     "pre_repair_audit": nd_res.pre_repair_audit,
                     "region_audit": reg_audit,
                     "coverage_audit": coverage_summary,

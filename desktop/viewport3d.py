@@ -89,6 +89,7 @@ class Viewport3DWidget(QWidget):
 
         self._show_split_overlay: bool = True
         self._show_protected: bool = True
+        self._show_problem_cells: bool = True
         self._wireframe: bool = False
         self._show_uv_mode: bool = False
         self._show_distortion: bool = False
@@ -260,10 +261,14 @@ class Viewport3DWidget(QWidget):
         self.chk_prot = QCheckBox("Zone Protette")
         self.chk_prot.setChecked(True)
         self.chk_prot.toggled.connect(self._toggle_prot)
+        self.chk_problem_cells = QCheckBox("Zone Critiche")
+        self.chk_problem_cells.setChecked(True)
+        self.chk_problem_cells.toggled.connect(self._toggle_problem_cells)
         self.chk_drag_img = QCheckBox("Muovi Artwork")
         self.chk_drag_img.toggled.connect(self._toggle_drag_img)
         bar3.addWidget(self.chk_split)
         bar3.addWidget(self.chk_prot)
+        bar3.addWidget(self.chk_problem_cells)
         bar3.addWidget(self.chk_drag_img)
 
         bar3.addWidget(QLabel("Sezione Z:"))
@@ -387,6 +392,12 @@ class Viewport3DWidget(QWidget):
 
     def _toggle_prot(self, checked: bool) -> None:
         self._show_protected = checked
+        self._render()
+
+    def _toggle_problem_cells(self, checked: bool) -> None:
+        self._show_problem_cells = checked
+        if self._gl_canvas is not None:
+            self._gl_canvas.set_show_problem_cells(checked)
         self._render()
 
     def _toggle_wireframe(self, checked: bool) -> None:
@@ -676,6 +687,25 @@ class Viewport3DWidget(QWidget):
         self.cb_layer.setCurrentIndex(idx if idx >= 0 else 0)
         self._active_layer_filter = self.cb_layer.currentText()
         self.cb_layer.blockSignals(False)
+        self._render()
+
+    def set_problem_cells(
+        self,
+        reduced_xyz: np.ndarray | list[list[float]] | None = None,
+        excluded_xyz: np.ndarray | list[list[float]] | None = None,
+        failed_xyz: np.ndarray | list[list[float]] | None = None,
+    ) -> None:
+        """Display color-coded visual map of locally depth-reduced, excluded, or failed cells on the 3D surface."""
+        def _to_centered(pts) -> np.ndarray | None:
+            if pts is None or len(pts) == 0:
+                return None
+            return np.asarray(pts, dtype=np.float64).reshape(-1, 3) - self._center
+
+        self._problem_reduced_pts = _to_centered(reduced_xyz)
+        bad_parts = [p for p in (_to_centered(excluded_xyz), _to_centered(failed_xyz)) if p is not None and len(p) > 0]
+        self._problem_bad_pts = np.vstack(bad_parts) if bad_parts else None
+        if self._gl_canvas is not None:
+            self._gl_canvas.set_problem_markers(reduced_xyz, excluded_xyz, failed_xyz)
         self._render()
 
     def set_mesh_data(
@@ -1311,6 +1341,9 @@ class Viewport3DWidget(QWidget):
                     _overlay(self._protected_points, (244, 158, 11))
                 if self._show_split_overlay:
                     _overlay(self._split_points, (0, 230, 255))
+                if self._show_problem_cells:
+                    _overlay(getattr(self, "_problem_reduced_pts", None), (250, 194, 35))
+                    _overlay(getattr(self, "_problem_bad_pts", None), (245, 56, 56))
 
             qimg = QImage(arr.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
             pix = QPixmap.fromImage(qimg)
