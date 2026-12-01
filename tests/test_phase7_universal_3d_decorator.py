@@ -328,6 +328,7 @@ def test_u5_unsupported_cavity_undercut_fails_closed_without_destructive_fallbac
 def test_u6_studio_gui_universal_workflow_headless_e2e(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", os.environ.get("QT_QPA_PLATFORM", "offscreen"))
     monkeypatch.setenv("SURFACEFORGE_NO_DIALOGS", "1")
+    monkeypatch.setenv("SURFACEFORGE_USER_DATA_DIR", str(tmp_path / "userdata"))
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from desktop.main_window import MainWindow

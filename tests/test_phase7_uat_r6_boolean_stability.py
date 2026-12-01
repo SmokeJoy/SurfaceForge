@@ -393,6 +393,9 @@ def test_r6_reload_3mf_negative_overlap_fails_closed(tmp_path: Path) -> None:
         def __xor__(self, other):
             return _NegInter()
 
+        def simplify(self, tol: float = 0.0):
+            return _ProxyMf(self._inner.simplify(tol))
+
     orig_batch = m3d.Manifold.batch_boolean
 
     def _spy_t2m_neg(g, allow_repair=False):

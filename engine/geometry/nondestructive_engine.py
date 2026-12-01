@@ -1311,28 +1311,50 @@ def _reload_3mf_manifolds_and_verify(
                 continue
             if not inter.is_empty():
                 raw_iv = float(inter.volume())
+                local_fails: list[str] = []
                 iv, ok_iv = _check_signed_volume_constituent(
-                    raw_iv, f"reloaded_overlap_{i}_{j}", failures=failures
+                    raw_iv, f"reloaded_overlap_{i}_{j}", failures=local_fails
                 )
-                if not ok_iv or iv is None:
-                    reloaded_overlaps_valid = False
-                    continue
-                if iv > MAX_OVERLAP_ABS_MM3:
-                    # XML roundtrip strips shared originalID; confirm with 0.1nm tolerance harmonization only if simplified overlap is valid too
-                    inter_s = _get_simp(i) ^ _get_simp(j)
-                    if inter_s.status() == m3d.Error.NoError:
+                if (not ok_iv or iv is None) or iv > MAX_OVERLAP_ABS_MM3:
+                    # XML roundtrip strips shared originalID; confirm via volume-preserving 0.1nm harmonization
+                    vol_i = float(mfs[i].volume())
+                    vol_j = float(mfs[j].volume())
+                    si = _get_simp(i)
+                    sj = _get_simp(j)
+                    vol_preserved = (
+                        vol_i > 0.0
+                        and vol_j > 0.0
+                        and abs(float(si.volume()) - vol_i) <= 1e-4
+                        and abs(float(sj.volume()) - vol_j) <= 1e-4
+                    )
+                    inter_s = (si ^ sj) if vol_preserved else m3d.Manifold()
+                    if vol_preserved and inter_s.status() == m3d.Error.NoError:
                         raw_ivs = float(inter_s.volume()) if not inter_s.is_empty() else 0.0
+                        simp_fails: list[str] = []
                         ivs, ok_ivs = _check_signed_volume_constituent(
-                            raw_ivs, f"reloaded_simplified_overlap_{i}_{j}", failures=failures
+                            raw_ivs, f"reloaded_simplified_overlap_{i}_{j}", failures=simp_fails
                         )
-                        if ok_ivs and ivs is not None:
+                        if ok_ivs and ivs is not None and ivs <= MAX_OVERLAP_ABS_MM3:
+                            iv = ivs
+                            ok_iv = True
+                        elif not ok_iv or iv is None:
+                            reloaded_overlaps_valid = False
+                            failures.extend(local_fails)
+                            failures.extend(simp_fails)
+                        elif ok_ivs and ivs is not None:
                             iv = min(iv, ivs)
                         else:
                             reloaded_overlaps_valid = False
+                            failures.extend(simp_fails)
                     else:
                         reloaded_overlaps_valid = False
-                        failures.append(f"3MF reloaded simplified overlap {i}^{j} returned invalid status {inter_s.status()}.")
-                max_pw = max(max_pw, iv)
+                        failures.extend(local_fails)
+                        if vol_preserved and inter_s.status() != m3d.Error.NoError:
+                            failures.append(
+                                f"3MF reloaded simplified overlap {i}^{j} returned invalid status {inter_s.status()}."
+                            )
+                if ok_iv and iv is not None:
+                    max_pw = max(max_pw, iv)
 
     per_slot_sym_diff: dict[int, float] = {}
     exp_slots_clean: dict[int, m3d.Manifold] = {}
