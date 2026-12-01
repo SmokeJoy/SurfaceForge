@@ -45,6 +45,7 @@ from engine.optics.beer_lambert import Filament
 from engine.optics.metrics import evaluate_image_metrics
 from engine.optics.multifilament import (
     build_multifilament_gamut,
+    get_last_optical_backend_info,
     match_image_adaptive_swap_budget,
     match_image_to_gamut,
 )
@@ -234,11 +235,19 @@ class MeshPrepWorker(QThread):
     finished_ok = Signal(dict)
     failed = Signal(str)
 
-    def __init__(self, model_path: str | Path, *, ram_limit_gb: float = 8.0, min_free_gb: float = 6.0) -> None:
+    def __init__(
+        self,
+        model_path: str | Path,
+        *,
+        ram_limit_gb: float = 8.0,
+        min_free_gb: float = 6.0,
+        emergency_free_gb: float = 1.5,
+    ) -> None:
         super().__init__()
         self.model_path = Path(model_path)
         self.ram_limit_gb = float(ram_limit_gb)
         self.min_free_gb = float(min_free_gb)
+        self.emergency_free_gb = float(emergency_free_gb)
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -251,41 +260,51 @@ class MeshPrepWorker(QThread):
                 preview_ram_limit_gb=self.ram_limit_gb,
                 final_ram_limit_gb=max(self.ram_limit_gb * 2.0, 16.0),
                 min_system_free_gb=self.min_free_gb,
+                emergency_system_free_gb=self.emergency_free_gb,
             )
-            profiler.begin("mesh_load", backend="cpu")
-            self.progress.emit(15, f"Caricamento modello {self.model_path.name}...")
+            if not self.model_path.is_file():
+                raise FileNotFoundError(f"Modello 3D non trovato: {self.model_path}")
+
+            file_mb = self.model_path.stat().st_size / (1024.0 * 1024.0)
+            est_load_mb = max(32.0, file_mb * 3.5)
+            gc.collect()
+            budget.preflight_check("mesh_load_preflight", estimated_mb=est_load_mb, mode="preview")
+
+            profiler.begin("mesh_load", backend="cpu_trimesh_lazy")
+            self.progress.emit(15, f"Caricamento progressivo modello {self.model_path.name} ({file_mb:.1f} MB)...")
             loaded = trimesh.load(self.model_path, force="mesh")
             if isinstance(loaded, trimesh.Scene):
                 parts = [g for g in loaded.geometry.values() if len(g.vertices) > 0]
                 loaded = trimesh.util.concatenate(parts) if parts else trimesh.Trimesh()
             if len(loaded.faces) == 0:
                 raise ValueError(f"La mesh {self.model_path} non contiene triangoli.")
+            # Release non-essential intermediate trimesh caches immediately
+            loaded._cache.clear()
             profiler.end("mesh_load")
             budget.check_memory("mesh_load", mode="preview")
             if self._cancelled:
                 return
 
-            profiler.begin("selection_index", backend="cpu")
-            self.progress.emit(55, f"Indicizzazione selezione CSR ({len(loaded.faces):,} facce)...")
+            profiler.begin("mesh_identity_sha256", backend="cpu_chunked_hash")
+            self.progress.emit(65, f"Calcolo identita SHA256 a blocchi ({len(loaded.faces):,} facce)...")
             sha = str(compute_mesh_identity(loaded)["mesh_sha256"])
-            get_mesh_selection_index(loaded)
-            profiler.end("selection_index")
+            profiler.end("mesh_identity_sha256")
             if self._cancelled:
                 return
 
-            profiler.begin("raycaster_init", backend="cpu")
-            self.progress.emit(85, "Inizializzazione BVH raycaster condiviso...")
-            raycaster = SharedMeshRaycaster(loaded)
-            profiler.end("raycaster_init")
-            budget.check_memory("raycaster_init", mode="preview")
+            # Lazy strategy: CSR adjacency builds on first patch pick; BVH builds only on demand for CPU pick/engine
+            raycaster = SharedMeshRaycaster(loaded, default_chunk_size=budget.recommended_ray_chunk_size())
+            gc.collect()
 
-            self.progress.emit(100, "Modello pronto per selezione GPU/CPU.")
+            self.progress.emit(100, "Modello pronto (indice CSR & BVH on-demand).")
             self.finished_ok.emit(
                 {
                     "mesh": loaded,
                     "raycaster": raycaster,
                     "mesh_sha256": sha,
                     "model_path": str(self.model_path),
+                    "low_memory_mode": budget.low_memory_mode,
+                    "budget_warnings": list(budget.warnings),
                     "stage_profile": profiler.summary(),
                 }
             )
@@ -376,14 +395,24 @@ class EngineRunWorker(QThread):
                 if not raw_decor_regions and not img_p.is_file():
                     raise FileNotFoundError(f"Immagine non trovata: {img_p}")
 
-                budget.check_memory("pre_load", mode="final")
-                profiler.begin("load_prep", backend="cpu")
+                file_mb = model_p.stat().st_size / (1024.0 * 1024.0)
+                est_need_mb = 32.0 if (self._preloaded_mesh is not None and len(self._preloaded_mesh.faces) > 0) else max(32.0, file_mb * 3.5)
+                budget.preflight_check("pre_load", estimated_mb=est_need_mb, mode="final")
+                profiler.begin("load_prep", backend="cpu_manifold3d_cpp")
                 if self._preloaded_mesh is not None and len(self._preloaded_mesh.faces) > 0:
                     orig_mesh = self._preloaded_mesh
-                    raycaster = self._preloaded_raycaster or SharedMeshRaycaster(orig_mesh)
+                    raycaster = self._preloaded_raycaster or SharedMeshRaycaster(
+                        orig_mesh, default_chunk_size=budget.recommended_ray_chunk_size()
+                    )
                 else:
                     orig_mesh = trimesh.load(model_p, force="mesh")
-                    raycaster = SharedMeshRaycaster(orig_mesh)
+                    raycaster = SharedMeshRaycaster(orig_mesh, default_chunk_size=budget.recommended_ray_chunk_size())
+                raycaster.default_chunk_size = budget.recommended_ray_chunk_size()
+                budget.preflight_check(
+                    "pre_manifold",
+                    estimated_mb=max(16.0, float(len(orig_mesh.faces)) * 0.0004),
+                    mode="final",
+                )
                 orig_mf = trimesh_to_manifold(orig_mesh, allow_repair=True)
                 profiler.end("load_prep")
                 budget.check_memory("post_load", mode="final")
@@ -482,7 +511,7 @@ class EngineRunWorker(QThread):
                         progress_cb=lambda pct, msg: self.progress.emit(min(76, 52 + int(0.24 * pct)), msg),
                         cancel_cb=lambda: bool(self._cancelled),
                         raycaster=raycaster,
-                        compute_backend=resolved_backend["backend"],
+                        compute_backend=requested_backend,
                         memory_guard=budget,
                         profiler=profiler,
                     )
@@ -530,7 +559,7 @@ class EngineRunWorker(QThread):
                         image_transform=(off_xy, img_sc, img_rot),
                         smart_hybrid_config=sh_cfg,
                         orig_manifold=orig_mf,
-                        compute_backend=resolved_backend["backend"],
+                        compute_backend=requested_backend,
                         raycaster=raycaster,
                     )
                     profiler.end("projection_booleans")
@@ -546,11 +575,11 @@ class EngineRunWorker(QThread):
                     )
 
                 export_mode = str(getattr(self.project, "export_mode", "integral") or "integral")
-                use_bed_export = (export_mode == "split_for_printer") or (not raw_decor_regions)
-                profiler.begin("export_3mf", backend="cpu")
+                use_bed_export = export_mode == "split_for_printer"
+                profiler.begin("export_3mf", backend="cpu_streaming_xml")
                 if use_bed_export:
                     printer_prof = resolve_project_printer_profile(self.project)
-                    auto_split_flag = True if export_mode == "split_for_printer" else bool(self.project.auto_split_kobra3)
+                    auto_split_flag = bool(self.project.auto_split_kobra3)
                     self.progress.emit(78, f"Preparazione piatti ({printer_prof.name}), splitting & roundtrip 3MF...")
                     split_info = split_nondestructive_assembly_to_bed(
                         nd_res,
@@ -613,13 +642,25 @@ class EngineRunWorker(QThread):
                 else:
                     reg_list = []
                     reg_audit = []
+                grid_infos = [r.get("grid_info") for r in reg_list if isinstance(r.get("grid_info"), dict)]
+                req_res = grid_infos[0].get("requested_mm_per_px") if grid_infos else getattr(self.project, "resolution_mm_per_px", None)
+                eff_u = float(sum(float(g.get("effective_mm_per_px_u", 0.0)) for g in grid_infos) / len(grid_infos)) if grid_infos else None
+                eff_v = float(sum(float(g.get("effective_mm_per_px_v", 0.0)) for g in grid_infos) / len(grid_infos)) if grid_infos else None
+                clamped_any = any(bool(g.get("clamped_by_budget", False)) for g in grid_infos)
                 coverage_summary = {
                     "painted_coverage_pct": float(
                         sum(float(r.get("painted_coverage_pct", 0.0)) for r in reg_list) / max(len(reg_list), 1)
                     ) if reg_list else 100.0,
+                    "coverage_metric_scope": "sampled_valid_grid_cells_not_exhaustive_triangles",
                     "low_coverage_warning": any(bool(r.get("low_coverage_warning", False)) for r in reg_list),
                     "unpaintable_cells": int(sum(int(r.get("unpaintable_cells", 0)) for r in reg_list)),
                     "paint_cells_count": int(sum(int(r.get("paint_cells_count", r.get("paint_cells", 0))) for r in reg_list)),
+                    "requested_mm_per_px": req_res,
+                    "effective_mm_per_px_u": round(eff_u, 4) if eff_u is not None else None,
+                    "effective_mm_per_px_v": round(eff_v, 4) if eff_v is not None else None,
+                    "clamped_by_budget": clamped_any,
+                    "low_memory_mode": budget.low_memory_mode,
+                    "budget_warnings": list(budget.warnings),
                 }
 
                 del orig_mf
@@ -655,7 +696,8 @@ class EngineRunWorker(QThread):
                     "nrms_3d": nrms_3d,
                     "material_layers": layers,
                     "protected_pts": prot_pts,
-                    "compute_backend_used": resolved_backend["backend"],
+                    "compute_backend_used": str(get_last_optical_backend_info().get("actual_backend", resolved_backend["backend"])),
+                    "compute_backend_details": get_last_optical_backend_info(),
                     "stage_profile": profiler.summary(),
                 })
                 return

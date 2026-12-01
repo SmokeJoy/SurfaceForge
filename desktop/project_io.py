@@ -118,6 +118,7 @@ class StudioProject:
             use_nondestructive_engine=True,
             min_structural_wall_mm=1.60,
             selection_workflow_mode="legacy_axis",
+            export_mode="split_for_printer",
             filaments=fils,
             notes="Demo SurfaceForge Studio v0.2 Beta Candidate. Motore booleano non-distruttivo attivo; parametri filamenti simulated fino a misura reale Coupon V1/V2.",
         )

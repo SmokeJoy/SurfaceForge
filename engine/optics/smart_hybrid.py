@@ -262,6 +262,7 @@ def optimize_smart_hybrid_states(
     roi_defined: bool = False,
     config: SmartHybridConfig | None = None,
     structural_idx: int = 0,
+    compute_backend: str = "gpu_auto",
 ) -> tuple[np.ndarray, np.ndarray, dict[str, object]]:
     """Optimize filament states with explicit ROI protection & per-Z-layer background slot pruning."""
     cfg = config or SMART_HYBRID_CANDIDATES["SMART_BALANCED"]
@@ -272,6 +273,7 @@ def optimize_smart_hybrid_states(
         gamut,
         top_k_ciede2000=8,
         selective_dither_de_threshold=cfg.roi_dither_de,
+        compute_backend=compute_backend,
     )
 
     if cfg.name == "P0_BASELINE" or (cfg.layer_prune_de_budget <= 0.0 and cfg.bg_swap_penalty_de <= 0.0 and not cfg.bg_direct_only):

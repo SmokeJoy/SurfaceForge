@@ -143,6 +143,19 @@ def build_multifilament_gamut(
     )
 
 
+_LAST_OPTICAL_BACKEND_INFO: dict[str, object] = {
+    "requested": "cpu_numpy",
+    "actual_backend": "cpu_numpy",
+    "fallback_triggered": False,
+    "reason": "default",
+}
+
+
+def get_last_optical_backend_info() -> dict[str, object]:
+    """Return telemetry about the actual backend used by the most recent optical gamut match."""
+    return dict(_LAST_OPTICAL_BACKEND_INFO)
+
+
 def match_image_to_gamut(
     target_srgb: np.ndarray,
     gamut: MultiFilamentGamut,
@@ -152,25 +165,54 @@ def match_image_to_gamut(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Match an (H, W, 3) sRGB image to the optical LUT using CIELAB k-NN + CIEDE2000 refinement.
 
-    When ``compute_backend`` is ``"gpu_auto"`` or ``"gpu"``, accelerates the CIELAB top-K candidate
-    search via OpenGL 4.3 Compute on supported GPUs with automatic chunked CPU fallback and identical
-    exact CIEDE2000 refinement.
+    When ``compute_backend`` is ``"gpu_auto"`` or ``"gpu_force"``, uses OpenGL 4.3 Compute CIEDE2000
+    above the measured workload crossover with automatic CPU fallback and honest backend telemetry.
     Returns ``(state_indices (H, W), simulated_srgb (H, W, 3))``.
     """
+    global _LAST_OPTICAL_BACKEND_INFO
     h, w, _ = target_srgb.shape
+    k = min(top_k_ciede2000, len(gamut.lab))
+    req_b = str(compute_backend or "cpu").strip().lower()
+    use_gpu_path = req_b in {"gpu_auto", "gpu_force", "gpu", "gpu_opengl_compute"}
+
+    if use_gpu_path and selective_dither_de_threshold <= 0.0:
+        from engine.compute.gpu_backend import gpu_match_srgb_to_gamut_ciede2000
+
+        best_state, actual_be, be_info = gpu_match_srgb_to_gamut_ciede2000(
+            np.clip(target_srgb, 0.0, 1.0).reshape(-1, 3),
+            gamut.lab,
+            top_k=k,
+            requested_backend=req_b,
+        )
+        _LAST_OPTICAL_BACKEND_INFO = dict(be_info)
+        state_grid = best_state.reshape(h, w)
+        return state_grid, gamut.srgb[state_grid]
+
     t_lin = srgb_to_linear(np.clip(target_srgb, 0.0, 1.0))
     t_lab = linear_rgb_to_lab(t_lin).reshape(-1, 3)
 
-    k = min(top_k_ciede2000, len(gamut.lab))
-    req_b = str(compute_backend or "cpu").strip().lower()
-    if req_b in {"gpu_auto", "gpu", "gpu_opengl_compute"}:
-        from engine.compute.gpu_backend import gpu_match_lab_to_gamut
+    if use_gpu_path:
+        from engine.compute.gpu_backend import gpu_match_lab_to_gamut, resolve_compute_backend
 
-        cand_idx, _, _ = gpu_match_lab_to_gamut(t_lab, gamut.lab, top_k=k, prefer_gpu=True)
+        decision = resolve_compute_backend(req_b, workload_ops=len(t_lab) * len(gamut.lab))
+        if decision["backend"] == "gpu_opengl_compute":
+            cand_idx, actual_be, gpu_info = gpu_match_lab_to_gamut(t_lab, gamut.lab, top_k=k, prefer_gpu=True)
+            _LAST_OPTICAL_BACKEND_INFO = {**decision, "actual_backend": actual_be, **gpu_info}
+        else:
+            _, cand_idx = gamut.tree.query(t_lab, k=k, workers=-1)
+            if k == 1:
+                cand_idx = cand_idx[:, None]
+            _LAST_OPTICAL_BACKEND_INFO = dict(decision)
     else:
         _, cand_idx = gamut.tree.query(t_lab, k=k, workers=-1)
         if k == 1:
             cand_idx = cand_idx[:, None]
+        _LAST_OPTICAL_BACKEND_INFO = {
+            "requested": req_b,
+            "actual_backend": "cpu_numpy",
+            "fallback_triggered": False,
+            "reason": "Selezionato manualmente CPU NumPy",
+        }
 
     # Refine with exact CIEDE2000 across top-K candidates in bounded chunks to avoid large RAM spikes
     n_px = len(t_lab)
@@ -450,6 +492,7 @@ def match_image_direct_bg_optical_roi(
     roi_mask: np.ndarray | None = None,
     top_k_ciede2000: int = 8,
     roi_dither_de_threshold: float = 4.0,
+    compute_backend: str = "cpu",
 ) -> tuple[np.ndarray, np.ndarray, dict[str, object]]:
     """Hybrid ROI + Direct-Color Background (Phase 5 Strategy D):
 
@@ -465,6 +508,7 @@ def match_image_direct_bg_optical_roi(
         gamut,
         top_k_ciede2000=top_k_ciede2000,
         selective_dither_de_threshold=roi_dither_de_threshold,
+        compute_backend=compute_backend,
     )
     solid_ids = np.where(gamut.top_idx < 0)[0]
     t_lin = srgb_to_linear(np.clip(target_srgb, 0.0, 1.0))

@@ -60,8 +60,10 @@ from desktop.workers import (
 )
 from engine.compute.gpu_backend import detect_compute_devices
 from engine.compute.resource_monitor import (
+    ResourceBudget,
     read_gpu_memory_mb,
     read_process_memory_mb,
+    read_process_tree_memory_mb,
     read_system_memory_gb,
 )
 from engine.geometry.raycast_accel import SharedMeshRaycaster
@@ -144,6 +146,9 @@ class MainWindow(QMainWindow):
         self._last_nd_result = None
         self._loaded_mesh: trimesh.Trimesh | None = None
         self._loaded_raycaster: SharedMeshRaycaster | None = None
+        self._loaded_model_path: Path | None = None
+        self._pending_model_path: Path | None = None
+        self._last_failed_model_msg: str = ""
         self._active_region_idx: int = 0 if self.project.decor_regions else -1
         self._syncing_region_ui = False
         self._last_exported_3mfs: list[str] = []
@@ -534,8 +539,10 @@ class MainWindow(QMainWindow):
         self.ed_outdir = QLineEdit()
 
         self.cb_compute_backend = QComboBox()
-        self.cb_compute_backend.addItem("GPU Auto (OpenGL Compute + Renderer 3D)", userData="gpu_auto")
-        self.cb_compute_backend.addItem("Solo CPU (Multicore)", userData="cpu_numpy")
+        self.cb_compute_backend.addItem("Auto (GPU sopra soglia / CPU leggero)", userData="gpu_auto")
+        self.cb_compute_backend.addItem("Forza GPU OpenGL 4.3 Compute (RTX)", userData="gpu_force")
+        self.cb_compute_backend.addItem("Solo CPU (NumPy Multicore)", userData="cpu_numpy")
+        self.cb_compute_backend.currentIndexChanged.connect(lambda _idx: self._refresh_hw_telemetry())
 
         budget_grid = QGridLayout()
         budget_grid.setContentsMargins(0, 0, 0, 0)
@@ -708,9 +715,11 @@ class MainWindow(QMainWindow):
     def _refresh_hw_telemetry(self) -> None:
         try:
             pm = read_process_memory_mb()
+            ptree = read_process_tree_memory_mb()
             sm = read_system_memory_gb()
             gm = read_gpu_memory_mb()
-            mem_app = float(pm.get("working_set_mb", 0.0))
+            mem_app = float(ptree.get("working_set_mb", pm.get("working_set_mb", 0.0)))
+            child_cnt = int(ptree.get("child_count", 0))
             sys_free_gb = float(sm.get("available_gb", 0.0))
             sys_tot_gb = float(sm.get("total_gb", 0.0))
             gl_tag = (
@@ -718,6 +727,12 @@ class MainWindow(QMainWindow):
                 if self.viewport3d.is_gpu_rendering_active()
                 else "CPU"
             )
+            be_code = str(self.cb_compute_backend.currentData() or "gpu_auto") if hasattr(self, "cb_compute_backend") else "gpu_auto"
+            be_short = {
+                "gpu_auto": "Auto GL 4.3",
+                "gpu_force": "Forza GL 4.3",
+                "cpu_numpy": "Solo CPU",
+            }.get(be_code, be_code)
             if gm.get("available"):
                 vram_txt = f"{float(gm['used_mb']):.0f}/{float(gm['total_mb']):.0f} MB"
             elif self.viewport3d.is_gpu_rendering_active():
@@ -725,11 +740,20 @@ class MainWindow(QMainWindow):
             else:
                 vram_txt = "N/A"
             min_free = float(self.sp_ram_min_free_gb.value()) if hasattr(self, "sp_ram_min_free_gb") else 6.0
-            warn_color = "#f87171" if (sys_tot_gb > 0 and sys_free_gb < min_free) else "#93c5fd"
+            if sys_tot_gb > 0 and sys_free_gb < 1.50:
+                warn_color = "#ef4444"
+                mem_tag = " [CRITICA <1.5 GB]"
+            elif sys_tot_gb > 0 and sys_free_gb < min_free:
+                warn_color = "#f59e0b"
+                mem_tag = " [Bassa RAM]"
+            else:
+                warn_color = "#93c5fd"
+                mem_tag = ""
+            tree_note = f"+{child_cnt} child" if child_cnt > 0 else "tree"
             self.lbl_hw_telemetry.setStyleSheet(f"color: {warn_color}; font-size: 11px; padding: 0 8px;")
             self.lbl_hw_telemetry.setText(
-                f"RAM App: {mem_app / 1024.0:.2f} GB | Libera: {sys_free_gb:.1f}/{sys_tot_gb:.1f} GB | "
-                f"VRAM: {vram_txt} | Render: {gl_tag}"
+                f"RAM Tree ({tree_note}): {mem_app / 1024.0:.2f} GB | Libera: {sys_free_gb:.1f}/{sys_tot_gb:.1f} GB{mem_tag} | "
+                f"VRAM: {vram_txt} | Render: {gl_tag} | Calcolo: {be_short}"
             )
         except Exception:
             pass
@@ -837,8 +861,38 @@ class MainWindow(QMainWindow):
             pass
         super().closeEvent(event)
 
+    def _handle_mesh_load_failure(self, failed_path: Path | None, reason: str) -> None:
+        """Roll back pending model path and visibly warn while keeping any prior active mesh intact."""
+        active_path_str = str(self._loaded_model_path) if self._loaded_model_path is not None else str(self.project.model_path or "")
+        self.ed_model.setText(active_path_str)
+        self.project.model_path = active_path_str
+        self._pending_model_path = None
+        self._last_failed_model_msg = str(reason)
+        failed_name = failed_path.name if failed_path is not None else "modello"
+        short_reason = str(reason).strip().splitlines()[0][:140] if reason else "errore sconosciuto"
+        if self._loaded_model_path is not None and self._loaded_mesh is not None:
+            banner = (
+                f"ERRORE: Caricamento '{failed_name}' FALLITO ({short_reason}) "
+                f"— ancora visualizzato: '{self._loaded_model_path.name}'"
+            )
+        else:
+            banner = f"ERRORE: Caricamento '{failed_name}' FALLITO ({short_reason}) — nessuna mesh attiva"
+        self.lbl_mesh_info.setStyleSheet("color: #fca5a5; font-weight: bold;")
+        self.lbl_mesh_info.setText(banner)
+        self.statusBar().showMessage(banner)
+        self._refresh_hw_telemetry()
+
+    def _on_mesh_prep_failed(self, failed_path: Path, msg: str) -> None:
+        self._set_busy(False)
+        self.progress.setValue(0)
+        self._handle_mesh_load_failure(failed_path, msg)
+        LOGGER.error("Caricamento mesh fallito (%s): %s", failed_path, msg)
+        if os.environ.get("SURFACEFORGE_NO_DIALOGS") != "1":
+            QMessageBox.critical(self, "Errore Caricamento Mesh", f"{msg}\n\nLa mesh precedente rimane attiva.")
+
     def _load_mesh_into_studio(self, mesh_path: Path, *, check_invalidation: bool = False, sync: bool = False) -> None:
         file_mb = mesh_path.stat().st_size / (1024.0 * 1024.0) if mesh_path.is_file() else 0.0
+        self._pending_model_path = mesh_path
         if not sync and file_mb > 15.0 and not self._is_headless_or_nodialog():
             if self._mesh_prep_worker is not None and self._mesh_prep_worker.isRunning():
                 self._mesh_prep_worker.cancel()
@@ -850,24 +904,40 @@ class MainWindow(QMainWindow):
             )
             self._mesh_prep_worker.progress.connect(self._on_worker_progress)
             self._mesh_prep_worker.finished_ok.connect(lambda res: self._on_mesh_prep_finished(res, check_invalidation=check_invalidation))
-            self._mesh_prep_worker.failed.connect(self._on_worker_error)
+            self._mesh_prep_worker.failed.connect(lambda err, mp=mesh_path: self._on_mesh_prep_failed(mp, err))
             self._mesh_prep_worker.start()
             return
 
-        mesh = trimesh.load(mesh_path, force="mesh")
-        if isinstance(mesh, trimesh.Scene):
-            parts = [g for g in mesh.geometry.values() if len(g.vertices) > 0]
-            mesh = trimesh.util.concatenate(parts) if parts else trimesh.Trimesh()
-        raycaster = SharedMeshRaycaster(mesh)
-        self._apply_loaded_mesh(mesh, mesh_path, raycaster=raycaster, check_invalidation=check_invalidation)
+        try:
+            budget = ResourceBudget(
+                preview_ram_limit_gb=float(getattr(self.project, "ram_preview_budget_gb", 8.0)),
+                final_ram_limit_gb=float(getattr(self.project, "ram_final_budget_gb", 16.0)),
+                min_system_free_gb=float(getattr(self.project, "ram_min_free_gb", 6.0)),
+                vram_budget_gb=float(getattr(self.project, "vram_budget_gb", 6.0)),
+            )
+            budget.preflight_check("mesh_load", estimated_mb=max(64.0, file_mb * 4.0), mode="preview")
+            mesh = trimesh.load(mesh_path, force="mesh")
+            if isinstance(mesh, trimesh.Scene):
+                parts = [g for g in mesh.geometry.values() if len(g.vertices) > 0]
+                mesh = trimesh.util.concatenate(parts) if parts else trimesh.Trimesh()
+            if hasattr(mesh, "_cache"):
+                mesh._cache.clear()
+            raycaster = SharedMeshRaycaster(mesh)
+            self._apply_loaded_mesh(mesh, mesh_path, raycaster=raycaster, check_invalidation=check_invalidation)
+        except Exception as exc:
+            self._handle_mesh_load_failure(mesh_path, str(exc))
+            raise
 
     def _on_mesh_prep_finished(self, res: dict, *, check_invalidation: bool = False) -> None:
         mesh = res.get("mesh")
         raycaster = res.get("raycaster")
-        mesh_path = Path(str(res.get("model_path", self.project.model_path)))
+        mesh_path = Path(str(res.get("model_path", self._pending_model_path or self.project.model_path)))
         if mesh is not None:
-            self._apply_loaded_mesh(mesh, mesh_path, raycaster=raycaster, check_invalidation=check_invalidation)
-            self.progress.setValue(100)
+            try:
+                self._apply_loaded_mesh(mesh, mesh_path, raycaster=raycaster, check_invalidation=check_invalidation)
+                self.progress.setValue(100)
+            except Exception as exc:
+                self._handle_mesh_load_failure(mesh_path, str(exc))
 
     def _apply_loaded_mesh(
         self,
@@ -881,12 +951,24 @@ class MainWindow(QMainWindow):
         new_sha = str(ident["mesh_sha256"])
         old_sha = str(getattr(self.project, "mesh_sha256", "") or "")
         ext = ident["extents_mm"]
+        self.viewport3d.set_trimesh(
+            mesh,
+            info_text=f"Modello: {mesh_path.name} ({ext[0]:.0f}x{ext[1]:.0f}x{ext[2]:.0f} mm)",
+            raycaster=raycaster,
+        )
+        # Commit transactionally ONLY after GPU/viewport upload & identity succeeded
         self._loaded_mesh = mesh
         self._loaded_raycaster = raycaster
+        self._loaded_model_path = mesh_path
+        self._pending_model_path = None
+        self._last_failed_model_msg = ""
+        self.ed_model.setText(str(mesh_path))
+        self.project.model_path = str(mesh_path)
+        self.project.mesh_sha256 = new_sha
+        self.lbl_mesh_info.setStyleSheet("")
         self.lbl_mesh_info.setText(
             f"{ext[0]:.1f}x{ext[1]:.1f}x{ext[2]:.1f} mm ({ident['face_count']:,} tri) | SHA256: {new_sha[:12]}"
         )
-        self.project.mesh_sha256 = new_sha
         if check_invalidation and old_sha and old_sha != new_sha and self.project.decor_regions:
             self.project.decor_regions = []
             self._active_region_idx = -1
@@ -895,11 +977,6 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 f"Mesh sostituita ({new_sha[:10]}): selezioni 3D precedenti invalidate per cambio geometria."
             )
-        self.viewport3d.set_trimesh(
-            mesh,
-            info_text=f"Modello: {mesh_path.name} ({ext[0]:.0f}x{ext[1]:.0f}x{ext[2]:.0f} mm)",
-            raycaster=raycaster,
-        )
         self._refresh_decor_regions_table()
         self._update_live_viewport_overlays()
         self._refresh_hw_telemetry()
@@ -919,11 +996,11 @@ class MainWindow(QMainWindow):
         suf = p.suffix.lower()
         if suf in {".stl", ".obj", ".3mf"}:
             self._push_undo_snapshot()
-            self.ed_model.setText(str(p))
             try:
                 self._load_mesh_into_studio(p, check_invalidation=True)
             except Exception as exc:
-                QMessageBox.warning(self, "Errore Mesh", str(exc))
+                if os.environ.get("SURFACEFORGE_NO_DIALOGS") != "1":
+                    QMessageBox.warning(self, "Errore Mesh", f"{exc}\n\nLa mesh precedente rimane attiva.")
         elif suf in {".png", ".jpg", ".jpeg"}:
             self._push_undo_snapshot()
             self.ed_image.setText(str(p))
@@ -1472,7 +1549,8 @@ class MainWindow(QMainWindow):
         if self._loaded_mesh is None:
             return
         axis_mode = self.cb_axis.currentText()
-        fids = select_faces_by_axis(self._loaded_mesh, axis_mode, min_normal_cos=0.25)
+        be = str(self.cb_compute_backend.currentData() or getattr(self.project, "compute_backend", "gpu_auto") or "gpu_auto")
+        fids = select_faces_by_axis(self._loaded_mesh, axis_mode, min_normal_cos=0.25, compute_backend=be)
         self._push_undo_snapshot()
         act = self._ensure_active_region()
         act.face_ids = sorted(set(int(f) for f in fids))
@@ -1736,11 +1814,17 @@ class MainWindow(QMainWindow):
         self.project.last_thickness_audit = res.get("thickness_audit", {})
         self._write_autosave()
 
+        stage_prof = res.get("stage_profile") or {}
+        be_details = res.get("compute_backend_details") or {}
+        cov_audit = res.get("coverage_audit") or {}
         rep_txt = (
             f"=== REPORT VERIFICA FUNZIONALE ({res['elapsed_s']} s | {res['engine_used']} | backend={res.get('compute_backend_used', 'cpu')}) ===\n"
             f"Export Kind: {res.get('export_kind', 'unknown')} | Fit Macchina Certificato: {res.get('machine_fit_certified', False)}\n"
-            f"Copertura Proiezione:\n{json.dumps(res.get('coverage_audit', {}), indent=2)}\n\n"
-            f"Profilo Risorse & Fasi:\n{json.dumps(res.get('stage_profile', {}), indent=2)}\n\n"
+            f"Backend Calcolo (dettaglio): {json.dumps(be_details, indent=2)}\n"
+            f"RAM Process Tree WS: {stage_prof.get('process_tree_ws_mb', 'N/D')} MB | Low-Memory Mode: {cov_audit.get('low_memory_mode', False)}\n"
+            f"Backend per Fase: {json.dumps(stage_prof.get('per_stage_backends', {}), indent=2)}\n\n"
+            f"Copertura Proiezione:\n{json.dumps(cov_audit, indent=2)}\n\n"
+            f"Profilo Risorse & Fasi:\n{json.dumps(stage_prof, indent=2)}\n\n"
             f"Regioni & Facce Intatte:\n{json.dumps({'region_audit': res.get('region_audit', {}), 'unselected_faces_intact': res.get('unselected_faces_intact', {})}, indent=2)}\n\n"
             f"ROI Esplicita:\n{json.dumps(res.get('roi_summary', {}), indent=2)}\n\n"
             f"Ottica Post-Clamp (da solidi finali — SIMULATED):\n{json.dumps(res.get('post_clamp_optics', {}), indent=2)}\n\n"

@@ -70,6 +70,36 @@ MAX_SYMMETRIC_DIFF_ABS_MM3: float = 1e-2
 MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3: float = MAX_SYMMETRIC_DIFF_ABS_MM3
 MIN_PROTECTED_RETENTION_PCT: float = 99.9
 RESIDUAL_WALL_TOL_MM: float = 0.05
+SIGNED_VOLUME_ARTIFACT_TOL_MM3: float = 1e-3
+
+
+def _sanitize_signed_volume_mm3(
+    raw_vol: float,
+    label: str,
+    *,
+    neg_tol_mm3: float = SIGNED_VOLUME_ARTIFACT_TOL_MM3,
+    failures: list[str] | None = None,
+) -> float:
+    """Clamp tiny floating-point negative manifold volumes in [-neg_tol_mm3, 0) to 0.0; fail-closed below."""
+    val = float(raw_vol)
+    if not np.isfinite(val):
+        msg = f"{label} produced non-finite signed volume {val!r} mm3."
+        if failures is not None:
+            failures.append(msg)
+            return val
+        raise GeometryGateError(msg)
+    if val < -neg_tol_mm3:
+        msg = (
+            f"{label} produced invalid negative signed volume {val:.6f} mm3 "
+            f"< -{neg_tol_mm3} mm3 (corrupt/inverted manifold)."
+        )
+        if failures is not None:
+            failures.append(msg)
+            return val
+        raise GeometryGateError(msg)
+    if val < 0.0:
+        return 0.0
+    return val
 
 
 def validate_ace_physical_slots(slots: list[int]) -> list[int]:
@@ -528,11 +558,24 @@ def verify_nondestructive_complementary(
     for mf in non_empty_mats.values():
         union_mf = union_mf + mf
 
+    failures: list[str] = []
     missing_mf = orig_mf - union_mf
     excess_mf = union_mf - orig_mf
-    missing_mm3 = float(missing_mf.volume()) if not missing_mf.is_empty() else 0.0
-    excess_mm3 = float(excess_mf.volume()) if not excess_mf.is_empty() else 0.0
-    sym_diff_mm3 = missing_mm3 + excess_mm3
+    missing_mm3 = _sanitize_signed_volume_mm3(
+        float(missing_mf.volume()) if not missing_mf.is_empty() else 0.0,
+        "missing_from_orig",
+        failures=failures,
+    )
+    excess_mm3 = _sanitize_signed_volume_mm3(
+        float(excess_mf.volume()) if not excess_mf.is_empty() else 0.0,
+        "excess_outside_orig",
+        failures=failures,
+    )
+    sym_diff_mm3 = _sanitize_signed_volume_mm3(
+        missing_mm3 + excess_mm3,
+        "symmetric_diff",
+        failures=failures,
+    )
 
     max_core_mat_overlap = 0.0
     total_core_mat_overlap = 0.0
@@ -587,7 +630,6 @@ def verify_nondestructive_complementary(
                 "retained_pct": pct,
             })
 
-    failures: list[str] = []
     if not all_watertight:
         failures.append("One or more output solids failed watertight/manifold integrity.")
     if max_core_mat_overlap > MAX_OVERLAP_ABS_MM3:
@@ -622,6 +664,7 @@ def verify_nondestructive_complementary(
         "gate_passed": gate_passed,
         "gate_failures": failures,
         "collision_free_and_complementary": gate_passed,
+        "signed_volume_artifact_tol_mm3": SIGNED_VOLUME_ARTIFACT_TOL_MM3,
     }
 
 
@@ -947,8 +990,14 @@ def _reload_3mf_manifolds_and_verify(
             if int(slot_i) != int(exp_slot):
                 slots_ok = False
                 failures.append(f"3MF part {pname} slot mismatch: expected {exp_slot}, got {slot_i}.")
-            sd_p = float((exp_mf - got_mf).volume()) + float((got_mf - exp_mf).volume())
-            per_slot_sym_diff[int(exp_slot)] = per_slot_sym_diff.get(int(exp_slot), 0.0) + max(0.0, sd_p)
+            sd_a = _sanitize_signed_volume_mm3(float((exp_mf - got_mf).volume()), f"part_{pname}_diff_a", failures=failures)
+            sd_b = _sanitize_signed_volume_mm3(float((got_mf - exp_mf).volume()), f"part_{pname}_diff_b", failures=failures)
+            sd_p = _sanitize_signed_volume_mm3(sd_a + sd_b, f"part_{pname}_sym_diff", failures=failures)
+            per_slot_sym_diff[int(exp_slot)] = _sanitize_signed_volume_mm3(
+                per_slot_sym_diff.get(int(exp_slot), 0.0) + max(0.0, sd_p),
+                f"slot_{exp_slot}_sym_diff",
+                failures=failures,
+            )
             if sd_p > MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3:
                 failures.append(
                     f"3MF part {pname} (slot {exp_slot}) geometry symmetric diff {sd_p:.6f} mm3 > {MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3} mm3."
@@ -961,10 +1010,12 @@ def _reload_3mf_manifolds_and_verify(
         reloaded_union = m3d.Manifold()
         if parts_ok and slots_ok and max_pw <= MAX_OVERLAP_ABS_MM3 and vol_delta <= MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3:
             # Disjoint 1-to-1 part verification avoids coplanar XML union sliver artifacts when originalID is stripped
-            sym_diff = float(sum(per_slot_sym_diff.values()))
+            sym_diff = _sanitize_signed_volume_mm3(float(sum(per_slot_sym_diff.values())), "roundtrip_sum_sym_diff", failures=failures)
         else:
             reloaded_union = m3d.Manifold.batch_boolean(mfs, m3d.OpType.Add) if len(mfs) > 1 else (mfs[0] if mfs else m3d.Manifold())
-            sym_diff = float((exp_cmp - reloaded_union).volume()) + float((reloaded_union - exp_cmp).volume())
+            raw_a = _sanitize_signed_volume_mm3(float((exp_cmp - reloaded_union).volume()), "roundtrip_diff_a", failures=failures)
+            raw_b = _sanitize_signed_volume_mm3(float((reloaded_union - exp_cmp).volume()), "roundtrip_diff_b", failures=failures)
+            sym_diff = _sanitize_signed_volume_mm3(raw_a + raw_b, "roundtrip_sym_diff", failures=failures)
     else:
         reloaded_union = m3d.Manifold.batch_boolean(mfs, m3d.OpType.Add) if len(mfs) > 1 else (mfs[0] if mfs else m3d.Manifold())
         if expected_slot_manifolds is not None:
@@ -977,12 +1028,16 @@ def _reload_3mf_manifolds_and_verify(
                 got_s = reloaded_by_slot.get(s_idx)
                 if got_s is None:
                     continue
-                sd = float((exp_s - got_s).volume()) + float((got_s - exp_s).volume())
+                sd_a = _sanitize_signed_volume_mm3(float((exp_s - got_s).volume()), f"slot_{s_idx}_diff_a", failures=failures)
+                sd_b = _sanitize_signed_volume_mm3(float((got_s - exp_s).volume()), f"slot_{s_idx}_diff_b", failures=failures)
+                sd = _sanitize_signed_volume_mm3(sd_a + sd_b, f"slot_{s_idx}_sym_diff", failures=failures)
                 per_slot_sym_diff[s_idx] = sd
                 if sd > MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3:
                     failures.append(f"3MF slot {s_idx} geometry symmetric diff {sd:.6f} mm3 > {MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3} mm3.")
 
-        raw_sym_diff = float((exp_cmp - reloaded_union).volume()) + float((reloaded_union - exp_cmp).volume())
+        raw_a = _sanitize_signed_volume_mm3(float((exp_cmp - reloaded_union).volume()), "roundtrip_union_diff_a", failures=failures)
+        raw_b = _sanitize_signed_volume_mm3(float((reloaded_union - exp_cmp).volume()), "roundtrip_union_diff_b", failures=failures)
+        raw_sym_diff = _sanitize_signed_volume_mm3(raw_a + raw_b, "roundtrip_union_sym_diff", failures=failures)
         vol_delta = abs(float(reloaded_union.volume()) - float(exp_cmp.volume()))
         if (
             expected_slot_manifolds is not None
@@ -991,7 +1046,7 @@ def _reload_3mf_manifolds_and_verify(
             and vol_delta <= MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3
         ):
             # Set-theoretic identity: vol((U A_s) Δ (U B_s)) <= sum_s vol(A_s Δ B_s)
-            sym_diff = min(raw_sym_diff, float(sum(per_slot_sym_diff.values())))
+            sym_diff = _sanitize_signed_volume_mm3(min(raw_sym_diff, float(sum(per_slot_sym_diff.values()))), "roundtrip_min_sym_diff", failures=failures)
         else:
             sym_diff = raw_sym_diff
 
@@ -1013,6 +1068,7 @@ def _reload_3mf_manifolds_and_verify(
         "per_slot_symmetric_diff_mm3": per_slot_sym_diff,
         "failures": failures,
         "threemf_validation": val,
+        "signed_volume_artifact_tol_mm3": SIGNED_VOLUME_ARTIFACT_TOL_MM3,
     }
     return summary, reloaded_union, reloaded_by_slot, reloaded_by_name, pts_concat
 
@@ -1333,6 +1389,7 @@ def apply_nondestructive_surface_painting(
             roi_mask_cells=roi_cell,
             roi_defined=roi_defined,
             config=sh_cfg,
+            compute_backend=compute_backend,
         )
     elif matching_mode == "hybrid_adaptive_roi" and roi_defined:
         state_cell, sim_cell, smart_hybrid_stats = match_image_adaptive_swap_budget(
@@ -1344,7 +1401,11 @@ def apply_nondestructive_surface_painting(
         )
     elif matching_mode == "direct_bg_optical_roi" and roi_defined:
         state_cell, sim_cell, smart_hybrid_stats = match_image_direct_bg_optical_roi(
-            target_cell, gamut, roi_mask=roi_cell, roi_dither_de_threshold=selective_dither_de
+            target_cell,
+            gamut,
+            roi_mask=roi_cell,
+            roi_dither_de_threshold=selective_dither_de,
+            compute_backend=compute_backend,
         )
     else:
         dither = selective_dither_de if matching_mode in {"hybrid", "hybrid_adaptive_roi"} else 0.0
@@ -2055,10 +2116,22 @@ def split_nondestructive_assembly_to_bed(
             if len(module_cad_unions) > 1
             else module_cad_unions[0]
         )
-        sym_diff_cad = float((result.original_manifold - reassembled_full).volume()) + float(
-            (reassembled_full - result.original_manifold).volume()
-        )
         reasm_failures: list[str] = []
+        cad_diff_a = _sanitize_signed_volume_mm3(
+            float((result.original_manifold - reassembled_full).volume()),
+            "cad_reassembly_diff_a",
+            failures=reasm_failures,
+        )
+        cad_diff_b = _sanitize_signed_volume_mm3(
+            float((reassembled_full - result.original_manifold).volume()),
+            "cad_reassembly_diff_b",
+            failures=reasm_failures,
+        )
+        sym_diff_cad = _sanitize_signed_volume_mm3(
+            cad_diff_a + cad_diff_b,
+            "cad_reassembly_sym_diff",
+            failures=reasm_failures,
+        )
         if max_mod_ov > MAX_OVERLAP_ABS_MM3:
             reasm_failures.append(f"CAD-frame split module pairwise overlap {max_mod_ov:.6f} mm3 > {MAX_OVERLAP_ABS_MM3} mm3.")
         if sym_diff_cad > MAX_SYMMETRIC_DIFF_ABS_MM3:
@@ -2109,6 +2182,7 @@ def split_nondestructive_assembly_to_bed(
             "min_protected_box_single_module_retention_pct": round(min_box_single_ret, 6),
             "min_protected_clip_single_module_retention_pct": round(min_clip_single_ret, 6),
             "failures": [],
+            "signed_volume_artifact_tol_mm3": SIGNED_VOLUME_ARTIFACT_TOL_MM3,
         }
         manifest_data = {
             "run_id": run_id,
@@ -2375,6 +2449,7 @@ def _verify_unselected_faces_intact(
         "max_deviation_mm": round(max_dev, 8),
         "carved_violations": violations,
         "unselected_faces_intact": violations == 0,
+        "audit_scope": "bounded_face_sample_not_per_clip_certification",
     }
 
 
@@ -2745,6 +2820,7 @@ def _compute_region_solids_world(
             roi_mask_cells=roi_cell,
             roi_defined=roi_defined,
             config=sh_cfg,
+            compute_backend=compute_backend,
         )
     elif matching_mode == "hybrid_adaptive_roi" and roi_defined:
         state_cell, sim_cell, smart_hybrid_stats = match_image_adaptive_swap_budget(
@@ -2756,7 +2832,11 @@ def _compute_region_solids_world(
         )
     elif matching_mode == "direct_bg_optical_roi" and roi_defined:
         state_cell, sim_cell, smart_hybrid_stats = match_image_direct_bg_optical_roi(
-            target_cell, gamut, roi_mask=roi_cell, roi_dither_de_threshold=selective_dither_de
+            target_cell,
+            gamut,
+            roi_mask=roi_cell,
+            roi_dither_de_threshold=selective_dither_de,
+            compute_backend=compute_backend,
         )
     else:
         dither = selective_dither_de if matching_mode in {"hybrid", "hybrid_adaptive_roi"} else 0.0
@@ -3179,6 +3259,7 @@ def apply_nondestructive_multi_region_painting(
             "paint_cells": out_r["paint_cells_count"],
             "unpaintable_cells": out_r["unpaintable_cells"],
             "painted_coverage_pct": out_r["painted_coverage_pct"],
+            "coverage_metric_scope": "sampled_valid_grid_cells_not_exhaustive_triangles",
             "low_coverage_warning": out_r["low_coverage_warning"],
             "ambiguous_rays": out_r["ambiguous_rays"],
             "overlap_resolved_mm3": out_r["overlap_resolved_mm3"],

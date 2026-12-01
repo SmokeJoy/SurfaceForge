@@ -43,14 +43,19 @@ class RegionParameterization:
 
 
 def compute_mesh_identity(mesh: trimesh.Trimesh) -> dict[str, object]:
-    """Compute canonical SHA256 identity + geometry stats for selection persistence & invalidation."""
+    """Compute canonical SHA256 identity + geometry stats in bounded chunks (zero full-mesh copies)."""
     h = hashlib.sha256()
+    chunk_rows = 65536
     if len(mesh.vertices) > 0:
-        v_q = np.round(np.asarray(mesh.vertices, dtype=np.float64), 6)
-        h.update(v_q.tobytes())
+        verts = np.asarray(mesh.vertices, dtype=np.float64)
+        for s0 in range(0, len(verts), chunk_rows):
+            v_q = np.ascontiguousarray(np.round(verts[s0 : s0 + chunk_rows], 6), dtype=np.float64)
+            h.update(v_q.tobytes())
     if len(mesh.faces) > 0:
-        f_q = np.asarray(mesh.faces, dtype=np.int64)
-        h.update(f_q.tobytes())
+        faces = np.asarray(mesh.faces, dtype=np.int64)
+        for s0 in range(0, len(faces), chunk_rows):
+            f_q = np.ascontiguousarray(faces[s0 : s0 + chunk_rows], dtype=np.int64)
+            h.update(f_q.tobytes())
     bmin, bmax = (mesh.bounds[0], mesh.bounds[1]) if len(mesh.vertices) > 0 else (np.zeros(3), np.zeros(3))
     ext = bmax - bmin
     return {
@@ -102,23 +107,54 @@ class MeshSelectionIndex:
             self._indices = np.zeros(0, dtype=np.int32)
             return self._indptr, self._indices
 
-        pairs = np.asarray(self.mesh.face_adjacency, dtype=np.int32)
-        if len(pairs) == 0:
+        faces = np.asarray(self.mesh.faces, dtype=np.int64)
+        n_v = max(1, int(len(self.mesh.vertices)))
+        stride = n_v + 1
+
+        e01_min = np.minimum(faces[:, 0], faces[:, 1])
+        e01_max = np.maximum(faces[:, 0], faces[:, 1])
+        e12_min = np.minimum(faces[:, 1], faces[:, 2])
+        e12_max = np.maximum(faces[:, 1], faces[:, 2])
+        e20_min = np.minimum(faces[:, 2], faces[:, 0])
+        e20_max = np.maximum(faces[:, 2], faces[:, 0])
+
+        keys = np.concatenate([
+            e01_min * stride + e01_max,
+            e12_min * stride + e12_max,
+            e20_min * stride + e20_max,
+        ])
+        fids = np.tile(np.arange(self.n_faces, dtype=np.int32), 3)
+        del e01_min, e01_max, e12_min, e12_max, e20_min, e20_max
+
+        order = np.argsort(keys, kind="quicksort")
+        ks = keys[order]
+        fs = fids[order]
+        del keys, fids, order
+
+        same = (ks[:-1] == ks[1:]) & (fs[:-1] != fs[1:])
+        del ks
+        if not np.any(same):
             self._indptr = np.zeros(self.n_faces + 1, dtype=np.int32)
             self._indices = np.zeros(0, dtype=np.int32)
             return self._indptr, self._indices
 
-        deg = np.bincount(pairs.ravel(), minlength=self.n_faces).astype(np.int32)
+        fa = fs[:-1][same]
+        fb = fs[1:][same]
+        del fs, same
+
+        src = np.concatenate([fa, fb])
+        dst = np.concatenate([fb, fa])
+        del fa, fb
+
+        deg = np.bincount(src, minlength=self.n_faces).astype(np.int32)
         indptr = np.empty(self.n_faces + 1, dtype=np.int32)
         indptr[0] = 0
         np.cumsum(deg, out=indptr[1:])
-        src = np.concatenate([pairs[:, 0], pairs[:, 1]])
-        dst = np.concatenate([pairs[:, 1], pairs[:, 0]])
-        order = np.argsort(src, kind="mergesort")
-        indices = np.ascontiguousarray(dst[order], dtype=np.int32)
-        # Drop duplicate trimesh adjacency cache once compact CSR is built
-        self.mesh._cache.delete("face_adjacency")
-        self.mesh._cache.delete("face_adjacency_edges")
+        del deg
+        s_ord = np.argsort(src, kind="quicksort")
+        indices = np.ascontiguousarray(dst[s_ord], dtype=np.int32)
+        del src, dst, s_ord
+
         self._indptr = indptr
         self._indices = indices
         return indptr, indices
@@ -272,8 +308,14 @@ def select_connected_body(
     return out
 
 
-def select_faces_by_axis(mesh: trimesh.Trimesh, axis_mode: str, min_normal_cos: float = 0.25) -> list[int]:
-    """Optional axis shortcut returning face IDs whose outward normal aligns with axis_mode."""
+def select_faces_by_axis(
+    mesh: trimesh.Trimesh,
+    axis_mode: str,
+    min_normal_cos: float = 0.25,
+    *,
+    compute_backend: str = "gpu_auto",
+) -> list[int]:
+    """Optional axis shortcut returning face IDs whose outward normal aligns with axis_mode (GPU-accelerated >=250k tris)."""
     axis_map = {
         "+X": np.array([1.0, 0.0, 0.0]),
         "-X": np.array([-1.0, 0.0, 0.0]),
@@ -285,6 +327,17 @@ def select_faces_by_axis(mesh: trimesh.Trimesh, axis_mode: str, min_normal_cos: 
     ax = axis_map.get(str(axis_mode).upper())
     if ax is None or len(mesh.faces) == 0:
         return []
+    if len(mesh.faces) >= 250_000 and str(compute_backend).lower() in {"gpu_auto", "gpu_force", "gpu", "gpu_opengl_compute"}:
+        from engine.compute.gpu_backend import gpu_compute_face_normals_and_areas
+
+        _, _, dots, _, _ = gpu_compute_face_normals_and_areas(
+            mesh.vertices,
+            mesh.faces,
+            axis_dir=ax,
+            requested_backend=compute_backend,
+        )
+        assert dots is not None
+        return np.where(dots >= float(min_normal_cos))[0].astype(np.int64).tolist()
     dots = np.asarray(mesh.face_normals, dtype=np.float64) @ ax
     return np.where(dots >= float(min_normal_cos))[0].astype(np.int64).tolist()
 
