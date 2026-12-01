@@ -31,7 +31,7 @@ Distribuire `SurfaceForge Studio` su Windows 10/11 (x64, avviabile senza termina
    - Nota licenza build-tool: `PyInstaller` (GPLv2 con eccezione bootloader) viene utilizzato esclusivamente come strumento di build in `[project.optional-dependencies].packaging` per impacchettare il binario con distribuzione distribuita secondo `LICENSING_OPTIONS.md`.
 
 ## Verifica Eseguita su Binario Compilato Windows (`SurfaceForgeStudio.exe`)
-- **Build (`scripts/build_windows_beta.ps1`)**: `dist/SurfaceForgeStudio/SurfaceForgeStudio.exe` (`654` file, SHA256 `A8346E1427B752A3780760C5114FBAE8B60071E50ED5C8CE85D52C3446EB0EA5`).
+- **Build (`scripts/build_windows_beta.ps1`)**: `dist/SurfaceForgeStudio/SurfaceForgeStudio.exe` (`654` file, SHA256 `D838ED931E0C3480BDF35BB5C2D8F054EE448E6E5DDF0F1DADF750EBBD23D928`).
 - **Test in directory temporanea pulita isolata** (fuori dal repo, con `SURFACEFORGE_USER_DATA_DIR` dedicato):
   - Avvio pulito `SURFACEFORGE_NO_EXEC=1`: exit code `0`, log creato nella directory utente isolata.
   - E2E `--uat-r3-smoke-dir` (`is_frozen=true`, native Segoe UI + `NVIDIA GeForce RTX 4060/PCIe/SSE2`, `evidence/phase7_uat_r3/uat_r3_smoke_report.json`): clic reale `QMouseEvent` su viewport (`782` facce selezionate via `"replace"`), splitter libero `270 px -> 520 px`, toggle `Schermo Intero 3D (F11)`, `gpu_auto` trasparente per fase (con `gpu_opengl_compute` verificato separatamente fino a `44.41×` in `uat_r4_staged_benchmark_report.json`), render finale in `final_materials` con `7` solidi colorati, screenshot `01_initial_selection_live.png` .. `04_comparison_tab.png` ispezionati senza clipping o path utente (`audit_public_release.py --strict` = `0` violazioni).

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import sys
 import threading
 from typing import Any
 
@@ -252,7 +253,12 @@ void main() {
 
 
 def _is_headless_offscreen() -> bool:
-    return os.environ.get("QT_QPA_PLATFORM", "").strip().lower() in {"offscreen", "minimal"}
+    qpa = os.environ.get("QT_QPA_PLATFORM", "").strip().lower()
+    if qpa in {"offscreen", "minimal"}:
+        return True
+    if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        return True
+    return False
 
 
 def _probe_opengl_compute() -> dict[str, Any]:
