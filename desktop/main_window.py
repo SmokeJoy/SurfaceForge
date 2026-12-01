@@ -1697,9 +1697,21 @@ class MainWindow(QMainWindow):
         self.viewport3d.set_problem_cells(reduced, excluded, failed)
         awr = self._last_failed_diagnostic.get("adaptive_wall_repair") or {}
         ca = self._last_failed_diagnostic.get("collision_audit") or {}
+        ra = self._last_failed_diagnostic.get("region_audit") or []
+        ra0 = ra[0] if isinstance(ra, list) and ra and isinstance(ra[0], dict) else {}
+        gi0 = ra0.get("grid_info") if isinstance(ra0.get("grid_info"), dict) else {}
         rep_txt = (
             "=== GATE GEOMETRICO FALLITO (EXPORT 3MF BLOCCATO) ===\n"
             f"Selezione 3D e anteprima live preservate (nessun export obsoleto emesso).\n"
+            f"Backend calcolo effettivo: {self._last_failed_diagnostic.get('compute_backend_used', 'N/D')} "
+            f"(richiesto={self._last_failed_diagnostic.get('compute_backend_requested', 'N/D')})\n"
+            f"Copertura su celle valide: {ra0.get('painted_coverage_pct', 'N/D')}% | "
+            f"Celle non decorabili (parete/pendenza nativa): {ra0.get('unpaintable_cells', 'N/D')} | "
+            f"Perdita da riparazione adattiva locale: {awr.get('coverage_loss_pct', 'N/D')}% "
+            f"(escluse adattive={awr.get('excluded_cells_count', 'N/D')})\n"
+            f"Risoluzione richiesta vs effettiva: {gi0.get('requested_mm_per_px', 'N/D')} mm/px -> "
+            f"{gi0.get('effective_mm_per_px_u', 'N/D')}x{gi0.get('effective_mm_per_px_v', 'N/D')} mm/px "
+            f"(clamped_by_budget={gi0.get('clamped_by_budget', False)})\n"
             f"Zone Critiche evidenziate in 3D: ridotte={len(reduced)}, escluse={len(excluded)}, fallite={len(failed)}.\n"
             f"Errori:\n" + "\n".join(f" - {f}" for f in (self._last_failed_diagnostic.get("failures") or [])) + "\n\n"
             f"Adattamento Locale Spessore:\n{json.dumps({k: v for k, v in awr.items() if 'world_xyz' not in k}, indent=2)}\n\n"
@@ -1869,6 +1881,12 @@ class MainWindow(QMainWindow):
             f"Backend Calcolo (dettaglio): {json.dumps(be_details, indent=2)}\n"
             f"RAM Process Tree WS: {stage_prof.get('process_tree_ws_mb', 'N/D')} MB | Low-Memory Mode: {cov_audit.get('low_memory_mode', False)}\n"
             f"Backend per Fase: {json.dumps(stage_prof.get('per_stage_backends', {}), indent=2)}\n"
+            f"Copertura vs Adattamento: decorata={cov_audit.get('painted_coverage_pct', 'N/D')}% | "
+            f"non decorabili={cov_audit.get('unpaintable_cells', 'N/D')} celle | "
+            f"perdita adattiva={awr_summary.get('coverage_loss_pct', 'N/D')}% ({awr_summary.get('excluded_cells_count', 'N/D')} escluse adattive)\n"
+            f"Risoluzione richiesta vs effettiva: {cov_audit.get('requested_mm_per_px', 'N/D')} mm/px -> "
+            f"{cov_audit.get('effective_mm_per_px_u', 'N/D')}x{cov_audit.get('effective_mm_per_px_v', 'N/D')} mm/px "
+            f"(clamped_by_budget={cov_audit.get('clamped_by_budget', False)})\n"
             f"Adattamento Locale Spessore: {json.dumps(awr_summary, indent=2)}\n\n"
             f"Copertura Proiezione:\n{json.dumps(cov_audit, indent=2)}\n\n"
             f"Profilo Risorse & Fasi:\n{json.dumps(stage_prof, indent=2)}\n\n"

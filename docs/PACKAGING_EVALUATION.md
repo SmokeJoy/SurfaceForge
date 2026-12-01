@@ -16,7 +16,7 @@ Distribuire `SurfaceForge Studio` su Windows 10/11 (x64, avviabile senza termina
 | **Supporto `manifold3d` C++ `.pyd`** | Nativo (`100%`) | Verificato con `collect_all("manifold3d")` | Possibile, build lento (~12–20 min MSVC) | Basato su PyInstaller `--onedir` |
 | **Supporto `PySide6` Qt6 Plugins** | Nativo (`100%`) | Verificato con hook Qt6 | Buono | Ottimo (installer `.exe` per-utente) |
 | **Avvio senza terminale** | Via `.bat`/PowerShell | Nativo (`console=False`, bootloader `runw.exe`) | Nativo | Nativo |
-| **Stato attuale** | Mantenuto per sviluppo locale | **IMPLEMENTATO & VERIFICATO su Windows** (`651` file, `SurfaceForgeStudio.exe`) | Scartato per ora | **Template pronto (`packaging/surfaceforge_beta.iss`)** (`iscc` opzionale) |
+| **Stato attuale** | Mantenuto per sviluppo locale | **IMPLEMENTATO & VERIFICATO su Windows** (`654` file, `SurfaceForgeStudio.exe`) | Scartato per ora | **Template pronto (`packaging/surfaceforge_beta.iss`)** (`iscc` opzionale) |
 
 ## Architettura Implementata in `0.7.1b1` (`phase7/beta-windows-candidate`)
 1. **Risoluzione percorsi frozen-safe (`desktop/runtime_paths.py`)**:
@@ -31,9 +31,9 @@ Distribuire `SurfaceForge Studio` su Windows 10/11 (x64, avviabile senza termina
    - Nota licenza build-tool: `PyInstaller` (GPLv2 con eccezione bootloader) viene utilizzato esclusivamente come strumento di build in `[project.optional-dependencies].packaging` per impacchettare il binario con distribuzione distribuita secondo `LICENSING_OPTIONS.md`.
 
 ## Verifica Eseguita su Binario Compilato Windows (`SurfaceForgeStudio.exe`)
-- **Build (`scripts/build_windows_beta.ps1`)**: `dist/SurfaceForgeStudio/SurfaceForgeStudio.exe` (`654` file, SHA256 `177564601E66C744D657118407B992E6809FC60B92BD1C87267B0E7125631FAE`).
+- **Build (`scripts/build_windows_beta.ps1`)**: `dist/SurfaceForgeStudio/SurfaceForgeStudio.exe` (`654` file, SHA256 `FC22EB54C9F1691EF14F50A115E1908B819F7AD91DAB148C0123E8CA1C07A2C9`).
 - **Test in directory temporanea pulita isolata** (fuori dal repo, con `SURFACEFORGE_USER_DATA_DIR` dedicato):
   - Avvio pulito `SURFACEFORGE_NO_EXEC=1`: exit code `0`, log creato nella directory utente isolata.
-  - E2E `--uat-r3-smoke-dir` (`is_frozen=true`, native Segoe UI + `NVIDIA GeForce RTX 4060/PCIe/SSE2`, `evidence/phase7_uat_r3/uat_r3_smoke_report.json`): clic reale `QMouseEvent` su viewport (`782` facce selezionate via `"replace"`), splitter libero `270 px -> 520 px`, toggle `Schermo Intero 3D (F11)`, toggle `Zone Critiche` su barra 3D, `gpu_auto` trasparente per fase (`gpu_opengl_compute` verificato fino a `44.41×` in `uat_r4_staged_benchmark_report.json`), render finale in `final_materials` con `7` solidi colorati, screenshot `01_initial_selection_live.png` .. `04_comparison_tab.png` ispezionati senza clipping o path utente (`audit_public_release.py --strict` = `0` violazioni).
+  - E2E `--uat-r3-smoke-dir` (`is_frozen=true`, native Segoe UI + `NVIDIA GeForce RTX 4060/PCIe/SSE2`, UAT-R6 verified): exit code `0`, clic reale `QMouseEvent` su viewport (`782` facce selezionate via `"replace"`), splitter libero `270 px -> 520 px`, render finale in `final_materials` con `7` solidi colorati, export integrale `studio_integral_design.3mf` (`12` parti single-tier, `roundtrip_passed=true`, `symmetric_diff_mm3=0.0`, `max_pairwise_overlap_mm3=6.42e-14 mm³`, `reloaded_bbox_error_mm=0.0`), zero path utente esposti (`audit_public_release.py --strict` = `0` violazioni su `246` file).
   - E2E precedenti P1 & Universale in `evidence/phase7_beta_candidate/` e `evidence/phase7_universal_beta/`.
 - **Limite esplicito**: nessun installer firmato né GitHub Release pubblica rilasciata (release pubblica congelata); nessuna stampa fisica eseguita (`PHYSICAL NOT RUN`); Gate 5 (`MACHINE COMPATIBILITY`) resta **`CONDIZIONATO (NON CERTIFICATO)`**.

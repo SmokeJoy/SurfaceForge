@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 import gc
+import hashlib
+import json
 from pathlib import Path
 import re
 import shutil
@@ -573,11 +575,24 @@ class EngineRunWorker(QThread):
                     self.cancelled.emit()
                     return
 
-                # Block export strictly if any geometry/overlap/wall gate failed
-                if not nd_res.gate_passed:
+                def _build_diag_payload(failures_list: list[str]) -> dict[str, object]:
                     awr_fail = dict((nd_res.thickness_audit or {}).get("adaptive_wall_repair") or {})
-                    diag_payload = {
-                        "failures": list(nd_res.gate_failures),
+                    last_be = dict(get_last_optical_backend_info() or {})
+                    sel_fp = [
+                        {
+                            "region_name": str(rs.name),
+                            "projection_mode": str(rs.projection_mode),
+                            "face_ids_count": len(rs.face_ids),
+                            "face_ids_sha256": hashlib.sha256(json.dumps(rs.face_ids).encode("utf-8")).hexdigest()[:16],
+                        }
+                        for rs in (region_specs if raw_decor_regions else [])
+                    ]
+                    return {
+                        "failures": list(failures_list),
+                        "compute_backend_requested": requested_backend,
+                        "compute_backend_used": str(last_be.get("actual_backend") or resolved_backend.get("backend", "cpu")),
+                        "compute_backend_details": last_be,
+                        "selected_regions_fingerprint": sel_fp,
                         "collision_audit": dict(nd_res.collision_audit or {}),
                         "thickness_audit": dict(nd_res.thickness_audit or {}),
                         "region_audit": list(nd_res.region_audit or []) if isinstance(nd_res.region_audit, list) else nd_res.region_audit,
@@ -587,7 +602,10 @@ class EngineRunWorker(QThread):
                         "excluded_cells_world_xyz": list(awr_fail.get("excluded_cells_world_xyz") or []),
                         "failed_cells_world_xyz": list(awr_fail.get("failed_cells_world_xyz") or []),
                     }
-                    self.failed_diagnostic.emit(diag_payload)
+
+                # Block export strictly if any geometry/overlap/wall gate failed
+                if not nd_res.gate_passed:
+                    self.failed_diagnostic.emit(_build_diag_payload(list(nd_res.gate_failures)))
                     raise GeometryGateError(
                         "Gate geometrico P0 FALLITO (export 3MF bloccato): " + "; ".join(nd_res.gate_failures)
                     )
@@ -595,30 +613,34 @@ class EngineRunWorker(QThread):
                 export_mode = str(getattr(self.project, "export_mode", "integral") or "integral")
                 use_bed_export = export_mode == "split_for_printer"
                 profiler.begin("export_3mf", backend="cpu_streaming_xml")
-                if use_bed_export:
-                    printer_prof = resolve_project_printer_profile(self.project)
-                    auto_split_flag = bool(self.project.auto_split_kobra3)
-                    self.progress.emit(78, f"Preparazione piatti ({printer_prof.name}), splitting & roundtrip 3MF...")
-                    split_info = split_nondestructive_assembly_to_bed(
-                        nd_res,
-                        filaments,
-                        out_dir,
-                        paint_axis=self.project.decorable_axis or "+Z",
-                        protected_boxes=prot_boxes,
-                        auto_split=auto_split_flag,
-                        physical_slots=phys_slots,
-                        brim_mm=5.0,
-                        prime_tower_mm=printer_prof.prime_tower_xy_mm,
-                        printer_profile=printer_prof,
-                    )
-                else:
-                    self.progress.emit(78, "Export 3MF integrale a scala CAD originale (senza vincoli piatto)...")
-                    split_info = export_nondestructive_integral_3mf(
-                        nd_res,
-                        filaments,
-                        out_dir,
-                        physical_slots=phys_slots,
-                    )
+                try:
+                    if use_bed_export:
+                        printer_prof = resolve_project_printer_profile(self.project)
+                        auto_split_flag = bool(self.project.auto_split_kobra3)
+                        self.progress.emit(78, f"Preparazione piatti ({printer_prof.name}), splitting & roundtrip 3MF...")
+                        split_info = split_nondestructive_assembly_to_bed(
+                            nd_res,
+                            filaments,
+                            out_dir,
+                            paint_axis=self.project.decorable_axis or "+Z",
+                            protected_boxes=prot_boxes,
+                            auto_split=auto_split_flag,
+                            physical_slots=phys_slots,
+                            brim_mm=5.0,
+                            prime_tower_mm=printer_prof.prime_tower_xy_mm,
+                            printer_profile=printer_prof,
+                        )
+                    else:
+                        self.progress.emit(78, "Export 3MF integrale a scala CAD originale (senza vincoli piatto)...")
+                        split_info = export_nondestructive_integral_3mf(
+                            nd_res,
+                            filaments,
+                            out_dir,
+                            physical_slots=phys_slots,
+                        )
+                except GeometryGateError as exp_exc:
+                    self.failed_diagnostic.emit(_build_diag_payload([str(exp_exc)]))
+                    raise
                 profiler.end("export_3mf")
                 budget.check_memory("post_export", mode="final")
                 exported_3mfs = list(split_info["exported_paths"])
