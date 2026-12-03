@@ -29,11 +29,8 @@ def get_bundle_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def get_user_data_dir() -> Path:
-    """Return per-user writable data directory (respects SURFACEFORGE_USER_DATA_DIR override)."""
-    override = os.environ.get("SURFACEFORGE_USER_DATA_DIR", "").strip()
-    if override:
-        return Path(override).expanduser()
+def get_host_default_user_data_dir() -> Path:
+    """Return host OS default per-user SurfaceForge data directory (ignoring overrides)."""
     if os.name == "nt":
         local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
         if local_app_data:
@@ -42,6 +39,18 @@ def get_user_data_dir() -> Path:
     xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
     base = Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local" / "share")
     return base / "surfaceforge"
+
+
+def get_user_data_dir() -> Path:
+    """Return per-user writable data directory (respects SURFACEFORGE_USER_DATA_DIR override)."""
+    override = os.environ.get("SURFACEFORGE_USER_DATA_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    if os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("SURFACEFORGE_ALLOW_REAL_APPDATA_IN_TESTS") != "1":
+        raise RuntimeError(
+            "Refusing to access real user SurfaceForge data dir under pytest without SURFACEFORGE_USER_DATA_DIR."
+        )
+    return get_host_default_user_data_dir()
 
 
 def get_logs_dir() -> Path:

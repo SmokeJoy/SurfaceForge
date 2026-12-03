@@ -516,9 +516,44 @@ def _run_uat_r3_smoke(app: QApplication, win: MainWindow, smoke_dir: Path, logge
     return 0
 
 
+def _resolve_smoke_isolated_user_data_dir(
+    args: list[str],
+    env: dict[str, str] | None = None,
+) -> str | None:
+    """Return an isolated user-data dir path when running any smoke mode without an explicit override."""
+    env_map = os.environ if env is None else env
+    if str(env_map.get("SURFACEFORGE_USER_DATA_DIR", "")).strip():
+        return None
+    smoke_dir_str = str(env_map.get("SURFACEFORGE_BETA_SMOKE_DIR", "")).strip()
+    univ_smoke_dir_str = str(env_map.get("SURFACEFORGE_UNIVERSAL_SMOKE_DIR", "")).strip()
+    uat_r3_smoke_dir_str = str(env_map.get("SURFACEFORGE_UAT_R3_SMOKE_DIR", "")).strip()
+    i = 0
+    while i < len(args):
+        if args[i] == "--beta-smoke-dir" and i + 1 < len(args):
+            smoke_dir_str = args[i + 1].strip()
+            i += 2
+            continue
+        if args[i] == "--universal-smoke-dir" and i + 1 < len(args):
+            univ_smoke_dir_str = args[i + 1].strip()
+            i += 2
+            continue
+        if args[i] == "--uat-r3-smoke-dir" and i + 1 < len(args):
+            uat_r3_smoke_dir_str = args[i + 1].strip()
+            i += 2
+            continue
+        i += 1
+    active_smoke = uat_r3_smoke_dir_str or univ_smoke_dir_str or smoke_dir_str
+    if not active_smoke:
+        return None
+    return str(Path(active_smoke).expanduser() / "_smoke_userdata")
+
+
 def main(argv: list[str] | None = None) -> int:
-    logger = setup_studio_logging()
     args = list(argv) if argv is not None else list(sys.argv[1:])
+    smoke_ud = _resolve_smoke_isolated_user_data_dir(args)
+    if smoke_ud:
+        os.environ["SURFACEFORGE_USER_DATA_DIR"] = smoke_ud
+    logger = setup_studio_logging()
 
     smoke_dir_str = os.environ.get("SURFACEFORGE_BETA_SMOKE_DIR", "").strip()
     univ_smoke_dir_str = os.environ.get("SURFACEFORGE_UNIVERSAL_SMOKE_DIR", "").strip()

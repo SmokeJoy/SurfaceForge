@@ -31,9 +31,9 @@ Distribuire `SurfaceForge Studio` su Windows 10/11 (x64, avviabile senza termina
    - Nota licenza build-tool: `PyInstaller` (GPLv2 con eccezione bootloader) viene utilizzato esclusivamente come strumento di build in `[project.optional-dependencies].packaging` per impacchettare il binario con distribuzione distribuita secondo `LICENSING_OPTIONS.md`.
 
 ## Verifica Eseguita su Binario Compilato Windows (`SurfaceForgeStudio.exe`)
-- **Build (`scripts/build_windows_beta.ps1`)**: `dist/SurfaceForgeStudio/SurfaceForgeStudio.exe` (`654` file, SHA256 `9A004A3CDDA037E72C1C79A229B44B7296CBB6B4A01CB097F9EE365721AF60A9`).
-- **Test in directory temporanea pulita isolata** (fuori dal repo, con `SURFACEFORGE_USER_DATA_DIR` dedicato):
-  - Avvio pulito `SURFACEFORGE_NO_EXEC=1`: exit code `0`, log creato nella directory utente isolata.
-  - E2E `--uat-r3-smoke-dir` (`is_frozen=true`, native Segoe UI + `NVIDIA GeForce RTX 4060/PCIe/SSE2`, UAT-R6 verified): exit code `0`, clic reale `QMouseEvent` su viewport (`782` facce selezionate via `"replace"`), splitter libero `270 px -> 520 px`, render finale in `final_materials` con `7` solidi colorati, export integrale `studio_integral_design.3mf` (`12` parti single-tier, `roundtrip_passed=true`, `symmetric_diff_mm3=0.0`, `max_pairwise_overlap_mm3=6.42e-14 mm³`, `reloaded_bbox_error_mm=0.0`), zero path utente esposti (`audit_public_release.py --strict` = `0` violazioni su `246` file).
+- **Build (`scripts/build_windows_beta.ps1`)**: `dist/SurfaceForgeStudio/SurfaceForgeStudio.exe` (`654` file, SHA256 `994BC44FB7A12DC8E1569CAD5154A16ED06C8B33BD4F23195E096E091991A5B1`).
+- **Auto-isolamento dati utente & Test in directory temporanea pulita** (fuori dal repo):
+  - Avvio `--uat-r3-smoke-dir <temp_dir>` **senza** `SURFACEFORGE_USER_DATA_DIR` impostata: `_resolve_smoke_isolated_user_data_dir()` crea automaticamente `<temp_dir>/_smoke_userdata` prima di `setup_studio_logging()`, lasciando inalterati byte/timestamp di eventuali file AppData reali dell'utente (exit code `0`).
+  - E2E `--uat-r3-smoke-dir` (`is_frozen=true`, native Segoe UI + `NVIDIA GeForce RTX 4060/PCIe/SSE2`, `total_elapsed_s=3.851 s`, `7` solidi colorati, export `studio_integral_design.3mf`), zero path utente esposti (`audit_public_release.py --strict` = `0` violazioni).
   - E2E precedenti P1 & Universale in `evidence/phase7_beta_candidate/` e `evidence/phase7_universal_beta/`.
 - **Limite esplicito**: nessun installer firmato né GitHub Release pubblica rilasciata (release pubblica congelata); nessuna stampa fisica eseguita (`PHYSICAL NOT RUN`); Gate 5 (`MACHINE COMPATIBILITY`) resta **`CONDIZIONATO (NON CERTIFICATO)`**.
