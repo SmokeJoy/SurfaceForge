@@ -282,11 +282,16 @@ def test_r10_isolated_gui_worker_lifecycle_abort_crash_cancel_and_5x_recovery(mo
         assert "access violation" in str(pl2).lower()
         assert win._native_state_tainted is False
 
-        # 2b) Simulated hard native process termination (exit 0xC0000005) -> parent GUI survives & logs crash diagnostic
+        # 2b) Simulated hard native process termination (exit 0xC0000005 on Win / 8-bit exit code 5 on POSIX) -> parent GUI survives & logs crash diagnostic
         win._on_run_engine(inject_fault_mode="native_abort", isolate_override=True)
         st2b, pl2b = _wait_qt_worker(app, win._engine_worker, timeout_ms=45000)
         assert st2b == "failed"
-        assert "0xc0000005" in str(pl2b).lower()
+        pl2b_low = str(pl2b).lower()
+        assert "terminato in modo anomalo" in pl2b_low
+        if sys.platform.startswith("win"):
+            assert "0xc0000005" in pl2b_low
+        else:
+            assert "0x00000005" in pl2b_low or "exit code 5" in pl2b_low
         assert win._native_state_tainted is False
         diag_files = sorted((ud / "diagnostics").glob("crash_diagnostic_*.json"))
         assert len(diag_files) >= 3
@@ -314,8 +319,24 @@ def test_r10_isolated_gui_worker_lifecycle_abort_crash_cancel_and_5x_recovery(mo
             child_pids.append(wpid)
             assert len(list(pl_ok.get("exported_3mf") or [])) == 1
             assert Path(str(pl_ok["exported_3mf"][0])).is_file()
+            ptols = dict(pl_ok.get("part_tolerances") or {})
+            assert ptols and "StructuralCore_F0" in ptols
 
         assert len(set(child_pids)) == 5
+
+        from desktop.isolated_engine_worker import reconstruct_nd_result_from_3mf
+        from engine.optics.beer_lambert import Filament
+
+        fils_check = [Filament(f.name, tuple(int(c) for c in f.rgb), td_mm=float(f.td_mm)) for f in win.project.filaments[:8]]
+        rec_check = reconstruct_nd_result_from_3mf(
+            pl_ok["exported_3mf"][0],
+            win.project.model_path,
+            fils_check,
+            part_tolerances=dict(pl_ok.get("part_tolerances") or {}),
+        )
+        for ep_name, ep_mf, _ in rec_check.material_export_parts:
+            if ep_name in pl_ok["part_tolerances"] and hasattr(ep_mf, "get_tolerance"):
+                assert float(ep_mf.get_tolerance()) >= float(pl_ok["part_tolerances"][ep_name]) - 1e-18
 
         # 5) Downstream Plate Prep splitting from isolated integral 3MF must succeed identically
         win._on_split_plates()

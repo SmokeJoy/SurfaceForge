@@ -1662,12 +1662,14 @@ class OptionalPlateSplitWorker(QThread):
         out_dir: Path | str | None = None,
         *,
         integral_3mf_path: Path | str | None = None,
+        part_tolerances: dict[str, float] | None = None,
     ) -> None:
         super().__init__()
         self.nd_result = nd_result
         self.project = project
         self.out_dir = out_dir
         self.integral_3mf_path = Path(integral_3mf_path) if integral_3mf_path is not None else None
+        self.part_tolerances = dict(part_tolerances) if part_tolerances else None
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -1696,6 +1698,7 @@ class OptionalPlateSplitWorker(QThread):
                     self.project.model_path,
                     filaments,
                     physical_slots=phys_slots,
+                    part_tolerances=self.part_tolerances,
                 )
             if nd_res is None or not getattr(nd_res, "gate_passed", False):
                 raise GeometryGateError("Eseguire prima una decorazione non-distruttiva valida (Gate PASS) prima dello split piatti.")

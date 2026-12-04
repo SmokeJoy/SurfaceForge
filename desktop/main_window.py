@@ -149,6 +149,7 @@ class MainWindow(QMainWindow):
         self._pareto_worker: ParetoBenchmarkWorker | None = None
         self._split_worker: OptionalPlateSplitWorker | None = None
         self._last_nd_result = None
+        self._last_part_tolerances: dict[str, float] = {}
         self._loaded_mesh: trimesh.Trimesh | None = None
         self._loaded_raycaster: SharedMeshRaycaster | None = None
         self._loaded_model_path: Path | None = None
@@ -985,6 +986,7 @@ class MainWindow(QMainWindow):
             self.project.decor_regions = []
             self._active_region_idx = -1
             self._last_nd_result = None
+            self._last_part_tolerances = {}
             self.btn_split_plates.setEnabled(False)
             self.statusBar().showMessage(
                 f"Mesh sostituita ({new_sha[:10]}): selezioni 3D precedenti invalidate per cambio geometria."
@@ -1771,6 +1773,7 @@ class MainWindow(QMainWindow):
         self._last_module_layouts = []
         self._last_preview_3mfs = []
         self._last_nd_result = None
+        self._last_part_tolerances = {}
         self._last_failed_diagnostic = None
         self._last_worker_isolation_mode = "isolated_subprocess" if isolate_proc else "in_process"
         self.viewport3d.set_problem_cells(None, None, None)
@@ -1862,6 +1865,7 @@ class MainWindow(QMainWindow):
             self.project,
             self.project.output_dir,
             integral_3mf_path=fallback_3mf,
+            part_tolerances=self._last_part_tolerances,
         )
         self._split_worker.progress.connect(self._on_worker_progress)
         self._split_worker.finished_ok.connect(self._on_split_finished)
@@ -1938,6 +1942,7 @@ class MainWindow(QMainWindow):
 
     def _on_engine_finished(self, res: dict) -> None:
         self._last_nd_result = res.get("nd_result")
+        self._last_part_tolerances = dict(res.get("part_tolerances") or {})
         self._set_busy(False)
         is_functional = bool(res.get("is_functional_printable", False))
 

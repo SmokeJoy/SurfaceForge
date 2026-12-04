@@ -165,6 +165,7 @@ def reconstruct_nd_result_from_3mf(
     model_path: str | Path,
     filaments: list[Filament],
     physical_slots: list[int] | None = None,
+    part_tolerances: dict[str, float] | None = None,
 ) -> NonDestructiveResult:
     """Reconstruct exact Manifolds from a verified integral 3MF for downstream Plate Prep splitting."""
     orig_mesh = trimesh.load(resolve_resource_path(model_path), force="mesh")
@@ -176,8 +177,19 @@ def reconstruct_nd_result_from_3mf(
     core_mf = m3d.Manifold()
     material_export_parts: list[tuple[str, m3d.Manifold, int]] = []
     by_fidx: dict[int, list[m3d.Manifold]] = {}
+    tol_map = {str(k): float(v) for k, v in (part_tolerances or {}).items()}
     for pname, tm, f_idx in export_mesh_parts:
         mf = trimesh_to_manifold(tm, allow_repair=False)
+        req_tol = tol_map.get(str(pname))
+        if (
+            req_tol is not None
+            and np.isfinite(req_tol)
+            and req_tol > 0.0
+            and hasattr(mf, "set_tolerance")
+            and hasattr(mf, "get_tolerance")
+            and req_tol > float(mf.get_tolerance())
+        ):
+            mf = mf.set_tolerance(float(req_tol))
         if pname == "StructuralCore_F0":
             core_mf = mf if core_mf.is_empty() else (core_mf + mf)
         else:
@@ -369,11 +381,21 @@ def run_isolated_engine_job(job_request_path: Path) -> int:
             nrms_3d=np.asarray(res["nrms_3d"]),
             protected_pts=np.asarray(res["protected_pts"]) if res.get("protected_pts") is not None else np.zeros((0, 3), dtype=np.float64),
         )
+        part_tolerances: dict[str, float] = {}
+        nd_obj = res.get("nd_result")
+        if nd_obj is not None:
+            core_mf = getattr(nd_obj, "core_manifold", None)
+            if core_mf is not None and not core_mf.is_empty() and hasattr(core_mf, "get_tolerance"):
+                part_tolerances["StructuralCore_F0"] = float(core_mf.get_tolerance())
+            for ep_name, ep_mf, _ in list(getattr(nd_obj, "material_export_parts", []) or []):
+                if ep_mf is not None and not ep_mf.is_empty() and hasattr(ep_mf, "get_tolerance"):
+                    part_tolerances[str(ep_name)] = float(ep_mf.get_tolerance())
         serializable = {
             k: v
             for k, v in res.items()
             if k not in {"nd_result", "target_srgb", "simulated_srgb", "pts_3d", "cols_3d", "nrms_3d", "protected_pts", "final_meshes", "material_layers"}
         }
+        serializable["part_tolerances"] = part_tolerances
         serializable["status"] = "ok"
         serializable["preview_npz_path"] = str(preview_npz_path)
         serializable["worker_isolated"] = True
