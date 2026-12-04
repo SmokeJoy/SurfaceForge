@@ -2959,37 +2959,88 @@ def split_nondestructive_assembly_to_bed(
             ys_cuts = _find_safe_cut_positions(float(bmin[1]), float(bmax[1]), max_tile_y, forb_y, min_clearance=1.5)
             zs_cuts = _find_safe_cut_positions(float(bmin[2]), float(bmax[2]), max_tile_z, forb_z, min_clearance=1.5)
 
+            ordered_rot_mfs = [item for item in rot_mfs if item[0] == "StructuralCore_F0"] + [
+                item for item in rot_mfs if item[0] != "StructuralCore_F0"
+            ]
+
+            def _clip_rot_parts_for_tile(
+                ix: int, iy: int, iz: int, mode: str
+            ) -> list[tuple[str, m3d.Manifold, MaterialSpec]]:
+                """Clip rotated assembly parts to tile (ix, iy, iz) via plane trim, 3D box boolean, or canonical disjoint CSG."""
+                x0, x1 = float(xs_cuts[ix]), float(xs_cuts[ix + 1])
+                y0, y1 = float(ys_cuts[iy]), float(ys_cuts[iy + 1])
+                z0, z1 = float(zs_cuts[iz]), float(zs_cuts[iz + 1])
+                tile_box: m3d.Manifold | None = None
+                if mode in {"tile_box_boolean", "tile_box_canonical_disjoint"}:
+                    bx0 = x0 if ix > 0 else float(bmin[0]) - 2.0
+                    bx1 = x1 if ix < len(xs_cuts) - 2 else float(bmax[0]) + 2.0
+                    by0 = y0 if iy > 0 else float(bmin[1]) - 2.0
+                    by1 = y1 if iy < len(ys_cuts) - 2 else float(bmax[1]) + 2.0
+                    bz0 = z0 if iz > 0 else float(bmin[2]) - 2.0
+                    bz1 = z1 if iz < len(zs_cuts) - 2 else float(bmax[2]) + 2.0
+                    tile_box = m3d.Manifold.cube([bx1 - bx0, by1 - by0, bz1 - bz0]).translate([bx0, by0, bz0])
+
+                out_parts: list[tuple[str, m3d.Manifold, MaterialSpec]] = []
+                accum = m3d.Manifold()
+                for pname, rmf, spec in ordered_rot_mfs:
+                    if mode == "trim_by_plane":
+                        clipped = rmf
+                        if ix > 0 and not clipped.is_empty():
+                            clipped = clipped.trim_by_plane([1.0, 0.0, 0.0], x0)
+                        if ix < len(xs_cuts) - 2 and not clipped.is_empty():
+                            clipped = clipped.trim_by_plane([-1.0, 0.0, 0.0], -x1)
+                        if iy > 0 and not clipped.is_empty():
+                            clipped = clipped.trim_by_plane([0.0, 1.0, 0.0], y0)
+                        if iy < len(ys_cuts) - 2 and not clipped.is_empty():
+                            clipped = clipped.trim_by_plane([0.0, -1.0, 0.0], -y1)
+                        if iz > 0 and not clipped.is_empty():
+                            clipped = clipped.trim_by_plane([0.0, 0.0, 1.0], z0)
+                        if iz < len(zs_cuts) - 2 and not clipped.is_empty():
+                            clipped = clipped.trim_by_plane([0.0, 0.0, -1.0], -z1)
+                    else:
+                        assert tile_box is not None
+                        clipped = rmf ^ tile_box
+                        if mode == "tile_box_canonical_disjoint" and pname != "StructuralCore_F0" and not accum.is_empty():
+                            clipped = clipped - accum
+                    if clipped.status() == m3d.Error.NoError and not clipped.is_empty() and float(clipped.volume()) > 1e-4:
+                        if mode == "tile_box_canonical_disjoint":
+                            accum = clipped if accum.is_empty() else (accum + clipped)
+                        out_mf = clipped if is_identity_rot else clipped.transform(inv_rot_3x4)
+                        out_parts.append((pname, out_mf, spec))
+                return out_parts
+
             mod_idx = 0
             for iz in range(len(zs_cuts) - 1):
                 for iy in range(len(ys_cuts) - 1):
                     for ix in range(len(xs_cuts) - 1):
-                        x0, x1 = float(xs_cuts[ix]), float(xs_cuts[ix + 1])
-                        y0, y1 = float(ys_cuts[iy]), float(ys_cuts[iy + 1])
-                        z0, z1 = float(zs_cuts[iz]), float(zs_cuts[iz + 1])
-                        tile_parts: list[tuple[str, m3d.Manifold, MaterialSpec]] = []
-                        for pname, rmf, spec in rot_mfs:
-                            clipped = rmf
-                            if ix > 0 and not clipped.is_empty():
-                                clipped = clipped.trim_by_plane([1.0, 0.0, 0.0], x0)
-                            if ix < len(xs_cuts) - 2 and not clipped.is_empty():
-                                clipped = clipped.trim_by_plane([-1.0, 0.0, 0.0], -x1)
-                            if iy > 0 and not clipped.is_empty():
-                                clipped = clipped.trim_by_plane([0.0, 1.0, 0.0], y0)
-                            if iy < len(ys_cuts) - 2 and not clipped.is_empty():
-                                clipped = clipped.trim_by_plane([0.0, -1.0, 0.0], -y1)
-                            if iz > 0 and not clipped.is_empty():
-                                clipped = clipped.trim_by_plane([0.0, 0.0, 1.0], z0)
-                            if iz < len(zs_cuts) - 2 and not clipped.is_empty():
-                                clipped = clipped.trim_by_plane([0.0, 0.0, -1.0], -z1)
-                            if not clipped.is_empty() and float(clipped.volume()) > 1e-4:
-                                out_mf = clipped if is_identity_rot else clipped.transform(inv_rot_3x4)
-                                tile_parts.append((pname, out_mf, spec))
-                        if not tile_parts:
+                        base_tile_parts = _clip_rot_parts_for_tile(ix, iy, iz, "trim_by_plane")
+                        if not base_tile_parts:
                             continue
                         mod_idx += 1
                         out_file = stage_dir / f"studio_nondestructive_mod_{mod_idx}.3mf"
-                        mrep = _export_and_verify_tile(tile_parts, out_file, rot_mat, brim_mm, prime_tower_mm, printer_profile=prof)
-                        mrep["module_id"] = mod_idx
+                        mrep: dict[str, object] | None = None
+                        last_gate_exc: GeometryGateError | None = None
+                        for clip_mode in ("trim_by_plane", "tile_box_boolean", "tile_box_canonical_disjoint"):
+                            cand_parts = (
+                                base_tile_parts
+                                if clip_mode == "trim_by_plane"
+                                else _clip_rot_parts_for_tile(ix, iy, iz, clip_mode)
+                            )
+                            if not cand_parts:
+                                continue
+                            try:
+                                mrep = _export_and_verify_tile(
+                                    cand_parts, out_file, rot_mat, brim_mm, prime_tower_mm, printer_profile=prof
+                                )
+                                mrep["module_id"] = mod_idx
+                                mrep["tile_clip_strategy"] = clip_mode
+                                break
+                            except GeometryGateError as gate_exc:
+                                last_gate_exc = gate_exc
+                                out_file.unlink(missing_ok=True)
+                        if mrep is None:
+                            assert last_gate_exc is not None
+                            raise last_gate_exc
                         modules_rep.append(mrep)
                         staged_paths.append(out_file)
 

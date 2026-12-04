@@ -346,3 +346,71 @@ def test_r10_isolated_gui_worker_lifecycle_abort_crash_cancel_and_5x_recovery(mo
         assert isinstance(pl_sp, dict) and Path(str(pl_sp["exported_3mf"][0])).is_file()
     finally:
         win.close()
+
+
+def test_r10_plate_split_tile_box_canonical_disjoint_preserves_cad_and_core(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify 3MF-reconstructed 388mm Plate Prep passes all P0/reassembly gates and
+    can deterministically fall back to tile_box_canonical_disjoint when trim_by_plane triggers a sliver.
+    """
+    from desktop.isolated_engine_worker import reconstruct_nd_result_from_3mf
+    from desktop.workers import execute_engine_pipeline
+    import engine.geometry.nondestructive_engine as nde
+    from engine.geometry.surface_selection import grow_contiguous_patch
+    from engine.optics.beer_lambert import Filament
+    from tests.test_phase7_universal_3d_decorator import _make_pattern_image, make_large_shell_388mm_fixture
+
+    ud = tmp_path / "ud_split_fb"
+    monkeypatch.setenv("SURFACEFORGE_USER_DATA_DIR", str(ud))
+    fix = make_large_shell_388mm_fixture()
+    stl_388 = tmp_path / "shell_388.stl"
+    fix["mesh"].export(str(stl_388))
+    art = tmp_path / "art.png"
+    _make_pattern_image((20, 60, 210), (240, 200, 40)).save(art)
+
+    proj = StudioProject.default_vice_city_8slot()
+    proj.model_path = str(stl_388)
+    proj.image_path = str(art)
+    proj.output_dir = str(tmp_path / "exports_int")
+    proj.export_mode = "integral"
+    proj.resolution_mm_per_px = 4.0
+    seed_388 = int(np.argmax(fix["mesh"].face_normals[:, 2]))
+    patch_388 = grow_contiguous_patch(fix["mesh"], seed_388, angle_threshold_deg=55.0)
+    proj.decor_regions = [
+        DecorRegionProjectConfig(region_id="r1", name="Regione 1", face_ids=list(patch_388), image_path=str(art))
+    ]
+
+    res = execute_engine_pipeline(proj)
+    nd_orig = res["nd_result"]
+    ptols = {"StructuralCore_F0": float(nd_orig.core_manifold.get_tolerance())}
+    for ep_name, ep_mf, _ in nd_orig.material_export_parts:
+        ptols[str(ep_name)] = float(ep_mf.get_tolerance())
+
+    fils = [Filament(f.name, tuple(int(c) for c in f.rgb), td_mm=float(f.td_mm)) for f in proj.filaments[:8]]
+    nd_rec = reconstruct_nd_result_from_3mf(res["exported_3mf"][0], stl_388, fils, part_tolerances=ptols)
+    prof = nde.get_printer_profile("Large Format 400")
+
+    sp_ok = nde.split_nondestructive_assembly_to_bed(
+        nd_rec, fils, tmp_path / "split_direct", paint_axis="+Z", auto_split=True, printer_profile=prof
+    )
+    assert sp_ok["reassembly_audit"]["reassembly_passed"] is True
+
+    # Simulate trim_by_plane + tile_box_boolean Gate failure on first 2 attempts of module 2 -> force canonical disjoint fallback
+    real_exp = nde._export_and_verify_tile
+    calls_per_out: dict[str, int] = {}
+
+    def _mock_exp(parts_mf, out_path, rot_mat, brim_mm, prime_tower_mm, printer_profile=None):
+        key = Path(out_path).name
+        calls_per_out[key] = calls_per_out.get(key, 0) + 1
+        if key == "studio_nondestructive_mod_2.3mf" and calls_per_out[key] <= 2:
+            raise nde.GeometryGateError("Simulated Linux sliver negative overlap on trim_by_plane/tile_box_boolean")
+        return real_exp(parts_mf, out_path, rot_mat, brim_mm, prime_tower_mm, printer_profile=printer_profile)
+
+    monkeypatch.setattr(nde, "_export_and_verify_tile", _mock_exp)
+    sp_fb = nde.split_nondestructive_assembly_to_bed(
+        nd_rec, fils, tmp_path / "split_fallback", paint_axis="+Z", auto_split=True, printer_profile=prof
+    )
+    assert sp_fb["reassembly_audit"]["reassembly_passed"] is True
+    assert float(sp_fb["reassembly_audit"]["symmetric_diff_mm3"]) <= 0.01
+    assert float(sp_fb["reassembly_audit"]["max_pairwise_overlap_mm3"]) <= 0.001
+    mod2_rep = [m for m in sp_fb["modules"] if m["module_id"] == 2][0]
+    assert mod2_rep["tile_clip_strategy"] == "tile_box_canonical_disjoint"
