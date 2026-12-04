@@ -496,6 +496,10 @@ def _run_uat_r3_smoke(app: QApplication, win: MainWindow, smoke_dir: Path, logge
     _grab_window_with_gl(win).save(str(smoke_dir / "04_comparison_tab.png"))
 
     bmeta = get_build_metadata()
+    st_prof = dict(pl_eng.get("stage_profile") or {})
+    final_view_mode_before_release = win.viewport3d.view_mode()
+    final_solid_parts_before_release = len(win.viewport3d._final_meshes)
+    post_release_mem = win.release_final_result_memory()
     report = {
         "studio_version": STUDIO_VERSION,
         "core_version": __version__,
@@ -508,13 +512,16 @@ def _run_uat_r3_smoke(app: QApplication, win: MainWindow, smoke_dir: Path, logge
         "picked_faces_via_real_click": picked_count,
         "splitter_narrow_width_px": narrow_w,
         "splitter_wide_width_px": wide_w,
-        "final_view_mode": win.viewport3d.view_mode(),
-        "final_solid_mesh_parts": len(win.viewport3d._final_meshes),
+        "final_view_mode": final_view_mode_before_release,
+        "final_solid_mesh_parts": final_solid_parts_before_release,
         "ed_model_name": Path(win.ed_model.text()).name if win.ed_model.text().strip() else "",
         "compute_backend_used": pl_eng.get("compute_backend_used"),
         "compute_backend_details": pl_eng.get("compute_backend_details"),
         "coverage_audit": pl_eng.get("coverage_audit"),
-        "stage_profile": pl_eng.get("stage_profile"),
+        "stage_profile": st_prof,
+        "parent_watchdog": st_prof.get("parent_watchdog"),
+        "parent_reload_memory": st_prof.get("parent_reload_memory"),
+        "post_release_memory": post_release_mem,
         "metrics_simulated": pl_eng.get("metrics"),
         "exported_3mf_names": [Path(p).name for p in list(pl_eng.get("exported_3mf") or [])],
         "screenshots": [

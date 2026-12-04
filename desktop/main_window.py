@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import os
@@ -1776,7 +1777,9 @@ class MainWindow(QMainWindow):
         self._last_part_tolerances = {}
         self._last_failed_diagnostic = None
         self._last_worker_isolation_mode = "isolated_subprocess" if isolate_proc else "in_process"
+        self.viewport3d.clear_final_solid_meshes()
         self.viewport3d.set_problem_cells(None, None, None)
+        gc.collect()
         self.btn_split_plates.setEnabled(False)
         self._set_busy(True)
         self.progress.setValue(0)
@@ -1852,6 +1855,16 @@ class MainWindow(QMainWindow):
         out_path = target_dir / "last_geometry_gate_diagnostic.json"
         out_path.write_text(json.dumps(self._last_failed_diagnostic, indent=2), encoding="utf-8")
         return out_path
+
+    def release_final_result_memory(self) -> dict[str, object]:
+        """Release cached final solids/meshes from GUI memory and report post-release tree RAM."""
+        self._last_nd_result = None
+        self.viewport3d.clear_final_solid_meshes()
+        gc.collect()
+        return {
+            "process_tree_mb": read_process_tree_memory_mb(),
+            "system_memory_gb": read_system_memory_gb(),
+        }
 
     def _on_split_plates(self) -> None:
         fallback_3mf = Path(self._last_exported_3mfs[0]) if self._last_exported_3mfs else None

@@ -40,6 +40,7 @@ from engine.compute.resource_monitor import (
     ResourceBudget,
     StageProfiler,
     read_process_memory_mb,
+    read_process_tree_memory_mb,
     read_system_memory_gb,
 )
 from engine.export.threemf import MaterialSpec, export_multimaterial_3mf, validate_3mf_archive
@@ -405,6 +406,7 @@ def execute_engine_pipeline(
     run_id: str | None = None,
     worker_pid: int | None = None,
     worker_isolated: bool = False,
+    parent_pid: int | None = None,
 ) -> dict[str, object] | None:
     """Shared fail-closed CAD engine pipeline used by both in-process QThread and isolated child process."""
     rid = str(run_id or uuid.uuid4().hex[:10])
@@ -460,8 +462,9 @@ def execute_engine_pipeline(
         final_ram_limit_gb=float(getattr(project, "ram_final_budget_gb", 16.0)),
         min_system_free_gb=float(getattr(project, "ram_min_free_gb", 6.0)),
         vram_budget_gb=float(getattr(project, "vram_budget_gb", 6.0)),
+        process_tree_root_pid=parent_pid,
     )
-    profiler = StageProfiler()
+    profiler = StageProfiler(process_tree_root_pid=parent_pid)
     requested_backend = str(getattr(project, "compute_backend", "gpu_auto") or "gpu_auto")
     resolved_backend = resolve_compute_backend(requested_backend)
 
@@ -705,6 +708,7 @@ def execute_engine_pipeline(
                         brim_mm=5.0,
                         prime_tower_mm=printer_prof.prime_tower_xy_mm,
                         printer_profile=printer_prof,
+                        run_id=rid,
                     )
                 else:
                     _emit_p(78, "Export 3MF integrale a scala CAD originale (senza vincoli piatto)...")
@@ -713,6 +717,7 @@ def execute_engine_pipeline(
                         filaments,
                         out_dir,
                         physical_slots=phys_slots,
+                        run_id=rid,
                     )
             except GeometryGateError as exp_exc:
                 if failed_diagnostic_cb is not None:
@@ -974,6 +979,38 @@ def execute_engine_pipeline(
         cleanup_thread_gl_resources()
 
 
+def _terminate_and_reap_child(proc: subprocess.Popen[str] | None) -> bool:
+    """Ensure any live child subprocess is terminated, killed if needed, and reaped safely."""
+    if proc is None:
+        return False
+    killed_or_terminated = False
+    try:
+        if proc.poll() is None:
+            killed_or_terminated = True
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+    return killed_or_terminated
+
+
 class EngineRunWorker(QThread):
     """Run SurfaceForge Non-Destructive or Conformal engine, splitting, and multi-part 3MF export off GUI thread."""
 
@@ -992,6 +1029,7 @@ class EngineRunWorker(QThread):
         conservative_extra_margin_mm: float = 0.0,
         isolate_process: bool = False,
         force_terminate_grace_s: float = 1.2,
+        watchdog_interval_s: float = 0.25,
         inject_fault_mode: str = "",
     ) -> None:
         super().__init__()
@@ -1001,6 +1039,7 @@ class EngineRunWorker(QThread):
         self._conservative_extra_margin_mm = float(conservative_extra_margin_mm)
         self.isolate_process = bool(isolate_process)
         self.force_terminate_grace_s = max(0.1, float(force_terminate_grace_s))
+        self.watchdog_interval_s = max(0.02, float(watchdog_interval_s))
         self.inject_fault_mode = str(inject_fault_mode or "").strip()
         self._cancelled = False
         self._cancel_flag_path: Path | None = None
@@ -1044,6 +1083,7 @@ class EngineRunWorker(QThread):
         try:
             req_payload = {
                 "run_id": self.run_id,
+                "parent_pid": os.getpid(),
                 "project_dict": self.project.to_dict(),
                 "output_dir": str(out_dir),
                 "conservative_extra_margin_mm": float(self._conservative_extra_margin_mm),
@@ -1055,6 +1095,16 @@ class EngineRunWorker(QThread):
                 "inject_fault_mode": self.inject_fault_mode,
             }
             req_json.write_text(json.dumps(req_payload, indent=2), encoding="utf-8")
+
+            parent_budget = ResourceBudget(
+                preview_ram_limit_gb=float(getattr(self.project, "ram_preview_budget_gb", 8.0)),
+                final_ram_limit_gb=float(getattr(self.project, "ram_final_budget_gb", 16.0)),
+                min_system_free_gb=float(getattr(self.project, "ram_min_free_gb", 6.0)),
+                vram_budget_gb=float(getattr(self.project, "vram_budget_gb", 6.0)),
+                emergency_system_free_gb=1.5,
+                process_tree_root_pid=os.getpid(),
+            )
+            parent_budget.preflight_check("parent_before_spawn", estimated_mb=32.0, mode="final")
 
             if is_frozen():
                 cmd = [sys.executable, "--engine-worker-job", str(req_json)]
@@ -1100,6 +1150,16 @@ class EngineRunWorker(QThread):
             saw_eof = False
             cancel_sent_t: float | None = None
             forced_kill = False
+            last_wd_t = 0.0
+            watchdog_stats: dict[str, object] = {
+                "samples": 0,
+                "interval_s": float(self.watchdog_interval_s),
+                "peak_tree_ws_mb": 0.0,
+                "peak_tree_private_mb": 0.0,
+                "min_sys_avail_gb": None,
+                "triggered": False,
+                "trigger_reason": None,
+            }
 
             while True:
                 while True:
@@ -1126,6 +1186,60 @@ class EngineRunWorker(QThread):
                     else:
                         tail_lines.append(s)
 
+                now_t = time.perf_counter()
+                if (now_t - last_wd_t) >= float(self.watchdog_interval_s):
+                    last_wd_t = now_t
+                    try:
+                        chk_wd = parent_budget.check_memory(f"parent_watchdog:{last_stage}", mode="final")
+                        watchdog_stats["samples"] = int(watchdog_stats["samples"]) + 1
+                        watchdog_stats["peak_tree_ws_mb"] = round(
+                            max(float(watchdog_stats["peak_tree_ws_mb"]), float(chk_wd.get("tree_working_set_mb", 0.0))),
+                            2,
+                        )
+                        watchdog_stats["peak_tree_private_mb"] = round(
+                            max(float(watchdog_stats["peak_tree_private_mb"]), float(chk_wd.get("tree_private_mb", 0.0))),
+                            2,
+                        )
+                        avail_w = float(chk_wd.get("available_gb", 0.0))
+                        if avail_w > 0.0:
+                            prev_min = watchdog_stats["min_sys_avail_gb"]
+                            watchdog_stats["min_sys_avail_gb"] = round(
+                                avail_w if prev_min is None else min(float(prev_min), avail_w), 2
+                            )
+                    except MemoryBudgetExceededError as wd_exc:
+                        watchdog_stats["samples"] = int(watchdog_stats["samples"]) + 1
+                        watchdog_stats["triggered"] = True
+                        watchdog_stats["trigger_reason"] = str(wd_exc)
+                        try:
+                            cancel_flag.write_text("cancel\n", encoding="utf-8")
+                        except Exception:
+                            pass
+                        _terminate_and_reap_child(proc)
+                        _cleanup_staging_dirs(out_dir, run_id=self.run_id)
+                        crash_p = write_crash_diagnostic(
+                            run_id=self.run_id,
+                            worker_name="EngineRunWorker[isolated_watchdog]",
+                            last_stage=last_stage,
+                            exc=wd_exc,
+                            traceback_text=traceback.format_exc(),
+                            project=self.project,
+                            worker_pid=worker_pid,
+                            isolate_process=True,
+                            native_state_tainted=False,
+                            extra={"watchdog_triggered": True, "parent_watchdog": watchdog_stats},
+                        )
+                        self.last_crash_diagnostic_path = crash_p
+                        LOGGER.error(
+                            "Watchdog RAM padre attivato (run_id=%s, pid=%d, stage=%s, diag=%s): %s",
+                            self.run_id,
+                            worker_pid,
+                            last_stage,
+                            crash_p,
+                            wd_exc,
+                        )
+                        self.failed.emit(f"{wd_exc} [diag: {crash_p.name}]")
+                        return
+
                 if self._cancelled:
                     if not cancel_flag.is_file():
                         try:
@@ -1135,19 +1249,7 @@ class EngineRunWorker(QThread):
                     if cancel_sent_t is None:
                         cancel_sent_t = time.perf_counter()
                     if proc.poll() is None and (time.perf_counter() - cancel_sent_t) >= self.force_terminate_grace_s:
-                        forced_kill = True
-                        try:
-                            proc.terminate()
-                        except Exception:
-                            pass
-                        try:
-                            proc.wait(timeout=0.8)
-                        except Exception:
-                            try:
-                                proc.kill()
-                                proc.wait(timeout=1.5)
-                            except Exception:
-                                pass
+                        forced_kill = _terminate_and_reap_child(proc) or True
 
                 if proc.poll() is not None and (saw_eof or self._cancelled):
                     break
@@ -1157,7 +1259,8 @@ class EngineRunWorker(QThread):
             rc = int(proc.returncode if proc.returncode is not None else -1)
 
             if self._cancelled or rc == EXIT_CANCELLED:
-                _cleanup_staging_dirs(out_dir)
+                _terminate_and_reap_child(proc)
+                _cleanup_staging_dirs(out_dir, run_id=self.run_id)
                 self.last_cancellation_mode = "isolated_process_terminated" if forced_kill else "cooperative"
                 LOGGER.info(
                     "Worker isolato annullato (run_id=%s, pid=%d, rc=%d, mode=%s)",
@@ -1172,8 +1275,26 @@ class EngineRunWorker(QThread):
             if rc == 0 and res_json.is_file():
                 res = json.loads(res_json.read_text(encoding="utf-8"))
                 if res.get("status") == "ok":
-                    npz_p = Path(str(res.pop("preview_npz_path", "")))
-                    if npz_p.is_file():
+                    npz_raw = str(res.pop("preview_npz_path", "") or "")
+                    npz_p = Path(npz_raw) if npz_raw else Path("")
+                    exp_list = list(res.get("exported_3mf") or [])
+                    est_reload_mb = 0.0
+                    if npz_raw and npz_p.is_file():
+                        est_reload_mb += float(npz_p.stat().st_size) / (1024.0 * 1024.0) * 2.0
+                    if res.get("is_functional_printable") and exp_list and Path(exp_list[0]).is_file():
+                        try:
+                            with zipfile.ZipFile(exp_list[0], "r") as zf:
+                                uncomp_mb = sum(float(zi.file_size) for zi in zf.infolist()) / (1024.0 * 1024.0)
+                        except Exception:
+                            uncomp_mb = float(Path(exp_list[0]).stat().st_size) / (1024.0 * 1024.0) * 4.0
+                        est_reload_mb += max(32.0, uncomp_mb * 2.2)
+
+                    last_stage = "parent_result_reload"
+                    pre_reload_tree = read_process_tree_memory_mb(root_pid=os.getpid())
+                    pre_reload_sys = read_system_memory_gb()
+                    parent_budget.preflight_check("parent_result_reload", estimated_mb=est_reload_mb, mode="final")
+
+                    if npz_raw and npz_p.is_file():
                         with np.load(npz_p) as npz_d:
                             res["target_srgb"] = np.array(npz_d["target_srgb"])
                             res["simulated_srgb"] = np.array(npz_d["simulated_srgb"])
@@ -1183,7 +1304,6 @@ class EngineRunWorker(QThread):
                             prot_a = np.array(npz_d["protected_pts"])
                             res["protected_pts"] = prot_a if len(prot_a) > 0 else None
 
-                    exp_list = list(res.get("exported_3mf") or [])
                     if res.get("is_functional_printable") and exp_list and Path(exp_list[0]).is_file():
                         raw_fils = self.project.filaments[:8]
                         fils = [Filament(f.name, tuple(int(c) for c in f.rgb), td_mm=float(f.td_mm)) for f in raw_fils]
@@ -1195,12 +1315,44 @@ class EngineRunWorker(QThread):
                         fm, fc, _ = load_3mf_parts_for_studio(exp_list[0], fils, physical_slots=pslots)
                         res["final_meshes"] = fm
                         res["filament_colors_rgb01"] = fc
+
+                    parent_budget.check_memory("post_parent_result_reload", mode="final")
+                    post_reload_tree = read_process_tree_memory_mb(root_pid=os.getpid())
+                    post_reload_sys = read_system_memory_gb()
+                    sp = res.get("stage_profile")
+                    if not isinstance(sp, dict):
+                        sp = {}
+                        res["stage_profile"] = sp
+                    sp["parent_watchdog"] = dict(watchdog_stats)
+                    sp["parent_reload_memory"] = {
+                        "estimated_reload_mb": round(float(est_reload_mb), 2),
+                        "pre_reload_tree_mb": pre_reload_tree,
+                        "pre_reload_sys_gb": pre_reload_sys,
+                        "post_reload_tree_mb": post_reload_tree,
+                        "post_reload_sys_gb": post_reload_sys,
+                    }
+                    sp["peak_process_tree_ws_mb"] = round(
+                        max(
+                            float(sp.get("peak_process_tree_ws_mb") or sp.get("process_tree_ws_mb") or 0.0),
+                            float(watchdog_stats["peak_tree_ws_mb"]),
+                            float(post_reload_tree["tree_working_set_mb"]),
+                        ),
+                        2,
+                    )
+                    sp["peak_process_tree_private_mb"] = round(
+                        max(
+                            float(sp.get("peak_process_tree_private_mb") or sp.get("process_tree_private_mb") or 0.0),
+                            float(watchdog_stats["peak_tree_private_mb"]),
+                            float(post_reload_tree["tree_private_mb"]),
+                        ),
+                        2,
+                    )
                     res["nd_result"] = None
                     res["cancellation_mode"] = "none"
                     self.finished_ok.emit(res)
                     return
 
-            _cleanup_staging_dirs(out_dir)
+            _cleanup_staging_dirs(out_dir, run_id=self.run_id)
             diag_data: dict[str, object] = {}
             if diag_json.is_file():
                 try:
@@ -1248,6 +1400,7 @@ class EngineRunWorker(QThread):
                     "child_exit_hex": f"0x{rc & 0xFFFFFFFF:08X}",
                     "faulthandler_tail": fh_tail,
                     "stdout_tail": list(tail_lines),
+                    "parent_watchdog": watchdog_stats,
                 },
             )
             self.last_crash_diagnostic_path = crash_p
@@ -1262,6 +1415,8 @@ class EngineRunWorker(QThread):
             )
             self.failed.emit(f"{err_msg} [diag: {crash_p.name}]")
         except Exception as exc:
+            _terminate_and_reap_child(proc)
+            _cleanup_staging_dirs(out_dir, run_id=self.run_id)
             tb = traceback.format_exc()
             crash_p = write_crash_diagnostic(
                 run_id=self.run_id,
@@ -1277,6 +1432,7 @@ class EngineRunWorker(QThread):
             LOGGER.exception("Errore supervisore worker isolato (run_id=%s, stage=%s, diag=%s)", self.run_id, last_stage, crash_p)
             self.failed.emit(f"{exc} [diag: {crash_p.name}]")
         finally:
+            _terminate_and_reap_child(proc)
             self._cancel_flag_path = None
             shutil.rmtree(work_dir, ignore_errors=True)
 

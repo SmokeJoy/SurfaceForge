@@ -414,3 +414,223 @@ def test_r10_plate_split_tile_box_canonical_disjoint_preserves_cad_and_core(monk
     assert float(sp_fb["reassembly_audit"]["max_pairwise_overlap_mm3"]) <= 0.001
     mod2_rep = [m for m in sp_fb["modules"] if m["module_id"] == 2][0]
     assert mod2_rep["tile_clip_strategy"] == "tile_box_canonical_disjoint"
+
+
+def test_r10_combined_process_tree_budget_and_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify read_pid_memory_mb, non-double-counted process-tree aggregation, combined GUI+child limit, and StageProfiler peak tree stats."""
+    import engine.compute.resource_monitor as rm
+
+    self_pid = os.getpid()
+    live_self = rm.read_pid_memory_mb(self_pid)
+    assert live_self["working_set_mb"] > 0.0
+
+    # Synthetic process tree: parent(10000) -> child(20000 = self) -> grandchild(30000)
+    monkeypatch.setattr(rm, "_find_child_pids", lambda root: [20000, 30000] if root == 10000 else [30000])
+    monkeypatch.setattr(
+        rm,
+        "read_process_memory_mb",
+        lambda: {"working_set_mb": 4096.0, "private_mb": 3800.0, "peak_working_set_mb": 4200.0},
+    )
+    pid_map = {
+        10000: {"working_set_mb": 3072.0, "private_mb": 2900.0, "peak_working_set_mb": 3200.0},
+        20000: {"working_set_mb": 4096.0, "private_mb": 3800.0, "peak_working_set_mb": 4200.0},
+        30000: {"working_set_mb": 2048.0, "private_mb": 1900.0, "peak_working_set_mb": 2100.0},
+    }
+    monkeypatch.setattr(rm, "read_pid_memory_mb", lambda p: dict(pid_map[int(p)]))
+    monkeypatch.setattr(rm, "read_system_memory_gb", lambda: {"total_gb": 32.0, "available_gb": 14.0, "load_pct": 56.0})
+    monkeypatch.setattr(rm, "read_gpu_memory_mb", lambda: {"available": True, "name": "MockGPU", "used_mb": 500.0, "total_mb": 8192.0, "free_mb": 7692.0, "util_pct": 5.0})
+
+    # Even if called from self_pid (when root=10000 and self_pid already in descendants), no double counting occurs
+    monkeypatch.setattr(os, "getpid", lambda: 20000)
+    tree = rm.read_process_tree_memory_mb(root_pid=10000)
+    assert tree["root_pid"] == 10000
+    assert tree["tree_working_set_mb"] == pytest.approx(3072.0 + 4096.0 + 2048.0, abs=0.1)
+    assert tree["tree_private_mb"] == pytest.approx(2900.0 + 3800.0 + 1900.0, abs=0.1)
+    assert tree["child_process_count"] == 2
+    assert sorted(tree["pids_measured"]) == [10000, 20000, 30000]
+
+    # Combined GUI + child + grandchild is 9.0 GB > 8.0 GB limit, even though each process alone is <= 4.0 GB
+    budget = rm.ResourceBudget(final_ram_limit_gb=8.0, process_tree_root_pid=10000)
+    with pytest.raises(rm.MemoryBudgetExceededError, match="combinato"):
+        budget.check_memory("combined_stage", mode="final")
+
+    # StageProfiler captures peak_process_tree_ws_mb / peak_process_tree_private_mb across stages
+    prof = rm.StageProfiler(process_tree_root_pid=10000)
+    prof.record("s1", dt_s=0.1)
+    pid_map[30000] = {"working_set_mb": 512.0, "private_mb": 400.0, "peak_working_set_mb": 2100.0}
+    summary = prof.summary()
+    assert summary["process_tree_root_pid"] == 10000
+    assert summary["peak_process_tree_ws_mb"] == pytest.approx(9216.0, abs=0.1)
+    assert summary["peak_process_tree_private_mb"] == pytest.approx(8600.0, abs=0.1)
+
+
+def test_r10_parent_watchdog_kills_child_on_memory_breach_and_no_false_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify parent wait-loop watchdog kills & reaps live slow_block child on <1.50 GB RAM, cleans scoped staging, and emits failed."""
+    from PySide6.QtWidgets import QApplication
+    import desktop.workers as workers_mod
+    import engine.compute.resource_monitor as rm
+
+    ud = tmp_path / "ud_wd"
+    out_dir = tmp_path / "exports_wd"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("SURFACEFORGE_USER_DATA_DIR", str(ud))
+    monkeypatch.setenv("SURFACEFORGE_NO_DIALOGS", "1")
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    proj = _make_demo_gui_project(tmp_path, tmp_path / "ob_wd.stl", tmp_path / "art_wd.png", out_dir)
+    worker = workers_mod.EngineRunWorker(
+        proj,
+        isolate_process=True,
+        inject_fault_mode="slow_block",
+        watchdog_interval_s=0.05,
+    )
+    own_stage = out_dir / f".staging_{worker.run_id}"
+    other_stage = out_dir / ".staging_other999"
+    own_stage.mkdir(parents=True, exist_ok=True)
+    other_stage.mkdir(parents=True, exist_ok=True)
+
+    import subprocess as sp_mod
+
+    spawned: dict[str, object] = {}
+    real_popen = sp_mod.Popen
+
+    def _spy_popen(*args, **kwargs):
+        p = real_popen(*args, **kwargs)
+        spawned["proc"] = p
+        return p
+
+    monkeypatch.setattr(workers_mod.subprocess, "Popen", _spy_popen)
+    real_check = rm.ResourceBudget.check_memory
+
+    def _mock_check(self, stage: str, mode: str = "final"):
+        if str(stage).startswith("parent_watchdog:"):
+            raise rm.MemoryBudgetExceededError(f"Simulated parent watchdog breach at '{stage}': 1.20 GB < 1.50 GB")
+        return real_check(self, stage, mode=mode)
+
+    monkeypatch.setattr(rm.ResourceBudget, "check_memory", _mock_check)
+
+    worker.start()
+    st, payload = _wait_qt_worker(app, worker, timeout_ms=30000)
+    assert st == "failed"
+    assert "watchdog" in str(payload).lower() or "1.50 gb" in str(payload).lower()
+    assert spawned.get("proc") is not None
+    assert spawned["proc"].poll() is not None  # type: ignore[union-attr]
+    assert not own_stage.exists()
+    assert other_stage.is_dir()
+    diags = sorted((ud / "diagnostics").glob(f"crash_diagnostic_*_{worker.run_id}.json"))
+    assert len(diags) == 1
+    ddata = json.loads(diags[0].read_text(encoding="utf-8"))
+    assert ddata.get("watchdog_triggered") is True
+    assert ddata.get("parent_watchdog", {}).get("triggered") is True
+
+
+def test_r10_parent_result_reload_preflight_bounds_and_release_memory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify parent result reload preflight blocks on memory exhaustion without false success, and normal run populates reload stats + release frees meshes."""
+    from PySide6.QtWidgets import QApplication
+    import engine.compute.resource_monitor as rm
+
+    ud = tmp_path / "ud_rel"
+    out_dir = tmp_path / "exports_rel"
+    monkeypatch.setenv("SURFACEFORGE_USER_DATA_DIR", str(ud))
+    monkeypatch.setenv("SURFACEFORGE_NO_DIALOGS", "1")
+    monkeypatch.setenv("SURFACEFORGE_ISOLATE_ENGINE_WORKER", "1")
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    proj = _make_demo_gui_project(tmp_path, tmp_path / "ob_rel.stl", tmp_path / "art_rel.png", out_dir)
+    win = MainWindow(initial_project=proj)
+    try:
+        # Part A: simulated preflight block during parent_result_reload -> fail closed, no exported_3mf exposed
+        real_preflight = rm.ResourceBudget.preflight_check
+
+        def _block_reload(self, stage: str, *, estimated_mb: float = 0.0, mode: str = "final"):
+            if stage == "parent_result_reload":
+                raise rm.MemoryBudgetExceededError("Simulated low RAM on parent_result_reload")
+            return real_preflight(self, stage, estimated_mb=estimated_mb, mode=mode)
+
+        monkeypatch.setattr(rm.ResourceBudget, "preflight_check", _block_reload)
+        win._on_run_engine(isolate_override=True)
+        assert win._engine_worker is not None
+        st_blk, pl_blk = _wait_qt_worker(app, win._engine_worker, timeout_ms=60000)
+        assert st_blk == "failed"
+        assert "parent_result_reload" in str(pl_blk).lower()
+        assert win._last_exported_3mfs == []
+
+        # Part B: normal isolated run -> verifies parent_watchdog + parent_reload_memory telemetry + explicit release
+        monkeypatch.setattr(rm.ResourceBudget, "preflight_check", real_preflight)
+        win._on_run_engine(isolate_override=True)
+        assert win._engine_worker is not None
+        st_ok, pl_ok = _wait_qt_worker(app, win._engine_worker, timeout_ms=90000)
+        assert st_ok == "ok", f"Isolated run failed unexpectedly: {pl_ok}"
+        assert isinstance(pl_ok, dict)
+        sp = dict(pl_ok.get("stage_profile") or {})
+        assert isinstance(sp.get("parent_watchdog"), dict)
+        assert int(sp["parent_watchdog"].get("samples", 0)) >= 1
+        assert sp["parent_watchdog"].get("triggered") is False
+        prm = dict(sp.get("parent_reload_memory") or {})
+        assert float(prm.get("estimated_reload_mb", 0.0)) > 0.0
+        assert isinstance(prm.get("pre_reload_tree_mb"), dict)
+        assert isinstance(prm.get("post_reload_tree_mb"), dict)
+        assert len(win.viewport3d._final_meshes) > 0
+
+        rel_info = win.release_final_result_memory()
+        assert len(win.viewport3d._final_meshes) == 0
+        assert win.viewport3d._cpu_final_mesh is None
+        assert win._last_nd_result is None
+        assert isinstance(rel_info.get("process_tree_mb"), dict)
+    finally:
+        win.close()
+
+
+def test_r10_supervisor_exception_reaps_child_and_scoped_staging_cleanup(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify a supervisor exception while slow_block child runs terminates/reaps the child and deletes only this run's .staging dir."""
+    from PySide6.QtWidgets import QApplication
+    import desktop.workers as workers_mod
+    import subprocess as sp_mod
+
+    ud = tmp_path / "ud_sup"
+    out_dir = tmp_path / "exports_sup"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("SURFACEFORGE_USER_DATA_DIR", str(ud))
+    monkeypatch.setenv("SURFACEFORGE_NO_DIALOGS", "1")
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    proj = _make_demo_gui_project(tmp_path, tmp_path / "ob_sup.stl", tmp_path / "art_sup.png", out_dir)
+    worker = workers_mod.EngineRunWorker(
+        proj,
+        isolate_process=True,
+        inject_fault_mode="slow_block",
+        watchdog_interval_s=0.05,
+    )
+    own_stage = out_dir / f".staging_{worker.run_id}"
+    other_stage = out_dir / ".staging_otherjob999"
+    own_stage.mkdir(parents=True, exist_ok=True)
+    other_stage.mkdir(parents=True, exist_ok=True)
+
+    spawned: dict[str, object] = {}
+    real_popen = sp_mod.Popen
+
+    def _spy_popen(*args, **kwargs):
+        p = real_popen(*args, **kwargs)
+        spawned["proc"] = p
+        return p
+
+    monkeypatch.setattr(workers_mod.subprocess, "Popen", _spy_popen)
+
+    def _boom_on_watchdog(self, stage: str, mode: str = "final"):
+        if str(stage).startswith("parent_watchdog:"):
+            raise RuntimeError("Injected supervisor error while child active")
+        return {"stage": stage, "working_set_mb": 100.0, "private_mb": 100.0, "tree_working_set_mb": 100.0, "tree_private_mb": 100.0, "available_gb": 10.0}
+
+    monkeypatch.setattr(workers_mod.ResourceBudget, "check_memory", _boom_on_watchdog)
+
+    worker.start()
+    st, payload = _wait_qt_worker(app, worker, timeout_ms=30000)
+    assert st == "failed"
+    assert "injected supervisor error" in str(payload).lower()
+    assert spawned.get("proc") is not None
+    assert spawned["proc"].poll() is not None  # type: ignore[union-attr]
+    assert not own_stage.exists()
+    assert other_stage.is_dir()

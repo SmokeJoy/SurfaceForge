@@ -201,15 +201,13 @@ def _find_child_pids(root_pid: int) -> list[int]:
     return desc
 
 
-def read_process_tree_memory_mb() -> dict[str, Any]:
-    """Return WorkingSet and Private MiB for the current process plus any active child processes."""
-    self_mem = read_process_memory_mb()
-    tot_ws = float(self_mem["working_set_mb"])
-    tot_priv = float(self_mem["private_mb"])
-    child_pids = _find_child_pids(os.getpid())
-    child_count = 0
+def read_pid_memory_mb(pid: int) -> dict[str, float]:
+    """Return actual OS WorkingSet/RSS, Private bytes, and Peak WorkingSet in MiB for any live PID."""
+    pid_i = int(pid)
+    if pid_i == os.getpid():
+        return read_process_memory_mb()
 
-    if sys.platform == "win32" and child_pids:
+    if sys.platform == "win32":
         import ctypes
 
         apis = _init_win32_apis()
@@ -217,42 +215,79 @@ def read_process_tree_memory_mb() -> dict[str, Any]:
         psapi = apis["psapi"]
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         PROCESS_VM_READ = 0x0010
-        mib = 1024.0 * 1024.0
-        for pid in child_pids:
-            h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, int(pid))
-            if not h or h == apis["INVALID_HANDLE"]:
-                continue
+        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid_i)
+        if h and h != apis["INVALID_HANDLE"]:
             try:
                 pmc = apis["PMC"]()
                 pmc.cb = ctypes.sizeof(pmc)
                 if psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
-                    tot_ws += float(pmc.WorkingSetSize) / mib
-                    tot_priv += float(pmc.PrivateUsage) / mib
-                    child_count += 1
+                    mib = 1024.0 * 1024.0
+                    return {
+                        "working_set_mb": round(float(pmc.WorkingSetSize) / mib, 2),
+                        "private_mb": round(float(pmc.PrivateUsage) / mib, 2),
+                        "peak_working_set_mb": round(float(pmc.PeakWorkingSetSize) / mib, 2),
+                    }
             finally:
                 k32.CloseHandle(h)
-    elif child_pids:
-        for pid in child_pids:
-            try:
-                ws_c, priv_c = 0.0, 0.0
-                with open(f"/proc/{pid}/status", "r", encoding="utf-8") as fh:
-                    for line in fh:
-                        if line.startswith("VmRSS:"):
-                            ws_c = float(line.split()[1]) / 1024.0
-                        elif line.startswith("RssAnon:"):
-                            priv_c = float(line.split()[1]) / 1024.0
-                tot_ws += ws_c
-                tot_priv += priv_c or ws_c
+        return {"working_set_mb": 0.0, "private_mb": 0.0, "peak_working_set_mb": 0.0}
+
+    ws_mb = 0.0
+    priv_mb = 0.0
+    peak_mb = 0.0
+    try:
+        with open(f"/proc/{pid_i}/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    ws_mb = float(line.split()[1]) / 1024.0
+                elif line.startswith("VmHWM:"):
+                    peak_mb = float(line.split()[1]) / 1024.0
+                elif line.startswith("RssAnon:"):
+                    priv_mb = float(line.split()[1]) / 1024.0
+    except OSError:
+        return {"working_set_mb": 0.0, "private_mb": 0.0, "peak_working_set_mb": 0.0}
+    return {
+        "working_set_mb": round(ws_mb, 2),
+        "private_mb": round(priv_mb or ws_mb, 2),
+        "peak_working_set_mb": round(max(peak_mb, ws_mb), 2),
+    }
+
+
+def read_process_tree_memory_mb(root_pid: int | None = None) -> dict[str, Any]:
+    """Return WorkingSet and Private MiB for root_pid + descendants + self without double-counting."""
+    self_pid = os.getpid()
+    root_i = int(root_pid) if root_pid is not None else self_pid
+    self_mem = read_process_memory_mb()
+    desc_pids = _find_child_pids(root_i)
+    ordered_pids: list[int] = []
+    seen: set[int] = set()
+    for p in (root_i, *desc_pids, self_pid):
+        if p > 0 and p not in seen:
+            seen.add(p)
+            ordered_pids.append(p)
+
+    tot_ws = 0.0
+    tot_priv = 0.0
+    child_count = 0
+    measured_pids: list[int] = []
+    for p in ordered_pids:
+        pm = self_mem if p == self_pid else read_pid_memory_mb(p)
+        ws_val = float(pm["working_set_mb"])
+        priv_val = float(pm["private_mb"])
+        if ws_val > 0.0 or priv_val > 0.0:
+            tot_ws += ws_val
+            tot_priv += priv_val
+            measured_pids.append(p)
+            if p != root_i:
                 child_count += 1
-            except OSError:
-                continue
 
     return {
+        "root_pid": root_i,
         "self_working_set_mb": self_mem["working_set_mb"],
         "self_private_mb": self_mem["private_mb"],
         "tree_working_set_mb": round(tot_ws, 2),
         "tree_private_mb": round(tot_priv, 2),
         "child_process_count": child_count,
+        "pids_measured": measured_pids,
     }
 
 
@@ -343,6 +378,7 @@ class ResourceBudget:
     min_system_free_gb: float = 6.0
     vram_budget_gb: float = 6.0
     emergency_system_free_gb: float = 1.5
+    process_tree_root_pid: int | None = None
     warnings: list[str] = field(default_factory=list)
     hard_blocks: list[str] = field(default_factory=list)
     low_memory_mode: bool = False
@@ -353,6 +389,15 @@ class ResourceBudget:
     def recommended_optical_chunk_px(self, normal: int = 65536) -> int:
         return max(4096, normal // 4) if self.low_memory_mode else int(normal)
 
+    def _measure_ram_state(self) -> tuple[dict[str, float], dict[str, Any], dict[str, float], float, float]:
+        pm = read_process_memory_mb()
+        tree_pm = read_process_tree_memory_mb(root_pid=self.process_tree_root_pid)
+        sm = read_system_memory_gb()
+        proc_gb = max(float(pm["working_set_mb"]), float(pm["private_mb"])) / 1024.0
+        tree_gb = max(float(tree_pm["tree_working_set_mb"]), float(tree_pm["tree_private_mb"])) / 1024.0
+        combined_gb = max(proc_gb, tree_gb)
+        return pm, tree_pm, sm, proc_gb, combined_gb
+
     def preflight_check(
         self,
         stage: str,
@@ -360,11 +405,9 @@ class ResourceBudget:
         estimated_mb: float = 0.0,
         mode: str = "final",
     ) -> dict[str, Any]:
-        """Run preflight RAM guard BEFORE heavy allocations; fail-closed if safety reserve would be breached."""
-        pm = read_process_memory_mb()
-        sm = read_system_memory_gb()
+        """Run preflight RAM guard BEFORE heavy allocations; fail-closed if safety reserve or combined budget would be breached."""
+        pm, tree_pm, sm, _proc_gb, combined_gb = self._measure_ram_state()
         limit_gb = float(self.preview_ram_limit_gb if mode == "preview" else self.final_ram_limit_gb)
-        proc_gb = max(pm["working_set_mb"], pm["private_mb"]) / 1024.0
         est_gb = max(0.0, float(estimated_mb)) / 1024.0
         avail_gb = sm["available_gb"]
 
@@ -385,10 +428,11 @@ class ResourceBudget:
             self.hard_blocks.append(msg)
             raise MemoryBudgetExceededError(msg)
 
-        if limit_gb > 0.0 and (proc_gb + est_gb) > limit_gb:
+        if limit_gb > 0.0 and (combined_gb + est_gb) > limit_gb:
             msg = (
-                f"Budget RAM app superato al preflight '{stage}' ({mode}): "
-                f"{proc_gb:.2f} + ~{est_gb:.2f} GB > {limit_gb:.2f} GB."
+                f"Budget RAM combinato (GUI+worker) superato al preflight '{stage}' ({mode}): "
+                f"{combined_gb:.2f} + ~{est_gb:.2f} GB > {limit_gb:.2f} GB "
+                f"(tree_ws={tree_pm['tree_working_set_mb']:.0f} MB, tree_priv={tree_pm['tree_private_mb']:.0f} MB, self_ws={pm['working_set_mb']:.0f} MB)."
             )
             self.hard_blocks.append(msg)
             raise MemoryBudgetExceededError(msg)
@@ -396,17 +440,17 @@ class ResourceBudget:
         return self.check_memory(stage, mode=mode)
 
     def check_memory(self, stage: str, mode: str = "final") -> dict[str, Any]:
-        """Measure live process & system RAM; raise MemoryBudgetExceededError before OOM pressure."""
-        pm = read_process_memory_mb()
-        sm = read_system_memory_gb()
+        """Measure live combined process-tree & system RAM; raise MemoryBudgetExceededError before OOM pressure."""
+        pm, tree_pm, sm, proc_gb, combined_gb = self._measure_ram_state()
         limit_gb = float(self.preview_ram_limit_gb if mode == "preview" else self.final_ram_limit_gb)
-        proc_gb = max(pm["working_set_mb"], pm["private_mb"]) / 1024.0
         avail_gb = sm["available_gb"]
 
-        if limit_gb > 0.0 and proc_gb > limit_gb:
+        if limit_gb > 0.0 and combined_gb > limit_gb:
             msg = (
-                f"Limite RAM processo superato alla fase '{stage}' ({mode}): "
-                f"{proc_gb:.2f} GB > {limit_gb:.2f} GB (WorkingSet={pm['working_set_mb']:.0f} MB, Private={pm['private_mb']:.0f} MB)."
+                f"Limite RAM combinato (GUI+worker) superato alla fase '{stage}' ({mode}): "
+                f"{combined_gb:.2f} GB > {limit_gb:.2f} GB "
+                f"(tree_ws={tree_pm['tree_working_set_mb']:.0f} MB, tree_priv={tree_pm['tree_private_mb']:.0f} MB, "
+                f"self_ws={pm['working_set_mb']:.0f} MB, self_priv={pm['private_mb']:.0f} MB)."
             )
             self.hard_blocks.append(msg)
             raise MemoryBudgetExceededError(msg)
@@ -422,7 +466,7 @@ class ResourceBudget:
             msg = f"[{stage}] Modalita low-memory adattiva attiva: RAM libera {avail_gb:.2f} GB < riserva consigliata {self.min_system_free_gb:.1f} GB."
             if msg not in self.warnings:
                 self.warnings.append(msg)
-        elif limit_gb > 0.0 and proc_gb > 0.75 * limit_gb:
+        elif limit_gb > 0.0 and combined_gb > 0.75 * limit_gb:
             self.low_memory_mode = True
 
         return {
@@ -431,21 +475,28 @@ class ResourceBudget:
             **pm,
             **sm,
             "proc_gb": round(proc_gb, 3),
+            "combined_gb": round(combined_gb, 3),
+            "tree_working_set_mb": tree_pm["tree_working_set_mb"],
+            "tree_private_mb": tree_pm["tree_private_mb"],
+            "child_process_count": tree_pm["child_process_count"],
+            "process_tree_root_pid": tree_pm["root_pid"],
             "low_memory_mode": self.low_memory_mode,
             "guard_kind": "advisory_warning" if self.low_memory_mode else "within_budget",
         }
 
 
 class StageProfiler:
-    """Measure per-stage wall times, process WorkingSet/Private RAM, system RAM and VRAM."""
+    """Measure per-stage wall times, process & tree WorkingSet/Private RAM, system RAM and VRAM."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, process_tree_root_pid: int | None = None) -> None:
         self._active: dict[str, tuple[float, str]] = {}
         self.stages: list[dict[str, Any]] = []
         self.t_init = time.perf_counter()
+        self.process_tree_root_pid = int(process_tree_root_pid) if process_tree_root_pid is not None else None
 
     def record(self, stage: str, dt_s: float = 0.0, *, backend: str = "cpu", notes: str = "") -> dict[str, Any]:
         pm = read_process_memory_mb()
+        tree_pm = read_process_tree_memory_mb(root_pid=self.process_tree_root_pid)
         sm = read_system_memory_gb()
         gm = read_gpu_memory_mb()
         entry = {
@@ -455,6 +506,9 @@ class StageProfiler:
             "working_set_mb": pm["working_set_mb"],
             "private_mb": pm["private_mb"],
             "peak_working_set_mb": pm["peak_working_set_mb"],
+            "tree_working_set_mb": tree_pm["tree_working_set_mb"],
+            "tree_private_mb": tree_pm["tree_private_mb"],
+            "child_process_count": tree_pm["child_process_count"],
             "sys_avail_gb": sm["available_gb"],
             "vram_used_mb": gm["used_mb"],
             "vram_total_mb": gm["total_mb"],
@@ -472,11 +526,13 @@ class StageProfiler:
 
     def summary(self) -> dict[str, Any]:
         pm = read_process_memory_mb()
-        tree_pm = read_process_tree_memory_mb()
+        tree_pm = read_process_tree_memory_mb(root_pid=self.process_tree_root_pid)
         sm = read_system_memory_gb()
         gm = read_gpu_memory_mb()
         peak_ws = max([pm["peak_working_set_mb"], *(s["peak_working_set_mb"] for s in self.stages)], default=pm["peak_working_set_mb"])
         peak_priv = max([pm["private_mb"], *(s["private_mb"] for s in self.stages)], default=pm["private_mb"])
+        peak_tree_ws = max([tree_pm["tree_working_set_mb"], *(s.get("tree_working_set_mb", 0.0) for s in self.stages)], default=tree_pm["tree_working_set_mb"])
+        peak_tree_priv = max([tree_pm["tree_private_mb"], *(s.get("tree_private_mb", 0.0) for s in self.stages)], default=tree_pm["tree_private_mb"])
         min_avail = min([sm["available_gb"], *(s["sys_avail_gb"] for s in self.stages if s["sys_avail_gb"] > 0)], default=sm["available_gb"])
         peak_vram = max([gm["used_mb"], *(s["vram_used_mb"] for s in self.stages)], default=gm["used_mb"])
         return {
@@ -484,8 +540,11 @@ class StageProfiler:
             "cpu_threads_logical": int(os.cpu_count() or 1),
             "peak_process_ws_mb": round(float(peak_ws), 2),
             "peak_process_private_mb": round(float(peak_priv), 2),
+            "peak_process_tree_ws_mb": round(float(peak_tree_ws), 2),
+            "peak_process_tree_private_mb": round(float(peak_tree_priv), 2),
             "process_tree_ws_mb": tree_pm["tree_working_set_mb"],
             "process_tree_private_mb": tree_pm["tree_private_mb"],
+            "process_tree_root_pid": tree_pm["root_pid"],
             "child_process_count": tree_pm["child_process_count"],
             "sampling_note": "sampled_at_stage_boundaries_plus_os_peak_ws",
             "per_stage_backends": {s["stage"]: s["backend"] for s in self.stages},

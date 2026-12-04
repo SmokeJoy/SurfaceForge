@@ -2698,6 +2698,7 @@ def export_nondestructive_integral_3mf(
     *,
     physical_slots: list[int] | None = None,
     filename: str = "studio_integral_design.3mf",
+    run_id: str | None = None,
 ) -> dict[str, object]:
     """Export the full non-destructive decorated assembly at exact original CAD scale (mm)
     with ZERO printer-volume restriction, ZERO rescaling, and atomic publish + 3MF roundtrip gate.
@@ -2750,7 +2751,7 @@ def export_nondestructive_integral_3mf(
     orig_bmax = np.array(orig_b[3:], dtype=np.float64)
     orig_extents = orig_bmax - orig_bmin
 
-    run_id = uuid.uuid4().hex[:10]
+    run_id = str(run_id).strip() if run_id else uuid.uuid4().hex[:10]
     stage_dir = out_dir / f".staging_{run_id}"
     stage_dir.mkdir(parents=True, exist_ok=True)
     publish_dir = out_dir / f"run_{run_id}"
@@ -2852,6 +2853,7 @@ def split_nondestructive_assembly_to_bed(
     brim_mm: float = 5.0,
     prime_tower_mm: tuple[float, float] = (35.0, 35.0),
     printer_profile: PrinterProfile | dict[str, object] | str | None = None,
+    run_id: str | None = None,
 ) -> dict[str, object]:
     """Verify 3D printer-bed fit using full assembly union, stage atomically, split safely avoiding all
     protected boxes/clips, reassemble in CAD frame, and publish ONLY when all P0 gates pass.
@@ -2914,7 +2916,7 @@ def split_nondestructive_assembly_to_bed(
             f"Model exceeds {prof.name} bed limits (span={np.round(bmax - bmin, 1).tolist()}, reason={fit_whole.reason}) and auto_split is disabled."
         )
 
-    run_id = uuid.uuid4().hex[:10]
+    run_id = str(run_id).strip() if run_id else uuid.uuid4().hex[:10]
     stage_dir = out_dir / f".staging_{run_id}"
     stage_dir.mkdir(parents=True, exist_ok=True)
     publish_dir = out_dir / f"run_{run_id}"

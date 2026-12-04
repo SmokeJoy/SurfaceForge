@@ -665,6 +665,32 @@ class Viewport3DWidget(QWidget):
                 self._gl_canvas.set_view_mode(self._view_mode)
         self._render()
 
+    def clear_final_solid_meshes(self) -> None:
+        """Release decoded post-clamp final material meshes and CPU fallback mesh from GUI memory."""
+        self._final_meshes.clear()
+        self._final_filament_colors.clear()
+        self._optical_sim_meshes.clear()
+        self._cpu_final_mesh = None
+        self._cpu_final_colors = None
+        self._is_post_clamp_mode = False
+        if self._gl_canvas is not None:
+            self._gl_canvas.clear_final_solid_meshes()
+        self.cb_layer.blockSignals(True)
+        self.cb_layer.clear()
+        self.cb_layer.addItem("Tutti")
+        self.cb_layer.setCurrentIndex(0)
+        self._active_layer_filter = "Tutti"
+        self.cb_layer.blockSignals(False)
+        self._view_mode = "original_solid"
+        vidx = self.cb_view_mode.findData("original_solid")
+        if vidx >= 0:
+            self.cb_view_mode.blockSignals(True)
+            self.cb_view_mode.setCurrentIndex(vidx)
+            self.cb_view_mode.blockSignals(False)
+        if self._gl_canvas is not None:
+            self._gl_canvas.set_view_mode(self._view_mode)
+        self._render()
+
     def set_material_layers(
         self,
         layers: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],

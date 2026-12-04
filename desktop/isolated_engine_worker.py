@@ -225,17 +225,21 @@ def reconstruct_nd_result_from_3mf(
     )
 
 
-def _cleanup_staging_dirs(out_dir: Path) -> list[str]:
+def _cleanup_staging_dirs(out_dir: Path, run_id: str | None = None) -> list[str]:
     removed: list[str] = []
     if not out_dir.is_dir():
         return removed
+    rid = str(run_id).strip() if run_id else ""
     for cand in out_dir.iterdir():
-        if cand.is_dir() and cand.name.startswith(".staging"):
-            try:
-                shutil.rmtree(cand, ignore_errors=True)
-                removed.append(cand.name)
-            except Exception:
-                pass
+        if not cand.is_dir() or not cand.name.startswith(".staging"):
+            continue
+        if rid and not (cand.name == f".staging_{rid}" or cand.name.startswith(f".staging_{rid}_")):
+            continue
+        try:
+            shutil.rmtree(cand, ignore_errors=True)
+            removed.append(cand.name)
+        except Exception:
+            pass
     return removed
 
 
@@ -275,6 +279,8 @@ def run_isolated_engine_job(job_request_path: Path) -> int:
     project = StudioProject.from_dict(dict(req["project_dict"]))
     conservative_extra_margin_mm = float(req.get("conservative_extra_margin_mm", 0.0))
     inject_fault_mode = str(req.get("inject_fault_mode", "") or "").strip().lower()
+    raw_ppid = req.get("parent_pid")
+    parent_pid = int(raw_ppid) if raw_ppid is not None and int(raw_ppid) > 0 else None
 
     last_stage = {"stage": "child_startup"}
     qt_app = None
@@ -354,9 +360,10 @@ def run_isolated_engine_job(job_request_path: Path) -> int:
             run_id=run_id,
             worker_pid=pid,
             worker_isolated=True,
+            parent_pid=parent_pid,
         )
         if res is None:
-            removed = _cleanup_staging_dirs(out_dir)
+            removed = _cleanup_staging_dirs(out_dir, run_id=run_id)
             result_json_path.write_text(
                 json.dumps(
                     {
@@ -408,7 +415,7 @@ def run_isolated_engine_job(job_request_path: Path) -> int:
         return EXIT_OK
 
     except GeometryGateError as gate_exc:
-        _cleanup_staging_dirs(out_dir)
+        _cleanup_staging_dirs(out_dir, run_id=run_id)
         tb = traceback.format_exc()
         logger.error("Worker isolato GeometryGateError (run_id=%s, pid=%d): %s\n%s", run_id, pid, gate_exc, tb)
         if not diag_json_path.is_file():
@@ -447,7 +454,7 @@ def run_isolated_engine_job(job_request_path: Path) -> int:
         return EXIT_GEOMETRY_GATE
 
     except Exception as exc:
-        _cleanup_staging_dirs(out_dir)
+        _cleanup_staging_dirs(out_dir, run_id=run_id)
         tb = traceback.format_exc()
         logger.exception("Worker isolato Runtime/Native Exception (run_id=%s, pid=%d, stage=%s): %s", run_id, pid, last_stage["stage"], exc)
         err_payload = {
