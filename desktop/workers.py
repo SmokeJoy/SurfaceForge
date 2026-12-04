@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
+import datetime as dt
 import gc
 import hashlib
 import json
+import logging
+import os
 from pathlib import Path
+import queue
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
+import threading
 import time
+import traceback
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
@@ -22,10 +30,18 @@ from scipy.interpolate import RegularGridInterpolator
 from scipy.ndimage import distance_transform_edt
 import trimesh
 
+from desktop import STUDIO_VERSION, __version__
+from desktop.build_info import get_build_metadata
 from desktop.project_io import StudioProject
-from desktop.runtime_paths import resolve_output_dir, resolve_resource_path
-from engine.compute.gpu_backend import resolve_compute_backend
-from engine.compute.resource_monitor import MemoryBudgetExceededError, ResourceBudget, StageProfiler
+from desktop.runtime_paths import get_user_data_dir, is_frozen, resolve_output_dir, resolve_resource_path
+from engine.compute.gpu_backend import cleanup_thread_gl_resources, resolve_compute_backend
+from engine.compute.resource_monitor import (
+    MemoryBudgetExceededError,
+    ResourceBudget,
+    StageProfiler,
+    read_process_memory_mb,
+    read_system_memory_gb,
+)
 from engine.export.threemf import MaterialSpec, export_multimaterial_3mf, validate_3mf_archive
 from engine.geometry.conformal_layers import _build_cell_mask_solid, _cell_thickness_to_nodal, compute_surface_normals
 from engine.geometry.nondestructive_engine import (
@@ -40,7 +56,7 @@ from engine.geometry.nondestructive_engine import (
     trimesh_to_manifold,
     validate_ace_physical_slots,
 )
-from engine.geometry.raycast_accel import SharedMeshRaycaster
+from engine.geometry.raycast_accel import SharedMeshRaycaster, get_rtree_lock
 from engine.geometry.surface_selection import compute_mesh_identity, get_mesh_selection_index, validate_selection_for_mesh
 from engine.geometry.wavy_fixture import WavySurfaceSpec
 from engine.optics.beer_lambert import Filament
@@ -58,6 +74,9 @@ from engine.printability.plate_splitter import evaluate_plate_fit, find_optimal_
 from engine.printability.printer_profile import PrinterProfile, get_printer_profile
 from engine.slicer.anycubic_profiles import slice_with_versioned_profile, verify_gcode_model_slots
 from prototypes.phase5_print_optimization import analyze_gcode_breakdown
+
+
+LOGGER = logging.getLogger("surfaceforge.studio.workers")
 
 
 @dataclass(frozen=True)
@@ -109,7 +128,8 @@ def sample_arbitrary_mesh_to_grid(
         height = float(bmax[1] - bmin[1])
         depth_idx = 2
 
-    locs, rids, _ = loaded.ray.intersects_location(origins, dirs, multiple_hits=True)
+    with get_rtree_lock():
+        locs, rids, _ = loaded.ray.intersects_location(origins, dirs, multiple_hits=True)
     buckets: dict[int, list[float]] = defaultdict(list)
     for loc, rid in zip(locs, rids):
         buckets[int(rid)].append(float(loc[depth_idx]))
@@ -314,6 +334,646 @@ class MeshPrepWorker(QThread):
             self.failed.emit(str(exc))
 
 
+def write_crash_diagnostic(
+    *,
+    run_id: str,
+    worker_name: str,
+    last_stage: str,
+    exc: BaseException | str,
+    traceback_text: str,
+    project: StudioProject | None = None,
+    worker_pid: int | None = None,
+    isolate_process: bool = False,
+    native_state_tainted: bool = False,
+    extra: dict[str, object] | None = None,
+) -> Path:
+    """Persist a run-specific timestamped crash diagnostic JSON without overwriting GeometryGate diagnostics."""
+    diag_dir = get_user_data_dir() / "diagnostics"
+    diag_dir.mkdir(parents=True, exist_ok=True)
+    ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_p = diag_dir / f"crash_diagnostic_{ts}_{run_id}.json"
+    bmeta = get_build_metadata()
+    sel_fp: list[dict[str, object]] = []
+    if project is not None:
+        for r in list(getattr(project, "decor_regions", []) or []):
+            fids = list(getattr(r, "face_ids", []) or [])
+            if not fids:
+                continue
+            sel_fp.append({
+                "region_name": str(getattr(r, "name", "Regione")),
+                "face_ids_count": len(fids),
+                "face_ids_sha256": hashlib.sha256(json.dumps(fids).encode("utf-8")).hexdigest()[:16],
+            })
+    payload: dict[str, object] = {
+        "timestamp_local": dt.datetime.now().isoformat(),
+        "run_id": str(run_id),
+        "worker_name": str(worker_name),
+        "parent_pid": os.getpid(),
+        "worker_pid": worker_pid if worker_pid is not None else os.getpid(),
+        "isolate_process": bool(isolate_process),
+        "native_state_tainted": bool(native_state_tainted),
+        "build_sha": bmeta.get("build_sha", "unknown"),
+        "build_sha_full": bmeta.get("build_sha_full", "unknown"),
+        "core_version": str(__version__),
+        "studio_version": str(STUDIO_VERSION),
+        "is_frozen": is_frozen(),
+        "last_stage": str(last_stage),
+        "exception_type": type(exc).__name__ if isinstance(exc, BaseException) else "ProcessCrash",
+        "exception_message": str(exc),
+        "traceback": str(traceback_text),
+        "process_memory_mb": read_process_memory_mb(),
+        "system_memory_gb": read_system_memory_gb(),
+        "compute_backend_requested": str(getattr(project, "compute_backend", "gpu_auto")) if project else "unknown",
+        "resolution_mm_per_px": getattr(project, "resolution_mm_per_px", None) if project else None,
+        "selected_regions_fingerprint": sel_fp,
+    }
+    if extra:
+        payload.update(extra)
+    out_p.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    return out_p
+
+
+def execute_engine_pipeline(
+    project: StudioProject,
+    *,
+    preloaded_mesh: trimesh.Trimesh | None = None,
+    preloaded_raycaster: SharedMeshRaycaster | None = None,
+    conservative_extra_margin_mm: float = 0.0,
+    progress_cb=None,
+    cancel_cb=None,
+    failed_diagnostic_cb=None,
+    run_id: str | None = None,
+    worker_pid: int | None = None,
+    worker_isolated: bool = False,
+) -> dict[str, object] | None:
+    """Shared fail-closed CAD engine pipeline used by both in-process QThread and isolated child process."""
+    rid = str(run_id or uuid.uuid4().hex[:10])
+    wpid = int(worker_pid if worker_pid is not None else os.getpid())
+    bmeta = get_build_metadata()
+
+    def _emit_p(pct: int, msg: str) -> None:
+        if progress_cb is not None:
+            progress_cb(int(pct), str(msg))
+
+    def _is_can() -> bool:
+        return bool(cancel_cb is not None and cancel_cb())
+
+    t0 = time.perf_counter()
+    if _is_can():
+        return None
+    _emit_p(8, "Inizializzazione filamenti e preset qualità...")
+    raw_fils = project.filaments[:8]
+    filaments = [
+        Filament(f.name, tuple(int(c) for c in f.rgb), td_mm=float(f.td_mm))
+        for f in raw_fils
+    ]
+    if not filaments:
+        raise ValueError("Selezionare almeno 1 filamento.")
+
+    phys_slots = (
+        validate_ace_physical_slots([f.slot for f in raw_fils])
+        if getattr(project, "preserve_physical_ace_slots", True)
+        else list(range(1, len(filaments) + 1))
+    )
+
+    preset = get_quality_preset(project.quality_preset or "BALANCED")
+    model_p = resolve_resource_path(project.model_path)
+    img_p = resolve_resource_path(project.image_path) if project.image_path else Path("")
+
+    out_dir = resolve_output_dir(project.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_decor_regions = [
+        r for r in list(getattr(project, "decor_regions", []) or [])
+        if bool(getattr(r, "enabled", True)) and list(getattr(r, "face_ids", []) or [])
+    ]
+    workflow_mode = str(getattr(project, "selection_workflow_mode", "selected_surfaces") or "selected_surfaces")
+    if project.use_nondestructive_engine and workflow_mode == "selected_surfaces" and not raw_decor_regions:
+        raise GeometryGateError(
+            "Nessuna superficie selezionata sulla mesh 3D (modalita 'selected_surfaces' attiva). "
+            "Seleziona almeno una faccia/patch sulla mesh oppure aggiungi una regione prima di generare: "
+            "il fallback automatico +Z e disabilitato."
+        )
+
+    budget = ResourceBudget(
+        preview_ram_limit_gb=float(getattr(project, "ram_preview_budget_gb", 8.0)),
+        final_ram_limit_gb=float(getattr(project, "ram_final_budget_gb", 16.0)),
+        min_system_free_gb=float(getattr(project, "ram_min_free_gb", 6.0)),
+        vram_budget_gb=float(getattr(project, "vram_budget_gb", 6.0)),
+    )
+    profiler = StageProfiler()
+    requested_backend = str(getattr(project, "compute_backend", "gpu_auto") or "gpu_auto")
+    resolved_backend = resolve_compute_backend(requested_backend)
+
+    try:
+        if project.use_nondestructive_engine:
+            if not model_p.is_file() or model_p.suffix.lower() not in {".stl", ".obj", ".3mf"}:
+                raise FileNotFoundError(
+                    f"Modello CAD non trovato o formato non supportato per il motore non-distruttivo: {model_p}"
+                )
+            if not raw_decor_regions and not img_p.is_file():
+                raise FileNotFoundError(f"Immagine non trovata: {img_p}")
+
+            file_mb = model_p.stat().st_size / (1024.0 * 1024.0)
+            est_need_mb = 32.0 if (preloaded_mesh is not None and len(preloaded_mesh.faces) > 0) else max(32.0, file_mb * 3.5)
+            budget.preflight_check("pre_load", estimated_mb=est_need_mb, mode="final")
+            profiler.begin("load_prep", backend="cpu_manifold3d_cpp")
+            if preloaded_mesh is not None and len(preloaded_mesh.faces) > 0:
+                orig_mesh = preloaded_mesh
+                raycaster = preloaded_raycaster or SharedMeshRaycaster(
+                    orig_mesh, default_chunk_size=budget.recommended_ray_chunk_size()
+                )
+            else:
+                orig_mesh = trimesh.load(model_p, force="mesh")
+                raycaster = SharedMeshRaycaster(orig_mesh, default_chunk_size=budget.recommended_ray_chunk_size())
+            raycaster.default_chunk_size = budget.recommended_ray_chunk_size()
+            budget.preflight_check(
+                "pre_manifold",
+                estimated_mb=max(16.0, float(len(orig_mesh.faces)) * 0.0004),
+                mode="final",
+            )
+            orig_mf = trimesh_to_manifold(orig_mesh, allow_repair=True)
+            profiler.end("load_prep")
+            budget.check_memory("post_load", mode="final")
+
+            if _is_can():
+                return None
+
+            _emit_p(28, "Analisi spessori locali & zone protette (Motore Non-Distruttivo)...")
+            prot_boxes = [((float(b[0][0]), float(b[0][1]), float(b[0][2])), (float(b[1][0]), float(b[1][1]), float(b[1][2]))) for b in project.protected_boxes]
+            prot_mask = ProtectedGeometryMask(
+                protected_boxes_min_max=prot_boxes,
+                min_structural_wall_mm=float(project.min_structural_wall_mm),
+                protect_multi_hit_rear=True,
+                protect_low_thickness_fallback="direct_color",
+            )
+
+            _emit_p(52, "Esecuzione booleane esatte manifold3d + ottica Kubelka-Munk + post-clamp...")
+            prof_name = str(getattr(project, "smart_hybrid_profile", "SMART_QUALITY") or "SMART_QUALITY").upper()
+            if prof_name in SMART_HYBRID_CANDIDATES:
+                base_sh = SMART_HYBRID_CANDIDATES[prof_name]
+                sh_cfg = SmartHybridConfig(
+                    name=base_sh.name,
+                    bg_max_top_layers=base_sh.bg_max_top_layers,
+                    bg_swap_penalty_de=base_sh.bg_swap_penalty_de,
+                    layer_prune_de_budget=base_sh.layer_prune_de_budget,
+                    bg_max_active_slots=base_sh.bg_max_active_slots,
+                    roi_dither_de=preset.selective_dither_de,
+                    bg_direct_only=base_sh.bg_direct_only,
+                )
+            else:
+                swap_w = float(getattr(project, "smart_hybrid_swap_weight", 1.2))
+                sh_cfg = SmartHybridConfig(
+                    name="STUDIO_SMART_HYBRID",
+                    bg_max_top_layers=int(getattr(project, "smart_hybrid_bg_max_top_layers", 2)),
+                    bg_swap_penalty_de=swap_w,
+                    layer_prune_de_budget=max(0.5, swap_w),
+                    roi_dither_de=preset.selective_dither_de,
+                )
+
+            res_mm_px = getattr(project, "resolution_mm_per_px", None)
+            raw_max_cells = getattr(project, "max_grid_cells", None)
+            max_cells = int(raw_max_cells) if raw_max_cells is not None else None
+            ram_mb = int(getattr(project, "ram_budget_mb", 2048))
+
+            if raw_decor_regions:
+                expected_sha = str(getattr(project, "mesh_sha256", "") or "")
+                region_specs: list[DecorRegionSpec] = []
+                for r in raw_decor_regions:
+                    ok_sel, msg_sel, valid_fids = validate_selection_for_mesh(
+                        orig_mesh,
+                        list(r.face_ids),
+                        expected_sha256=expected_sha,
+                    )
+                    if not ok_sel:
+                        raise GeometryGateError(f"Selezione 3D regione '{r.name}' non valida: {msg_sel}")
+                    r_img_p = resolve_resource_path(r.image_path or project.image_path)
+                    if not r_img_p.is_file():
+                        raise FileNotFoundError(f"Immagine regione '{r.name}' non trovata: {r_img_p}")
+                    with Image.open(r_img_p) as im_f:
+                        pil_reg = im_f.convert("RGB")
+                    crop_uv = tuple(float(v) for v in (getattr(r, "image_crop_uv", [0.0, 0.0, 1.0, 1.0]) or [0.0, 0.0, 1.0, 1.0]))
+                    region_specs.append(
+                        DecorRegionSpec(
+                            name=str(r.name),
+                            face_ids=valid_fids,
+                            image=pil_reg,
+                            offset_xy=(float(r.image_offset_xy[0]), float(r.image_offset_xy[1])),
+                            scale=float(r.image_scale),
+                            rotation_deg=float(r.image_rotation_deg),
+                            fit_mode=str(getattr(r, "image_fit_mode", "contain") or "contain"),
+                            crop_uv=(crop_uv[0], crop_uv[1], crop_uv[2], crop_uv[3]),
+                            projection_mode=str(getattr(r, "projection_mode", "auto") or "auto"),
+                            min_normal_cos=0.25,
+                            roi_regions=list(getattr(project, "roi_regions", [])),
+                            roi_coord_space=str(getattr(project, "roi_coord_space", "image")),
+                            priority=int(getattr(r, "priority", 1)),
+                            enabled=True,
+                        )
+                    )
+                nd_res = apply_nondestructive_multi_region_painting(
+                    orig_mesh,
+                    region_specs,
+                    filaments,
+                    protected_mask=prot_mask,
+                    optical_model="kubelka_munk",
+                    matching_mode=project.optical_mode or preset.optical_mode,
+                    layer_height_mm=float(project.layer_height_mm),
+                    max_top_layers=preset.max_top_layers,
+                    selective_dither_de=preset.selective_dither_de,
+                    resolution_mm_per_px=float(res_mm_px) if res_mm_px is not None else None,
+                    max_grid_cells=max_cells,
+                    ram_budget_mb=ram_mb,
+                    overlap_policy=str(getattr(project, "region_overlap_policy", "reject") or "reject"),
+                    smart_hybrid_config=sh_cfg,
+                    orig_manifold=orig_mf,
+                    progress_cb=lambda pct, msg: _emit_p(min(76, 52 + int(0.24 * pct)), msg),
+                    cancel_cb=_is_can,
+                    raycaster=raycaster,
+                    compute_backend=requested_backend,
+                    memory_guard=budget,
+                    profiler=profiler,
+                    conservative_extra_margin_mm=float(conservative_extra_margin_mm),
+                )
+            else:
+                nx = 84
+                ny = 64
+                off_xy = (float(project.image_offset_xy[0]), float(project.image_offset_xy[1]))
+                img_sc = float(project.image_scale)
+                img_rot = float(project.image_rotation_deg)
+                transformed, roi_nodes_aligned, roi_summary_aligned = transform_artwork_and_roi_to_grid(
+                    img_p,
+                    nx,
+                    ny,
+                    offset_xy=off_xy,
+                    scale=img_sc,
+                    rotation_deg=img_rot,
+                    roi_regions=list(getattr(project, "roi_regions", [])),
+                    default_coord_space=str(getattr(project, "roi_coord_space", "image")),
+                )
+                pil_img = Image.fromarray(np.round(np.flipud(transformed) * 255.0).astype(np.uint8))
+                pmask = PaintableSurfaceMask(
+                    mode=project.decorable_axis or "+Z",
+                    min_normal_cos=0.25,
+                    resolution_mm_per_px=float(res_mm_px) if res_mm_px is not None else None,
+                    max_grid_cells=max_cells,
+                    ram_budget_mb=ram_mb,
+                )
+                profiler.begin("projection_booleans", backend=resolved_backend["backend"])
+                nd_res = apply_nondestructive_surface_painting(
+                    orig_mesh,
+                    pil_img,
+                    filaments,
+                    paint_mask=pmask,
+                    protected_mask=prot_mask,
+                    optical_model="kubelka_munk",
+                    matching_mode=project.optical_mode or preset.optical_mode,
+                    layer_height_mm=float(project.layer_height_mm),
+                    max_top_layers=preset.max_top_layers,
+                    selective_dither_de=preset.selective_dither_de,
+                    nx=nx,
+                    ny=ny,
+                    roi_mask_nodes=roi_nodes_aligned,
+                    roi_coord_space=str(getattr(project, "roi_coord_space", "image")),
+                    roi_summary_override=roi_summary_aligned,
+                    image_transform=(off_xy, img_sc, img_rot),
+                    smart_hybrid_config=sh_cfg,
+                    orig_manifold=orig_mf,
+                    compute_backend=requested_backend,
+                    raycaster=raycaster,
+                    conservative_extra_margin_mm=float(conservative_extra_margin_mm),
+                )
+                profiler.end("projection_booleans")
+
+            if _is_can():
+                return None
+
+            def _build_diag_payload(failures_list: list[str]) -> dict[str, object]:
+                awr_fail = dict((nd_res.thickness_audit or {}).get("adaptive_wall_repair") or {})
+                last_be = dict(get_last_optical_backend_info() or {})
+                sel_fp = [
+                    {
+                        "region_name": str(rs.name),
+                        "projection_mode": str(rs.projection_mode),
+                        "face_ids_count": len(rs.face_ids),
+                        "face_ids_sha256": hashlib.sha256(json.dumps(rs.face_ids).encode("utf-8")).hexdigest()[:16],
+                    }
+                    for rs in (region_specs if raw_decor_regions else [])
+                ]
+                return {
+                    "run_id": rid,
+                    "worker_pid": wpid,
+                    "build_sha": bmeta.get("build_sha", "unknown"),
+                    "failures": list(failures_list),
+                    "compute_backend_requested": requested_backend,
+                    "compute_backend_used": str(last_be.get("actual_backend") or resolved_backend.get("backend", "cpu")),
+                    "compute_backend_details": last_be,
+                    "selected_regions_fingerprint": sel_fp,
+                    "collision_audit": dict(nd_res.collision_audit or {}),
+                    "thickness_audit": dict(nd_res.thickness_audit or {}),
+                    "region_audit": list(nd_res.region_audit or []) if isinstance(nd_res.region_audit, list) else nd_res.region_audit,
+                    "stage_profile": profiler.summary(),
+                    "adaptive_wall_repair": awr_fail,
+                    "reduced_cells_world_xyz": list(awr_fail.get("reduced_cells_world_xyz") or []),
+                    "excluded_cells_world_xyz": list(awr_fail.get("excluded_cells_world_xyz") or []),
+                    "failed_cells_world_xyz": list(awr_fail.get("failed_cells_world_xyz") or []),
+                }
+
+            if not nd_res.gate_passed:
+                if failed_diagnostic_cb is not None:
+                    failed_diagnostic_cb(_build_diag_payload(list(nd_res.gate_failures)))
+                raise GeometryGateError(
+                    "Gate geometrico P0 FALLITO (export 3MF bloccato): " + "; ".join(nd_res.gate_failures)
+                )
+
+            export_mode = str(getattr(project, "export_mode", "integral") or "integral")
+            use_bed_export = export_mode == "split_for_printer"
+            profiler.begin("export_3mf", backend="cpu_streaming_xml")
+            try:
+                if use_bed_export:
+                    printer_prof = resolve_project_printer_profile(project)
+                    auto_split_flag = bool(project.auto_split_kobra3)
+                    _emit_p(78, f"Preparazione piatti ({printer_prof.name}), splitting & roundtrip 3MF...")
+                    split_info = split_nondestructive_assembly_to_bed(
+                        nd_res,
+                        filaments,
+                        out_dir,
+                        paint_axis=project.decorable_axis or "+Z",
+                        protected_boxes=prot_boxes,
+                        auto_split=auto_split_flag,
+                        physical_slots=phys_slots,
+                        brim_mm=5.0,
+                        prime_tower_mm=printer_prof.prime_tower_xy_mm,
+                        printer_profile=printer_prof,
+                    )
+                else:
+                    _emit_p(78, "Export 3MF integrale a scala CAD originale (senza vincoli piatto)...")
+                    split_info = export_nondestructive_integral_3mf(
+                        nd_res,
+                        filaments,
+                        out_dir,
+                        physical_slots=phys_slots,
+                    )
+            except GeometryGateError as exp_exc:
+                if failed_diagnostic_cb is not None:
+                    failed_diagnostic_cb(_build_diag_payload([str(exp_exc)]))
+                raise
+            profiler.end("export_3mf")
+            budget.check_memory("post_export", mode="final")
+            exported_3mfs = list(split_info["exported_paths"])
+
+            parts_preview: list[tuple[str, trimesh.Trimesh, MaterialSpec]] = []
+            final_meshes: dict[str, trimesh.Trimesh] = {}
+            filament_colors_rgb01: dict[str, tuple[float, float, float]] = {}
+            for mname, (mm, f_idx) in nd_res.meshes.items():
+                fil = filaments[f_idx]
+                final_meshes[mname] = mm
+                filament_colors_rgb01[mname] = (
+                    fil.rgb[0] / 255.0,
+                    fil.rgb[1] / 255.0,
+                    fil.rgb[2] / 255.0,
+                )
+                parts_preview.append((mname, mm, MaterialSpec(fil.name, fil.rgb, int(phys_slots[f_idx]))))
+
+            pts_3d, cols_3d, nrms_3d, layers = _sample_parts_for_viewport(parts_preview)
+            core_m = nd_res.meshes.get("StructuralCore_F0", next(iter(nd_res.meshes.values())))[0]
+            if len(core_m.vertices) > 0:
+                c_step = max(1, len(core_m.vertices) // 4000)
+                prot_pts = np.asarray(core_m.vertices, dtype=np.float64)[::c_step]
+                z_thresh = float(np.percentile(prot_pts[:, 2], 22))
+                prot_pts = prot_pts[prot_pts[:, 2] <= z_thresh]
+            else:
+                prot_pts = np.zeros((0, 3), dtype=np.float64)
+
+            if _is_can():
+                return None
+
+            raw_ra = getattr(nd_res, "region_audit", None)
+            if isinstance(raw_ra, list):
+                reg_list = [r for r in raw_ra if isinstance(r, dict)]
+                reg_audit = raw_ra
+            elif isinstance(raw_ra, dict):
+                reg_list = [r for r in (raw_ra.get("regions") or []) if isinstance(r, dict)]
+                reg_audit = raw_ra
+            else:
+                reg_list = []
+                reg_audit = []
+            grid_infos = [r.get("grid_info") for r in reg_list if isinstance(r.get("grid_info"), dict)]
+            req_res = grid_infos[0].get("requested_mm_per_px") if grid_infos else getattr(project, "resolution_mm_per_px", None)
+            eff_u = float(sum(float(g.get("effective_mm_per_px_u", 0.0)) for g in grid_infos) / len(grid_infos)) if grid_infos else None
+            eff_v = float(sum(float(g.get("effective_mm_per_px_v", 0.0)) for g in grid_infos) / len(grid_infos)) if grid_infos else None
+            clamped_any = any(bool(g.get("clamped_by_budget", False)) for g in grid_infos)
+            coverage_summary = {
+                "painted_coverage_pct": float(
+                    sum(float(r.get("painted_coverage_pct", 0.0)) for r in reg_list) / max(len(reg_list), 1)
+                ) if reg_list else 100.0,
+                "coverage_metric_scope": "sampled_valid_grid_cells_not_exhaustive_triangles",
+                "low_coverage_warning": any(bool(r.get("low_coverage_warning", False)) for r in reg_list),
+                "unpaintable_cells": int(sum(int(r.get("unpaintable_cells", 0)) for r in reg_list)),
+                "paint_cells_count": int(sum(int(r.get("paint_cells_count", r.get("paint_cells", 0))) for r in reg_list)),
+                "requested_mm_per_px": req_res,
+                "effective_mm_per_px_u": round(eff_u, 4) if eff_u is not None else None,
+                "effective_mm_per_px_v": round(eff_v, 4) if eff_v is not None else None,
+                "clamped_by_budget": clamped_any,
+                "low_memory_mode": budget.low_memory_mode,
+                "budget_warnings": list(budget.warnings),
+            }
+
+            del orig_mf
+            gc.collect()
+
+            _emit_p(100, "Completato (Motore Non-Distruttivo)!")
+            return {
+                "run_id": rid,
+                "worker_pid": wpid,
+                "worker_isolated": bool(worker_isolated),
+                "build_sha": bmeta.get("build_sha", "unknown"),
+                "cancellation_mode": "none",
+                "elapsed_s": round(time.perf_counter() - t0, 2),
+                "engine_used": "nondestructive_multi_region" if raw_decor_regions else "nondestructive_boolean",
+                "is_functional_printable": True,
+                "export_kind": str(split_info.get("export_kind", "plate_split" if use_bed_export else "integral_unsplit_design")),
+                "machine_fit_certified": bool(split_info.get("machine_fit_certified", False)),
+                "nd_result": nd_res,
+                "metrics": nd_res.metrics,
+                "post_clamp_optics": nd_res.post_clamp_optics,
+                "layer_cost_estimate": nd_res.layer_cost_estimate,
+                "roi_summary": nd_res.roi_summary,
+                "smart_hybrid_stats": nd_res.smart_hybrid_stats,
+                "collision_audit": nd_res.collision_audit,
+                "thickness_audit": nd_res.thickness_audit,
+                "adaptive_wall_repair": (nd_res.thickness_audit or {}).get("adaptive_wall_repair", {}),
+                "pre_repair_audit": nd_res.pre_repair_audit,
+                "region_audit": reg_audit,
+                "coverage_audit": coverage_summary,
+                "unselected_faces_intact": getattr(nd_res, "unselected_faces_intact", {}),
+                "split_summary": split_info,
+                "exported_3mf": exported_3mfs,
+                "target_srgb": nd_res.target_srgb,
+                "simulated_srgb": nd_res.simulated_srgb,
+                "final_meshes": final_meshes,
+                "filament_colors_rgb01": filament_colors_rgb01,
+                "pts_3d": pts_3d,
+                "cols_3d": cols_3d,
+                "nrms_3d": nrms_3d,
+                "material_layers": layers,
+                "protected_pts": prot_pts,
+                "compute_backend_used": str(get_last_optical_backend_info().get("actual_backend", resolved_backend["backend"])),
+                "compute_backend_details": get_last_optical_backend_info(),
+                "stage_profile": profiler.summary(),
+            }
+
+        if not img_p.is_file():
+            raise FileNotFoundError(f"Immagine non trovata: {img_p}")
+
+        if not getattr(project, "allow_destructive_preview_fallback", False):
+            raise GeometryGateError(
+                "Motore non-distruttivo disabilitato senza autorizzazione esplicita di anteprima non-funzionale."
+            )
+
+        _emit_p(22, "Anteprima ottica heightfield NON-FUNZIONALE (solo preview esplicita)...")
+        if model_p.is_file() and model_p.suffix.lower() in {".stl", ".obj", ".3mf"}:
+            spec, xp_g, yp_g, z_top_g, valid_nodes = sample_arbitrary_mesh_to_grid(
+                model_p, axis=project.decorable_axis, nx=120, ny=160
+            )
+            z_bot_g = spec._z_bot_grid
+        else:
+            spec = WavySurfaceSpec(width_mm=130.0, height_mm=180.0, base_thickness_mm=2.8, amp_x_mm=2.2, amp_y_mm=1.2, nx=120, ny=160)
+            xp_g, yp_g = spec.grid_xy()
+            z_top_g = spec.eval_z_top(xp_g, yp_g)
+            z_bot_g = spec.eval_z_bottom(xp_g, yp_g)
+            valid_nodes = np.ones((spec.ny, spec.nx), dtype=bool)
+
+        if _is_can():
+            return None
+
+        _emit_p(45, "Proiezione immagine e calcolo LUT ottica...")
+        target_nodal = apply_image_transform_to_grid(
+            img_p,
+            spec.nx,
+            spec.ny,
+            offset_xy=(float(project.image_offset_xy[0]), float(project.image_offset_xy[1])),
+            scale=float(project.image_scale),
+            rotation_deg=float(project.image_rotation_deg),
+        )
+        target_cell = 0.25 * (target_nodal[:-1, :-1] + target_nodal[:-1, 1:] + target_nodal[1:, :-1] + target_nodal[1:, 1:])
+        lh = float(project.layer_height_mm)
+        gamut = build_multifilament_gamut(filaments, model="kubelka_munk", layer_height_mm=lh, max_top_layers=preset.max_top_layers)
+        roi_nodes_prev, _ = rasterize_roi_regions(
+            list(getattr(project, "roi_regions", [])),
+            spec.ny,
+            spec.nx,
+            image_offset_xy=(float(project.image_offset_xy[0]), float(project.image_offset_xy[1])),
+            image_scale=float(project.image_scale),
+            image_rotation_deg=float(project.image_rotation_deg),
+            coord_space=str(getattr(project, "roi_coord_space", "image")),
+        )
+        if np.any(roi_nodes_prev):
+            roi_c = roi_nodes_prev[:-1, :-1] | roi_nodes_prev[1:, 1:]
+            state_cell, sim_cell, _ = match_image_adaptive_swap_budget(target_cell, gamut, roi_mask=roi_c)
+        else:
+            state_cell, sim_cell = match_image_to_gamut(target_cell, gamut)
+
+        sim_nodal = np.zeros_like(target_nodal)
+        sim_nodal[:-1, :-1] = sim_cell
+        sim_nodal[-1, :-1] = sim_cell[-1, :]
+        sim_nodal[:-1, -1] = sim_cell[:, -1]
+        sim_nodal[-1, -1] = sim_cell[-1, -1]
+
+        v_cells = valid_nodes[:-1, :-1] & valid_nodes[:-1, 1:] & valid_nodes[1:, :-1] & valid_nodes[1:, 1:]
+        xs_vec = xp_g[0, :-1]
+        ys_vec = yp_g[:-1, 0]
+        pts_xy = np.column_stack([xp_g[valid_nodes], yp_g[valid_nodes]])
+        fit_single = evaluate_plate_fit(pts_xy, brim_mm=5.0, prime_tower_mm=(35.0, 35.0))
+        if fit_single.fits or not project.auto_split_kobra3:
+            split_info = {"module_count": 1, "all_modules_fit_kobra3": fit_single.fits}
+            tile_ranges = [(1, (0, spec.nx - 1), (0, spec.ny - 1))]
+        else:
+            plans, split_info = find_optimal_split_lines(v_cells, xs_vec, ys_vec, brim_mm=5.0, prime_tower_mm=(35.0, 35.0))
+            tile_ranges = [(p.module_id, p.y_idx_range, p.z_idx_range) for p in plans]
+
+        normals = compute_surface_normals(xp_g, yp_g, z_top_g)
+        nz_nodal = np.clip(normals[..., 2], 0.40, 1.0)
+        nz_cell = 0.25 * (nz_nodal[:-1, :-1] + nz_nodal[:-1, 1:] + nz_nodal[1:, :-1] + nz_nodal[1:, 1:])
+        b_cell = gamut.base_idx[state_cell]
+        t_cell = gamut.top_idx[state_cell]
+        mm_cell = gamut.top_mm[state_cell]
+
+        prev_run_id = uuid.uuid4().hex[:10]
+        prev_stage = out_dir / f".staging_preview_{prev_run_id}"
+        prev_pub = out_dir / f"preview_{prev_run_id}"
+        prev_stage.mkdir(parents=True, exist_ok=True)
+        staged_prev_names: list[str] = []
+        last_parts = []
+        try:
+            for mid, (i0, i1), (j0, j1) in tile_ranges:
+                ni1, nj1 = min(i1 + 1, spec.nx), min(j1 + 1, spec.ny)
+                xg_s, yg_s, zt_s, zb_s = xp_g[j0:nj1, i0:ni1], yp_g[j0:nj1, i0:ni1], z_top_g[j0:nj1, i0:ni1], z_bot_g[j0:nj1, i0:ni1]
+                vc_s = v_cells[j0 : nj1 - 1, i0 : ni1 - 1]
+                if not np.any(vc_s):
+                    continue
+                sc_t, sc_b, sc_mm, nz_s = t_cell[j0 : nj1 - 1, i0 : ni1 - 1], b_cell[j0 : nj1 - 1, i0 : ni1 - 1], mm_cell[j0 : nj1 - 1, i0 : ni1 - 1], nz_cell[j0 : nj1 - 1, i0 : ni1 - 1]
+                max_shell_tz = max(float(min(4 * lh / 0.40, float(np.min(zt_s - zb_s)) - 1.0)), lh + 0.16)
+                z_base_top = zt_s - max_shell_tz
+                parts = [("Core_Structural", _build_cell_mask_solid(xg_s, yg_s, z_base_top, zb_s, vc_s), MaterialSpec(filaments[0].name, filaments[0].rgb, int(phys_slots[0])))]
+                surf_fil = np.where(sc_t >= 0, sc_t, sc_b)
+                tz_surf = np.where(sc_t >= 0, np.clip(sc_mm / nz_s, lh, max_shell_tz - 0.16), max_shell_tz)
+                for f_idx, fil in enumerate(filaments):
+                    sm = vc_s & (surf_fil == f_idx)
+                    if np.any(sm):
+                        tz_n = np.minimum(_cell_thickness_to_nodal(tz_surf, sm, lh), max_shell_tz)
+                        m_s = _build_cell_mask_solid(xg_s, yg_s, zt_s, zt_s - tz_n, sm)
+                        if len(m_s.vertices) > 0:
+                            parts.append((f"Surface_F{f_idx}", m_s, MaterialSpec(fil.name, fil.rgb, int(phys_slots[f_idx]))))
+                fname = f"studio_preview_mod_{mid}.3mf"
+                out_3mf = prev_stage / fname
+                span_x = float(xg_s.max() - xg_s.min())
+                export_multimaterial_3mf(parts, out_3mf, bed_center_xy=(min(127.5, 10.0 + 0.5 * span_x), 127.5))
+                validate_3mf_archive(out_3mf)
+                staged_prev_names.append(fname)
+                last_parts = parts
+
+            if _is_can():
+                shutil.rmtree(prev_stage, ignore_errors=True)
+                return None
+            shutil.move(str(prev_stage), str(prev_pub))
+        except Exception:
+            shutil.rmtree(prev_stage, ignore_errors=True)
+            raise
+
+        exported_paths = [str(prev_pub / fn) for fn in staged_prev_names]
+        metrics = evaluate_image_metrics(target_nodal, sim_nodal, blur_sigma_px=1.5)
+        pts_3d = np.stack([xp_g[valid_nodes], yp_g[valid_nodes], z_top_g[valid_nodes]], axis=-1)
+        cols_3d = sim_nodal[valid_nodes]
+        nrms_3d = normals[valid_nodes]
+        _, _, _, layers = _sample_parts_for_viewport(last_parts) if last_parts else (None, None, None, {})
+        _emit_p(100, "Anteprima ottica non-funzionale completata.")
+        return {
+            "run_id": rid,
+            "worker_pid": wpid,
+            "worker_isolated": bool(worker_isolated),
+            "build_sha": bmeta.get("build_sha", "unknown"),
+            "cancellation_mode": "none",
+            "elapsed_s": round(time.perf_counter() - t0, 2),
+            "engine_used": "conformal_grid_non_functional_preview",
+            "is_functional_printable": False,
+            "metrics": {k: round(v, 4) for k, v in metrics.items()},
+            "collision_audit": {"note": "Non-functional heightfield preview only; rear geometry NOT preserved"},
+            "thickness_audit": {},
+            "split_summary": split_info,
+            "exported_3mf": exported_paths,
+            "target_srgb": target_nodal,
+            "simulated_srgb": sim_nodal,
+            "pts_3d": pts_3d,
+            "cols_3d": cols_3d,
+            "nrms_3d": nrms_3d,
+            "material_layers": layers,
+            "protected_pts": None,
+        }
+    finally:
+        cleanup_thread_gl_resources()
+
+
 class EngineRunWorker(QThread):
     """Run SurfaceForge Non-Destructive or Conformal engine, splitting, and multi-part 3MF export off GUI thread."""
 
@@ -330,567 +990,351 @@ class EngineRunWorker(QThread):
         preloaded_mesh: trimesh.Trimesh | None = None,
         preloaded_raycaster: SharedMeshRaycaster | None = None,
         conservative_extra_margin_mm: float = 0.0,
+        isolate_process: bool = False,
+        force_terminate_grace_s: float = 1.2,
+        inject_fault_mode: str = "",
     ) -> None:
         super().__init__()
         self.project = project
         self._preloaded_mesh = preloaded_mesh
         self._preloaded_raycaster = preloaded_raycaster
         self._conservative_extra_margin_mm = float(conservative_extra_margin_mm)
+        self.isolate_process = bool(isolate_process)
+        self.force_terminate_grace_s = max(0.1, float(force_terminate_grace_s))
+        self.inject_fault_mode = str(inject_fault_mode or "").strip()
         self._cancelled = False
+        self._cancel_flag_path: Path | None = None
+        self.run_id: str = uuid.uuid4().hex[:10]
+        self.last_crash_diagnostic_path: Path | None = None
+        self.last_cancellation_mode: str = "none"
+        self.native_state_tainted: bool = False
 
     def cancel(self) -> None:
         self._cancelled = True
+        if self._cancel_flag_path is not None:
+            try:
+                self._cancel_flag_path.parent.mkdir(parents=True, exist_ok=True)
+                self._cancel_flag_path.write_text("cancel\n", encoding="utf-8")
+            except Exception:
+                pass
+
+    def _run_isolated_subprocess(self) -> None:
+        from desktop.isolated_engine_worker import (
+            EXIT_CANCELLED,
+            EXIT_GEOMETRY_GATE,
+            _cleanup_staging_dirs,
+            load_3mf_parts_for_studio,
+        )
+
+        out_dir = resolve_output_dir(self.project.output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        work_dir = Path(tempfile.mkdtemp(prefix=f"sf_iso_{self.run_id}_"))
+        req_json = work_dir / "job_request.json"
+        res_json = work_dir / "job_result.json"
+        diag_json = work_dir / "job_diagnostic.json"
+        preview_npz = work_dir / "job_preview.npz"
+        cancel_flag = work_dir / "cancel.flag"
+        fh_log = get_user_data_dir() / "diagnostics" / f"faulthandler_worker_{self.run_id}.log"
+        self._cancel_flag_path = cancel_flag
+
+        last_stage = "spawning_isolated_worker"
+        tail_lines: deque[str] = deque(maxlen=80)
+        proc: subprocess.Popen[str] | None = None
+
+        try:
+            req_payload = {
+                "run_id": self.run_id,
+                "project_dict": self.project.to_dict(),
+                "output_dir": str(out_dir),
+                "conservative_extra_margin_mm": float(self._conservative_extra_margin_mm),
+                "result_json_path": str(res_json),
+                "diagnostic_json_path": str(diag_json),
+                "preview_npz_path": str(preview_npz),
+                "cancel_flag_path": str(cancel_flag),
+                "faulthandler_log_path": str(fh_log),
+                "inject_fault_mode": self.inject_fault_mode,
+            }
+            req_json.write_text(json.dumps(req_payload, indent=2), encoding="utf-8")
+
+            if is_frozen():
+                cmd = [sys.executable, "--engine-worker-job", str(req_json)]
+            else:
+                cmd = [sys.executable, "-m", "desktop.app", "--engine-worker-job", str(req_json)]
+
+            env = os.environ.copy()
+            env["SURFACEFORGE_USER_DATA_DIR"] = str(get_user_data_dir())
+            env["SURFACEFORGE_NO_DIALOGS"] = "1"
+            env["PYTHONFAULTHANDLER"] = "1"
+
+            popen_kw: dict[str, object] = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "bufsize": 1,
+                "env": env,
+            }
+            if sys.platform == "win32":
+                popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+            self.progress.emit(5, f"Avvio worker nativo isolato (run {self.run_id})...")
+            proc = subprocess.Popen(cmd, **popen_kw)  # type: ignore[arg-type]
+            worker_pid = int(proc.pid)
+
+            q_lines: queue.Queue[str | None] = queue.Queue()
+
+            def _reader() -> None:
+                assert proc is not None and proc.stdout is not None
+                try:
+                    for raw_ln in proc.stdout:
+                        q_lines.put(raw_ln)
+                except Exception:
+                    pass
+                finally:
+                    q_lines.put(None)
+
+            t_read = threading.Thread(target=_reader, daemon=True)
+            t_read.start()
+
+            saw_eof = False
+            cancel_sent_t: float | None = None
+            forced_kill = False
+
+            while True:
+                while True:
+                    try:
+                        ln = q_lines.get_nowait()
+                    except queue.Empty:
+                        break
+                    if ln is None:
+                        saw_eof = True
+                        break
+                    s = ln.strip()
+                    if not s:
+                        continue
+                    if s.startswith("__SF_EVT__:"):
+                        try:
+                            ev = json.loads(s[len("__SF_EVT__:") :])
+                            if isinstance(ev, dict):
+                                pct = int(ev.get("pct", 0))
+                                msg = str(ev.get("msg", ""))
+                                last_stage = str(ev.get("stage", msg or last_stage))
+                                self.progress.emit(pct, msg)
+                        except Exception:
+                            pass
+                    else:
+                        tail_lines.append(s)
+
+                if self._cancelled:
+                    if not cancel_flag.is_file():
+                        try:
+                            cancel_flag.write_text("cancel\n", encoding="utf-8")
+                        except Exception:
+                            pass
+                    if cancel_sent_t is None:
+                        cancel_sent_t = time.perf_counter()
+                    if proc.poll() is None and (time.perf_counter() - cancel_sent_t) >= self.force_terminate_grace_s:
+                        forced_kill = True
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        try:
+                            proc.wait(timeout=0.8)
+                        except Exception:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=1.5)
+                            except Exception:
+                                pass
+
+                if proc.poll() is not None and (saw_eof or self._cancelled):
+                    break
+                time.sleep(0.03)
+
+            t_read.join(timeout=1.0)
+            rc = int(proc.returncode if proc.returncode is not None else -1)
+
+            if self._cancelled or rc == EXIT_CANCELLED:
+                _cleanup_staging_dirs(out_dir)
+                self.last_cancellation_mode = "isolated_process_terminated" if forced_kill else "cooperative"
+                LOGGER.info(
+                    "Worker isolato annullato (run_id=%s, pid=%d, rc=%d, mode=%s)",
+                    self.run_id,
+                    worker_pid,
+                    rc,
+                    self.last_cancellation_mode,
+                )
+                self.cancelled.emit()
+                return
+
+            if rc == 0 and res_json.is_file():
+                res = json.loads(res_json.read_text(encoding="utf-8"))
+                if res.get("status") == "ok":
+                    npz_p = Path(str(res.pop("preview_npz_path", "")))
+                    if npz_p.is_file():
+                        with np.load(npz_p) as npz_d:
+                            res["target_srgb"] = np.array(npz_d["target_srgb"])
+                            res["simulated_srgb"] = np.array(npz_d["simulated_srgb"])
+                            res["pts_3d"] = np.array(npz_d["pts_3d"])
+                            res["cols_3d"] = np.array(npz_d["cols_3d"])
+                            res["nrms_3d"] = np.array(npz_d["nrms_3d"])
+                            prot_a = np.array(npz_d["protected_pts"])
+                            res["protected_pts"] = prot_a if len(prot_a) > 0 else None
+
+                    exp_list = list(res.get("exported_3mf") or [])
+                    if res.get("is_functional_printable") and exp_list and Path(exp_list[0]).is_file():
+                        raw_fils = self.project.filaments[:8]
+                        fils = [Filament(f.name, tuple(int(c) for c in f.rgb), td_mm=float(f.td_mm)) for f in raw_fils]
+                        pslots = (
+                            validate_ace_physical_slots([f.slot for f in raw_fils])
+                            if getattr(self.project, "preserve_physical_ace_slots", True)
+                            else list(range(1, len(fils) + 1))
+                        )
+                        fm, fc, _ = load_3mf_parts_for_studio(exp_list[0], fils, physical_slots=pslots)
+                        res["final_meshes"] = fm
+                        res["filament_colors_rgb01"] = fc
+                    res["nd_result"] = None
+                    res["cancellation_mode"] = "none"
+                    self.finished_ok.emit(res)
+                    return
+
+            _cleanup_staging_dirs(out_dir)
+            diag_data: dict[str, object] = {}
+            if diag_json.is_file():
+                try:
+                    diag_data = json.loads(diag_json.read_text(encoding="utf-8"))
+                except Exception:
+                    diag_data = {}
+
+            res_data: dict[str, object] = {}
+            if res_json.is_file():
+                try:
+                    res_data = json.loads(res_json.read_text(encoding="utf-8"))
+                except Exception:
+                    res_data = {}
+
+            if rc == EXIT_GEOMETRY_GATE or res_data.get("status") == "geometry_gate_failed":
+                if diag_data:
+                    self.failed_diagnostic.emit(diag_data)
+                msg = str(res_data.get("error") or (diag_data.get("failures") or ["Gate geometrico P0 fallito."])[0])
+                self.failed.emit(msg)
+                return
+
+            fh_tail = ""
+            if fh_log.is_file():
+                try:
+                    fh_tail = fh_log.read_text(encoding="utf-8", errors="replace")[-4000:]
+                except Exception:
+                    fh_tail = ""
+
+            err_msg = str(diag_data.get("exception_message") or res_data.get("error") or "")
+            if not err_msg:
+                err_msg = f"Processo nativo isolato terminato in modo anomalo (exit code {rc} / 0x{rc & 0xFFFFFFFF:08X}) alla fase '{last_stage}'."
+            tb_text = str(diag_data.get("traceback") or fh_tail or "\n".join(tail_lines))
+            crash_p = write_crash_diagnostic(
+                run_id=self.run_id,
+                worker_name="EngineRunWorker[isolated]",
+                last_stage=str(diag_data.get("last_stage") or last_stage),
+                exc=err_msg,
+                traceback_text=tb_text,
+                project=self.project,
+                worker_pid=worker_pid,
+                isolate_process=True,
+                native_state_tainted=False,
+                extra={
+                    "child_exit_code": rc,
+                    "child_exit_hex": f"0x{rc & 0xFFFFFFFF:08X}",
+                    "faulthandler_tail": fh_tail,
+                    "stdout_tail": list(tail_lines),
+                },
+            )
+            self.last_crash_diagnostic_path = crash_p
+            LOGGER.error(
+                "Errore processo isolato (run_id=%s, pid=%d, rc=%d, stage=%s, diag=%s): %s",
+                self.run_id,
+                worker_pid,
+                rc,
+                last_stage,
+                crash_p,
+                err_msg,
+            )
+            self.failed.emit(f"{err_msg} [diag: {crash_p.name}]")
+        except Exception as exc:
+            tb = traceback.format_exc()
+            crash_p = write_crash_diagnostic(
+                run_id=self.run_id,
+                worker_name="EngineRunWorker[isolated_supervisor]",
+                last_stage=last_stage,
+                exc=exc,
+                traceback_text=tb,
+                project=self.project,
+                isolate_process=True,
+                native_state_tainted=False,
+            )
+            self.last_crash_diagnostic_path = crash_p
+            LOGGER.exception("Errore supervisore worker isolato (run_id=%s, stage=%s, diag=%s)", self.run_id, last_stage, crash_p)
+            self.failed.emit(f"{exc} [diag: {crash_p.name}]")
+        finally:
+            self._cancel_flag_path = None
+            shutil.rmtree(work_dir, ignore_errors=True)
 
     def run(self) -> None:
+        if self.isolate_process:
+            self._run_isolated_subprocess()
+            return
+
+        last_stage = {"stage": "inproc_startup"}
         try:
-            t0 = time.perf_counter()
-            if self._cancelled:
+            if self.inject_fault_mode == "memory_abort":
+                raise MemoryBudgetExceededError("Simulated memory abort (UAT-R10 fault injection)")
+            if self.inject_fault_mode == "access_violation":
+                raise OSError("exception: access violation reading 0xFFFFFFFFFFFFFFFF")
+
+            def _on_prog(pct: int, msg: str) -> None:
+                last_stage["stage"] = str(msg)
+                self.progress.emit(int(pct), str(msg))
+
+            res = execute_engine_pipeline(
+                self.project,
+                preloaded_mesh=self._preloaded_mesh,
+                preloaded_raycaster=self._preloaded_raycaster,
+                conservative_extra_margin_mm=self._conservative_extra_margin_mm,
+                progress_cb=_on_prog,
+                cancel_cb=lambda: bool(self._cancelled),
+                failed_diagnostic_cb=self.failed_diagnostic.emit,
+                run_id=self.run_id,
+                worker_pid=os.getpid(),
+                worker_isolated=False,
+            )
+            if res is None:
+                self.last_cancellation_mode = "cooperative"
                 self.cancelled.emit()
                 return
-            self.progress.emit(8, "Inizializzazione filamenti e preset qualità...")
-            raw_fils = self.project.filaments[:8]
-            filaments = [
-                Filament(f.name, tuple(int(c) for c in f.rgb), td_mm=float(f.td_mm))
-                for f in raw_fils
-            ]
-            if not filaments:
-                raise ValueError("Selezionare almeno 1 filamento.")
-
-            phys_slots = (
-                validate_ace_physical_slots([f.slot for f in raw_fils])
-                if getattr(self.project, "preserve_physical_ace_slots", True)
-                else list(range(1, len(filaments) + 1))
-            )
-
-            preset = get_quality_preset(self.project.quality_preset or "BALANCED")
-            model_p = resolve_resource_path(self.project.model_path)
-            img_p = resolve_resource_path(self.project.image_path) if self.project.image_path else Path("")
-
-            out_dir = resolve_output_dir(self.project.output_dir)
-            out_dir.mkdir(parents=True, exist_ok=True)
-
-            raw_decor_regions = [
-                r for r in list(getattr(self.project, "decor_regions", []) or [])
-                if bool(getattr(r, "enabled", True)) and list(getattr(r, "face_ids", []) or [])
-            ]
-            workflow_mode = str(getattr(self.project, "selection_workflow_mode", "selected_surfaces") or "selected_surfaces")
-            if self.project.use_nondestructive_engine and workflow_mode == "selected_surfaces" and not raw_decor_regions:
-                raise GeometryGateError(
-                    "Nessuna superficie selezionata sulla mesh 3D (modalita 'selected_surfaces' attiva). "
-                    "Seleziona almeno una faccia/patch sulla mesh oppure aggiungi una regione prima di generare: "
-                    "il fallback automatico +Z e disabilitato."
-                )
-
-            budget = ResourceBudget(
-                preview_ram_limit_gb=float(getattr(self.project, "ram_preview_budget_gb", 8.0)),
-                final_ram_limit_gb=float(getattr(self.project, "ram_final_budget_gb", 16.0)),
-                min_system_free_gb=float(getattr(self.project, "ram_min_free_gb", 6.0)),
-                vram_budget_gb=float(getattr(self.project, "vram_budget_gb", 6.0)),
-            )
-            profiler = StageProfiler()
-            requested_backend = str(getattr(self.project, "compute_backend", "gpu_auto") or "gpu_auto")
-            resolved_backend = resolve_compute_backend(requested_backend)
-
-            # Fail-closed Non-Destructive Engine path (default & required for functional parts)
-            if self.project.use_nondestructive_engine:
-                if not model_p.is_file() or model_p.suffix.lower() not in {".stl", ".obj", ".3mf"}:
-                    raise FileNotFoundError(
-                        f"Modello CAD non trovato o formato non supportato per il motore non-distruttivo: {model_p}"
-                    )
-                if not raw_decor_regions and not img_p.is_file():
-                    raise FileNotFoundError(f"Immagine non trovata: {img_p}")
-
-                file_mb = model_p.stat().st_size / (1024.0 * 1024.0)
-                est_need_mb = 32.0 if (self._preloaded_mesh is not None and len(self._preloaded_mesh.faces) > 0) else max(32.0, file_mb * 3.5)
-                budget.preflight_check("pre_load", estimated_mb=est_need_mb, mode="final")
-                profiler.begin("load_prep", backend="cpu_manifold3d_cpp")
-                if self._preloaded_mesh is not None and len(self._preloaded_mesh.faces) > 0:
-                    orig_mesh = self._preloaded_mesh
-                    raycaster = self._preloaded_raycaster or SharedMeshRaycaster(
-                        orig_mesh, default_chunk_size=budget.recommended_ray_chunk_size()
-                    )
-                else:
-                    orig_mesh = trimesh.load(model_p, force="mesh")
-                    raycaster = SharedMeshRaycaster(orig_mesh, default_chunk_size=budget.recommended_ray_chunk_size())
-                raycaster.default_chunk_size = budget.recommended_ray_chunk_size()
-                budget.preflight_check(
-                    "pre_manifold",
-                    estimated_mb=max(16.0, float(len(orig_mesh.faces)) * 0.0004),
-                    mode="final",
-                )
-                orig_mf = trimesh_to_manifold(orig_mesh, allow_repair=True)
-                profiler.end("load_prep")
-                budget.check_memory("post_load", mode="final")
-
-                if self._cancelled:
-                    self.cancelled.emit()
-                    return
-
-                self.progress.emit(28, "Analisi spessori locali & zone protette (Motore Non-Distruttivo)...")
-                prot_boxes = [((float(b[0][0]), float(b[0][1]), float(b[0][2])), (float(b[1][0]), float(b[1][1]), float(b[1][2]))) for b in self.project.protected_boxes]
-                prot_mask = ProtectedGeometryMask(
-                    protected_boxes_min_max=prot_boxes,
-                    min_structural_wall_mm=float(self.project.min_structural_wall_mm),
-                    protect_multi_hit_rear=True,
-                    protect_low_thickness_fallback="direct_color",
-                )
-
-                self.progress.emit(52, "Esecuzione booleane esatte manifold3d + ottica Kubelka-Munk + post-clamp...")
-                prof_name = str(getattr(self.project, "smart_hybrid_profile", "SMART_QUALITY") or "SMART_QUALITY").upper()
-                if prof_name in SMART_HYBRID_CANDIDATES:
-                    base_sh = SMART_HYBRID_CANDIDATES[prof_name]
-                    sh_cfg = SmartHybridConfig(
-                        name=base_sh.name,
-                        bg_max_top_layers=base_sh.bg_max_top_layers,
-                        bg_swap_penalty_de=base_sh.bg_swap_penalty_de,
-                        layer_prune_de_budget=base_sh.layer_prune_de_budget,
-                        bg_max_active_slots=base_sh.bg_max_active_slots,
-                        roi_dither_de=preset.selective_dither_de,
-                        bg_direct_only=base_sh.bg_direct_only,
-                    )
-                else:
-                    swap_w = float(getattr(self.project, "smart_hybrid_swap_weight", 1.2))
-                    sh_cfg = SmartHybridConfig(
-                        name="STUDIO_SMART_HYBRID",
-                        bg_max_top_layers=int(getattr(self.project, "smart_hybrid_bg_max_top_layers", 2)),
-                        bg_swap_penalty_de=swap_w,
-                        layer_prune_de_budget=max(0.5, swap_w),
-                        roi_dither_de=preset.selective_dither_de,
-                    )
-
-                res_mm_px = getattr(self.project, "resolution_mm_per_px", None)
-                raw_max_cells = getattr(self.project, "max_grid_cells", None)
-                max_cells = int(raw_max_cells) if raw_max_cells is not None else None
-                ram_mb = int(getattr(self.project, "ram_budget_mb", 2048))
-
-                if raw_decor_regions:
-                    expected_sha = str(getattr(self.project, "mesh_sha256", "") or "")
-                    region_specs: list[DecorRegionSpec] = []
-                    for r in raw_decor_regions:
-                        ok_sel, msg_sel, valid_fids = validate_selection_for_mesh(
-                            orig_mesh,
-                            list(r.face_ids),
-                            expected_sha256=expected_sha,
-                        )
-                        if not ok_sel:
-                            raise GeometryGateError(f"Selezione 3D regione '{r.name}' non valida: {msg_sel}")
-                        r_img_p = resolve_resource_path(r.image_path or self.project.image_path)
-                        if not r_img_p.is_file():
-                            raise FileNotFoundError(f"Immagine regione '{r.name}' non trovata: {r_img_p}")
-                        with Image.open(r_img_p) as im_f:
-                            pil_reg = im_f.convert("RGB")
-                        crop_uv = tuple(float(v) for v in (getattr(r, "image_crop_uv", [0.0, 0.0, 1.0, 1.0]) or [0.0, 0.0, 1.0, 1.0]))
-                        region_specs.append(
-                            DecorRegionSpec(
-                                name=str(r.name),
-                                face_ids=valid_fids,
-                                image=pil_reg,
-                                offset_xy=(float(r.image_offset_xy[0]), float(r.image_offset_xy[1])),
-                                scale=float(r.image_scale),
-                                rotation_deg=float(r.image_rotation_deg),
-                                fit_mode=str(getattr(r, "image_fit_mode", "contain") or "contain"),
-                                crop_uv=(crop_uv[0], crop_uv[1], crop_uv[2], crop_uv[3]),
-                                projection_mode=str(getattr(r, "projection_mode", "auto") or "auto"),
-                                min_normal_cos=0.25,
-                                roi_regions=list(getattr(self.project, "roi_regions", [])),
-                                roi_coord_space=str(getattr(self.project, "roi_coord_space", "image")),
-                                priority=int(getattr(r, "priority", 1)),
-                                enabled=True,
-                            )
-                        )
-                    nd_res = apply_nondestructive_multi_region_painting(
-                        orig_mesh,
-                        region_specs,
-                        filaments,
-                        protected_mask=prot_mask,
-                        optical_model="kubelka_munk",
-                        matching_mode=self.project.optical_mode or preset.optical_mode,
-                        layer_height_mm=float(self.project.layer_height_mm),
-                        max_top_layers=preset.max_top_layers,
-                        selective_dither_de=preset.selective_dither_de,
-                        resolution_mm_per_px=float(res_mm_px) if res_mm_px is not None else None,
-                        max_grid_cells=max_cells,
-                        ram_budget_mb=ram_mb,
-                        overlap_policy=str(getattr(self.project, "region_overlap_policy", "reject") or "reject"),
-                        smart_hybrid_config=sh_cfg,
-                        orig_manifold=orig_mf,
-                        progress_cb=lambda pct, msg: self.progress.emit(min(76, 52 + int(0.24 * pct)), msg),
-                        cancel_cb=lambda: bool(self._cancelled),
-                        raycaster=raycaster,
-                        compute_backend=requested_backend,
-                        memory_guard=budget,
-                        profiler=profiler,
-                        conservative_extra_margin_mm=self._conservative_extra_margin_mm,
-                    )
-                else:
-                    nx = 84
-                    ny = 64
-                    off_xy = (float(self.project.image_offset_xy[0]), float(self.project.image_offset_xy[1]))
-                    img_sc = float(self.project.image_scale)
-                    img_rot = float(self.project.image_rotation_deg)
-                    transformed, roi_nodes_aligned, roi_summary_aligned = transform_artwork_and_roi_to_grid(
-                        img_p,
-                        nx,
-                        ny,
-                        offset_xy=off_xy,
-                        scale=img_sc,
-                        rotation_deg=img_rot,
-                        roi_regions=list(getattr(self.project, "roi_regions", [])),
-                        default_coord_space=str(getattr(self.project, "roi_coord_space", "image")),
-                    )
-                    pil_img = Image.fromarray(np.round(np.flipud(transformed) * 255.0).astype(np.uint8))
-                    pmask = PaintableSurfaceMask(
-                        mode=self.project.decorable_axis or "+Z",
-                        min_normal_cos=0.25,
-                        resolution_mm_per_px=float(res_mm_px) if res_mm_px is not None else None,
-                        max_grid_cells=max_cells,
-                        ram_budget_mb=ram_mb,
-                    )
-                    profiler.begin("projection_booleans", backend=resolved_backend["backend"])
-                    nd_res = apply_nondestructive_surface_painting(
-                        orig_mesh,
-                        pil_img,
-                        filaments,
-                        paint_mask=pmask,
-                        protected_mask=prot_mask,
-                        optical_model="kubelka_munk",
-                        matching_mode=self.project.optical_mode or preset.optical_mode,
-                        layer_height_mm=float(self.project.layer_height_mm),
-                        max_top_layers=preset.max_top_layers,
-                        selective_dither_de=preset.selective_dither_de,
-                        nx=nx,
-                        ny=ny,
-                        roi_mask_nodes=roi_nodes_aligned,
-                        roi_coord_space=str(getattr(self.project, "roi_coord_space", "image")),
-                        roi_summary_override=roi_summary_aligned,
-                        image_transform=(off_xy, img_sc, img_rot),
-                        smart_hybrid_config=sh_cfg,
-                        orig_manifold=orig_mf,
-                        compute_backend=requested_backend,
-                        raycaster=raycaster,
-                        conservative_extra_margin_mm=self._conservative_extra_margin_mm,
-                    )
-                    profiler.end("projection_booleans")
-
-                if self._cancelled:
-                    self.cancelled.emit()
-                    return
-
-                def _build_diag_payload(failures_list: list[str]) -> dict[str, object]:
-                    awr_fail = dict((nd_res.thickness_audit or {}).get("adaptive_wall_repair") or {})
-                    last_be = dict(get_last_optical_backend_info() or {})
-                    sel_fp = [
-                        {
-                            "region_name": str(rs.name),
-                            "projection_mode": str(rs.projection_mode),
-                            "face_ids_count": len(rs.face_ids),
-                            "face_ids_sha256": hashlib.sha256(json.dumps(rs.face_ids).encode("utf-8")).hexdigest()[:16],
-                        }
-                        for rs in (region_specs if raw_decor_regions else [])
-                    ]
-                    return {
-                        "failures": list(failures_list),
-                        "compute_backend_requested": requested_backend,
-                        "compute_backend_used": str(last_be.get("actual_backend") or resolved_backend.get("backend", "cpu")),
-                        "compute_backend_details": last_be,
-                        "selected_regions_fingerprint": sel_fp,
-                        "collision_audit": dict(nd_res.collision_audit or {}),
-                        "thickness_audit": dict(nd_res.thickness_audit or {}),
-                        "region_audit": list(nd_res.region_audit or []) if isinstance(nd_res.region_audit, list) else nd_res.region_audit,
-                        "stage_profile": profiler.summary(),
-                        "adaptive_wall_repair": awr_fail,
-                        "reduced_cells_world_xyz": list(awr_fail.get("reduced_cells_world_xyz") or []),
-                        "excluded_cells_world_xyz": list(awr_fail.get("excluded_cells_world_xyz") or []),
-                        "failed_cells_world_xyz": list(awr_fail.get("failed_cells_world_xyz") or []),
-                    }
-
-                # Block export strictly if any geometry/overlap/wall gate failed
-                if not nd_res.gate_passed:
-                    self.failed_diagnostic.emit(_build_diag_payload(list(nd_res.gate_failures)))
-                    raise GeometryGateError(
-                        "Gate geometrico P0 FALLITO (export 3MF bloccato): " + "; ".join(nd_res.gate_failures)
-                    )
-
-                export_mode = str(getattr(self.project, "export_mode", "integral") or "integral")
-                use_bed_export = export_mode == "split_for_printer"
-                profiler.begin("export_3mf", backend="cpu_streaming_xml")
-                try:
-                    if use_bed_export:
-                        printer_prof = resolve_project_printer_profile(self.project)
-                        auto_split_flag = bool(self.project.auto_split_kobra3)
-                        self.progress.emit(78, f"Preparazione piatti ({printer_prof.name}), splitting & roundtrip 3MF...")
-                        split_info = split_nondestructive_assembly_to_bed(
-                            nd_res,
-                            filaments,
-                            out_dir,
-                            paint_axis=self.project.decorable_axis or "+Z",
-                            protected_boxes=prot_boxes,
-                            auto_split=auto_split_flag,
-                            physical_slots=phys_slots,
-                            brim_mm=5.0,
-                            prime_tower_mm=printer_prof.prime_tower_xy_mm,
-                            printer_profile=printer_prof,
-                        )
-                    else:
-                        self.progress.emit(78, "Export 3MF integrale a scala CAD originale (senza vincoli piatto)...")
-                        split_info = export_nondestructive_integral_3mf(
-                            nd_res,
-                            filaments,
-                            out_dir,
-                            physical_slots=phys_slots,
-                        )
-                except GeometryGateError as exp_exc:
-                    self.failed_diagnostic.emit(_build_diag_payload([str(exp_exc)]))
-                    raise
-                profiler.end("export_3mf")
-                budget.check_memory("post_export", mode="final")
-                exported_3mfs = list(split_info["exported_paths"])
-
-                parts_preview: list[tuple[str, trimesh.Trimesh, MaterialSpec]] = []
-                final_meshes: dict[str, trimesh.Trimesh] = {}
-                filament_colors_rgb01: dict[str, tuple[float, float, float]] = {}
-                for mname, (mm, f_idx) in nd_res.meshes.items():
-                    fil = filaments[f_idx]
-                    final_meshes[mname] = mm
-                    filament_colors_rgb01[mname] = (
-                        fil.rgb[0] / 255.0,
-                        fil.rgb[1] / 255.0,
-                        fil.rgb[2] / 255.0,
-                    )
-                    parts_preview.append((mname, mm, MaterialSpec(fil.name, fil.rgb, int(phys_slots[f_idx]))))
-
-                pts_3d, cols_3d, nrms_3d, layers = _sample_parts_for_viewport(parts_preview)
-                core_m = nd_res.meshes.get("StructuralCore_F0", next(iter(nd_res.meshes.values())))[0]
-                if len(core_m.vertices) > 0:
-                    c_step = max(1, len(core_m.vertices) // 4000)
-                    prot_pts = np.asarray(core_m.vertices, dtype=np.float64)[::c_step]
-                    z_thresh = float(np.percentile(prot_pts[:, 2], 22))
-                    prot_pts = prot_pts[prot_pts[:, 2] <= z_thresh]
-                else:
-                    prot_pts = np.zeros((0, 3), dtype=np.float64)
-
-                if self._cancelled:
-                    self.cancelled.emit()
-                    return
-
-                raw_ra = getattr(nd_res, "region_audit", None)
-                if isinstance(raw_ra, list):
-                    reg_list = [r for r in raw_ra if isinstance(r, dict)]
-                    reg_audit = raw_ra
-                elif isinstance(raw_ra, dict):
-                    reg_list = [r for r in (raw_ra.get("regions") or []) if isinstance(r, dict)]
-                    reg_audit = raw_ra
-                else:
-                    reg_list = []
-                    reg_audit = []
-                grid_infos = [r.get("grid_info") for r in reg_list if isinstance(r.get("grid_info"), dict)]
-                req_res = grid_infos[0].get("requested_mm_per_px") if grid_infos else getattr(self.project, "resolution_mm_per_px", None)
-                eff_u = float(sum(float(g.get("effective_mm_per_px_u", 0.0)) for g in grid_infos) / len(grid_infos)) if grid_infos else None
-                eff_v = float(sum(float(g.get("effective_mm_per_px_v", 0.0)) for g in grid_infos) / len(grid_infos)) if grid_infos else None
-                clamped_any = any(bool(g.get("clamped_by_budget", False)) for g in grid_infos)
-                coverage_summary = {
-                    "painted_coverage_pct": float(
-                        sum(float(r.get("painted_coverage_pct", 0.0)) for r in reg_list) / max(len(reg_list), 1)
-                    ) if reg_list else 100.0,
-                    "coverage_metric_scope": "sampled_valid_grid_cells_not_exhaustive_triangles",
-                    "low_coverage_warning": any(bool(r.get("low_coverage_warning", False)) for r in reg_list),
-                    "unpaintable_cells": int(sum(int(r.get("unpaintable_cells", 0)) for r in reg_list)),
-                    "paint_cells_count": int(sum(int(r.get("paint_cells_count", r.get("paint_cells", 0))) for r in reg_list)),
-                    "requested_mm_per_px": req_res,
-                    "effective_mm_per_px_u": round(eff_u, 4) if eff_u is not None else None,
-                    "effective_mm_per_px_v": round(eff_v, 4) if eff_v is not None else None,
-                    "clamped_by_budget": clamped_any,
-                    "low_memory_mode": budget.low_memory_mode,
-                    "budget_warnings": list(budget.warnings),
-                }
-
-                del orig_mf
-                gc.collect()
-
-                self.progress.emit(100, "Completato (Motore Non-Distruttivo)!")
-                self.finished_ok.emit({
-                    "elapsed_s": round(time.perf_counter() - t0, 2),
-                    "engine_used": "nondestructive_multi_region" if raw_decor_regions else "nondestructive_boolean",
-                    "is_functional_printable": True,
-                    "export_kind": str(split_info.get("export_kind", "plate_split" if use_bed_export else "integral_unsplit_design")),
-                    "machine_fit_certified": bool(split_info.get("machine_fit_certified", False)),
-                    "nd_result": nd_res,
-                    "metrics": nd_res.metrics,
-                    "post_clamp_optics": nd_res.post_clamp_optics,
-                    "layer_cost_estimate": nd_res.layer_cost_estimate,
-                    "roi_summary": nd_res.roi_summary,
-                    "smart_hybrid_stats": nd_res.smart_hybrid_stats,
-                    "collision_audit": nd_res.collision_audit,
-                    "thickness_audit": nd_res.thickness_audit,
-                    "adaptive_wall_repair": (nd_res.thickness_audit or {}).get("adaptive_wall_repair", {}),
-                    "pre_repair_audit": nd_res.pre_repair_audit,
-                    "region_audit": reg_audit,
-                    "coverage_audit": coverage_summary,
-                    "unselected_faces_intact": getattr(nd_res, "unselected_faces_intact", {}),
-                    "split_summary": split_info,
-                    "exported_3mf": exported_3mfs,
-                    "target_srgb": nd_res.target_srgb,
-                    "simulated_srgb": nd_res.simulated_srgb,
-                    "final_meshes": final_meshes,
-                    "filament_colors_rgb01": filament_colors_rgb01,
-                    "pts_3d": pts_3d,
-                    "cols_3d": cols_3d,
-                    "nrms_3d": nrms_3d,
-                    "material_layers": layers,
-                    "protected_pts": prot_pts,
-                    "compute_backend_used": str(get_last_optical_backend_info().get("actual_backend", resolved_backend["backend"])),
-                    "compute_backend_details": get_last_optical_backend_info(),
-                    "stage_profile": profiler.summary(),
-                })
-                return
-
-            if not img_p.is_file():
-                raise FileNotFoundError(f"Immagine non trovata: {img_p}")
-
-            # Legacy heightfield mode is ONLY permitted when explicitly selected as a NON-FUNCTIONAL preview!
-            if not getattr(self.project, "allow_destructive_preview_fallback", False):
-                raise GeometryGateError(
-                    "Motore non-distruttivo disabilitato senza autorizzazione esplicita di anteprima non-funzionale."
-                )
-
-            self.progress.emit(22, "Anteprima ottica heightfield NON-FUNZIONALE (solo preview esplicita)...")
-            if model_p.is_file() and model_p.suffix.lower() in {".stl", ".obj", ".3mf"}:
-                spec, xp_g, yp_g, z_top_g, valid_nodes = sample_arbitrary_mesh_to_grid(
-                    model_p, axis=self.project.decorable_axis, nx=120, ny=160
-                )
-                z_bot_g = spec._z_bot_grid
-            else:
-                spec = WavySurfaceSpec(width_mm=130.0, height_mm=180.0, base_thickness_mm=2.8, amp_x_mm=2.2, amp_y_mm=1.2, nx=120, ny=160)
-                xp_g, yp_g = spec.grid_xy()
-                z_top_g = spec.eval_z_top(xp_g, yp_g)
-                z_bot_g = spec.eval_z_bottom(xp_g, yp_g)
-                valid_nodes = np.ones((spec.ny, spec.nx), dtype=bool)
-
-            if self._cancelled:
-                self.cancelled.emit()
-                return
-
-            self.progress.emit(45, "Proiezione immagine e calcolo LUT ottica...")
-            target_nodal = apply_image_transform_to_grid(
-                img_p,
-                spec.nx,
-                spec.ny,
-                offset_xy=(float(self.project.image_offset_xy[0]), float(self.project.image_offset_xy[1])),
-                scale=float(self.project.image_scale),
-                rotation_deg=float(self.project.image_rotation_deg),
-            )
-            target_cell = 0.25 * (target_nodal[:-1, :-1] + target_nodal[:-1, 1:] + target_nodal[1:, :-1] + target_nodal[1:, 1:])
-            lh = float(self.project.layer_height_mm)
-            gamut = build_multifilament_gamut(filaments, model="kubelka_munk", layer_height_mm=lh, max_top_layers=preset.max_top_layers)
-            roi_nodes_prev, _ = rasterize_roi_regions(
-                list(getattr(self.project, "roi_regions", [])),
-                spec.ny,
-                spec.nx,
-                image_offset_xy=(float(self.project.image_offset_xy[0]), float(self.project.image_offset_xy[1])),
-                image_scale=float(self.project.image_scale),
-                image_rotation_deg=float(self.project.image_rotation_deg),
-                coord_space=str(getattr(self.project, "roi_coord_space", "image")),
-            )
-            if np.any(roi_nodes_prev):
-                roi_c = roi_nodes_prev[:-1, :-1] | roi_nodes_prev[1:, 1:]
-                state_cell, sim_cell, _ = match_image_adaptive_swap_budget(target_cell, gamut, roi_mask=roi_c)
-            else:
-                state_cell, sim_cell = match_image_to_gamut(target_cell, gamut)
-
-            sim_nodal = np.zeros_like(target_nodal)
-            sim_nodal[:-1, :-1] = sim_cell
-            sim_nodal[-1, :-1] = sim_cell[-1, :]
-            sim_nodal[:-1, -1] = sim_cell[:, -1]
-            sim_nodal[-1, -1] = sim_cell[-1, -1]
-
-            v_cells = valid_nodes[:-1, :-1] & valid_nodes[:-1, 1:] & valid_nodes[1:, :-1] & valid_nodes[1:, 1:]
-            xs_vec = xp_g[0, :-1]
-            ys_vec = yp_g[:-1, 0]
-            pts_xy = np.column_stack([xp_g[valid_nodes], yp_g[valid_nodes]])
-            fit_single = evaluate_plate_fit(pts_xy, brim_mm=5.0, prime_tower_mm=(35.0, 35.0))
-            if fit_single.fits or not self.project.auto_split_kobra3:
-                split_info = {"module_count": 1, "all_modules_fit_kobra3": fit_single.fits}
-                tile_ranges = [(1, (0, spec.nx - 1), (0, spec.ny - 1))]
-            else:
-                plans, split_info = find_optimal_split_lines(v_cells, xs_vec, ys_vec, brim_mm=5.0, prime_tower_mm=(35.0, 35.0))
-                tile_ranges = [(p.module_id, p.y_idx_range, p.z_idx_range) for p in plans]
-
-            normals = compute_surface_normals(xp_g, yp_g, z_top_g)
-            nz_nodal = np.clip(normals[..., 2], 0.40, 1.0)
-            nz_cell = 0.25 * (nz_nodal[:-1, :-1] + nz_nodal[:-1, 1:] + nz_nodal[1:, :-1] + nz_nodal[1:, 1:])
-            b_cell = gamut.base_idx[state_cell]
-            t_cell = gamut.top_idx[state_cell]
-            mm_cell = gamut.top_mm[state_cell]
-
-            prev_run_id = uuid.uuid4().hex[:10]
-            prev_stage = out_dir / f".staging_preview_{prev_run_id}"
-            prev_pub = out_dir / f"preview_{prev_run_id}"
-            prev_stage.mkdir(parents=True, exist_ok=True)
-            staged_prev_names: list[str] = []
-            last_parts = []
-            try:
-                for mid, (i0, i1), (j0, j1) in tile_ranges:
-                    ni1, nj1 = min(i1 + 1, spec.nx), min(j1 + 1, spec.ny)
-                    xg_s, yg_s, zt_s, zb_s = xp_g[j0:nj1, i0:ni1], yp_g[j0:nj1, i0:ni1], z_top_g[j0:nj1, i0:ni1], z_bot_g[j0:nj1, i0:ni1]
-                    vc_s = v_cells[j0 : nj1 - 1, i0 : ni1 - 1]
-                    if not np.any(vc_s):
-                        continue
-                    sc_t, sc_b, sc_mm, nz_s = t_cell[j0 : nj1 - 1, i0 : ni1 - 1], b_cell[j0 : nj1 - 1, i0 : ni1 - 1], mm_cell[j0 : nj1 - 1, i0 : ni1 - 1], nz_cell[j0 : nj1 - 1, i0 : ni1 - 1]
-                    max_shell_tz = max(float(min(4 * lh / 0.40, float(np.min(zt_s - zb_s)) - 1.0)), lh + 0.16)
-                    z_base_top = zt_s - max_shell_tz
-                    parts = [("Core_Structural", _build_cell_mask_solid(xg_s, yg_s, z_base_top, zb_s, vc_s), MaterialSpec(filaments[0].name, filaments[0].rgb, int(phys_slots[0])))]
-                    surf_fil = np.where(sc_t >= 0, sc_t, sc_b)
-                    tz_surf = np.where(sc_t >= 0, np.clip(sc_mm / nz_s, lh, max_shell_tz - 0.16), max_shell_tz)
-                    for f_idx, fil in enumerate(filaments):
-                        sm = vc_s & (surf_fil == f_idx)
-                        if np.any(sm):
-                            tz_n = np.minimum(_cell_thickness_to_nodal(tz_surf, sm, lh), max_shell_tz)
-                            m_s = _build_cell_mask_solid(xg_s, yg_s, zt_s, zt_s - tz_n, sm)
-                            if len(m_s.vertices) > 0:
-                                parts.append((f"Surface_F{f_idx}", m_s, MaterialSpec(fil.name, fil.rgb, int(phys_slots[f_idx]))))
-                    fname = f"studio_preview_mod_{mid}.3mf"
-                    out_3mf = prev_stage / fname
-                    span_x = float(xg_s.max() - xg_s.min())
-                    export_multimaterial_3mf(parts, out_3mf, bed_center_xy=(min(127.5, 10.0 + 0.5 * span_x), 127.5))
-                    validate_3mf_archive(out_3mf)
-                    staged_prev_names.append(fname)
-                    last_parts = parts
-
-                if self._cancelled:
-                    shutil.rmtree(prev_stage, ignore_errors=True)
-                    self.cancelled.emit()
-                    return
-                shutil.move(str(prev_stage), str(prev_pub))
-            except Exception:
-                shutil.rmtree(prev_stage, ignore_errors=True)
-                raise
-
-            exported_paths = [str(prev_pub / fn) for fn in staged_prev_names]
-            metrics = evaluate_image_metrics(target_nodal, sim_nodal, blur_sigma_px=1.5)
-            pts_3d = np.stack([xp_g[valid_nodes], yp_g[valid_nodes], z_top_g[valid_nodes]], axis=-1)
-            cols_3d = sim_nodal[valid_nodes]
-            nrms_3d = normals[valid_nodes]
-            _, _, _, layers = _sample_parts_for_viewport(last_parts) if last_parts else (None, None, None, {})
-            self.progress.emit(100, "Anteprima ottica non-funzionale completata.")
-            self.finished_ok.emit({
-                "elapsed_s": round(time.perf_counter() - t0, 2),
-                "engine_used": "conformal_grid_non_functional_preview",
-                "is_functional_printable": False,
-                "metrics": {k: round(v, 4) for k, v in metrics.items()},
-                "collision_audit": {"note": "Non-functional heightfield preview only; rear geometry NOT preserved"},
-                "thickness_audit": {},
-                "split_summary": split_info,
-                "exported_3mf": exported_paths,
-                "target_srgb": target_nodal,
-                "simulated_srgb": sim_nodal,
-                "pts_3d": pts_3d,
-                "cols_3d": cols_3d,
-                "nrms_3d": nrms_3d,
-                "material_layers": layers,
-                "protected_pts": None,
-            })
+            self.finished_ok.emit(res)
+        except GeometryGateError as gate_exc:
+            LOGGER.error("GeometryGateError in-process (run_id=%s): %s", self.run_id, gate_exc)
+            self.failed.emit(str(gate_exc))
         except Exception as exc:
-            self.failed.emit(str(exc))
+            tb = traceback.format_exc()
+            is_av = ("access violation" in str(exc).lower()) or isinstance(exc, OSError and type(exc)) and ("access violation" in str(exc).lower())
+            if is_av:
+                self.native_state_tainted = True
+            crash_p = write_crash_diagnostic(
+                run_id=self.run_id,
+                worker_name="EngineRunWorker[inproc]",
+                last_stage=last_stage["stage"],
+                exc=exc,
+                traceback_text=tb,
+                project=self.project,
+                worker_pid=os.getpid(),
+                isolate_process=False,
+                native_state_tainted=is_av,
+            )
+            self.last_crash_diagnostic_path = crash_p
+            LOGGER.exception("Eccezione EngineRunWorker (run_id=%s, stage=%s, diag=%s)", self.run_id, last_stage["stage"], crash_p)
+            self.failed.emit(f"{exc} [diag: {crash_p.name}]")
 
 
 def _infer_verified_tower_xy_from_3mf(threemf_path: Path) -> tuple[float, float]:
@@ -1211,11 +1655,19 @@ class OptionalPlateSplitWorker(QThread):
     failed = Signal(str)
     cancelled = Signal()
 
-    def __init__(self, nd_result, project: StudioProject, out_dir: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        nd_result,
+        project: StudioProject,
+        out_dir: Path | str | None = None,
+        *,
+        integral_3mf_path: Path | str | None = None,
+    ) -> None:
         super().__init__()
         self.nd_result = nd_result
         self.project = project
         self.out_dir = out_dir
+        self.integral_3mf_path = Path(integral_3mf_path) if integral_3mf_path is not None else None
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -1227,8 +1679,6 @@ class OptionalPlateSplitWorker(QThread):
             if self._cancelled:
                 self.cancelled.emit()
                 return
-            if self.nd_result is None or not getattr(self.nd_result, "gate_passed", False):
-                raise GeometryGateError("Eseguire prima una decorazione non-distruttiva valida (Gate PASS) prima dello split piatti.")
             raw_fils = self.project.filaments[:8]
             filaments = [Filament(f.name, tuple(int(c) for c in f.rgb), td_mm=float(f.td_mm)) for f in raw_fils]
             phys_slots = (
@@ -1236,6 +1686,19 @@ class OptionalPlateSplitWorker(QThread):
                 if getattr(self.project, "preserve_physical_ace_slots", True)
                 else list(range(1, len(filaments) + 1))
             )
+            nd_res = self.nd_result
+            if (nd_res is None or not getattr(nd_res, "gate_passed", False)) and self.integral_3mf_path is not None and self.integral_3mf_path.is_file():
+                from desktop.isolated_engine_worker import reconstruct_nd_result_from_3mf
+
+                self.progress.emit(12, f"Ricostruzione solidi esatti da '{self.integral_3mf_path.name}'...")
+                nd_res = reconstruct_nd_result_from_3mf(
+                    self.integral_3mf_path,
+                    self.project.model_path,
+                    filaments,
+                    physical_slots=phys_slots,
+                )
+            if nd_res is None or not getattr(nd_res, "gate_passed", False):
+                raise GeometryGateError("Eseguire prima una decorazione non-distruttiva valida (Gate PASS) prima dello split piatti.")
             printer_prof = resolve_project_printer_profile(self.project)
             out_dir = resolve_output_dir(self.out_dir if self.out_dir is not None else self.project.output_dir)
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -1246,7 +1709,7 @@ class OptionalPlateSplitWorker(QThread):
 
             self.progress.emit(30, f"Preparazione piatti per '{printer_prof.name}' ({printer_prof.bed_x_mm:.0f}x{printer_prof.bed_y_mm:.0f} mm)...")
             split_info = split_nondestructive_assembly_to_bed(
-                self.nd_result,
+                nd_res,
                 filaments,
                 out_dir,
                 paint_axis=self.project.decorable_axis or "+Z",

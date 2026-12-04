@@ -1,12 +1,23 @@
 # STATUS — NoLimits3D SurfaceForge
 
-**Versione corrente**: `0.7.1b1` (`Studio v0.2 Beta Candidate` — **P7-UAT-R3..R9 Tiled Partitioning Speedup, Shape-Equiv Audit, Explicit Grid Cap, Isolated Cancel & Build SHA**, branch `phase7/uat-r3-perf-gpu-usability`)
+**Versione corrente**: `0.7.1b1` (`Studio v0.2 Beta Candidate` — **P7-UAT-R10 Eliminazione Access Violation `rtree`, Isolamento Processo Nativo & Diagnostica Crash Completa**, branch `phase7/uat-r3-perf-gpu-usability`)
 **Repository GitHub**: `SmokeJoy/SurfaceForge`
 **Ambito revisione corrente**:
 - **PR #2 (`phase7/p0-geometry-gates` -> `673df1a`)**: P0 generic engine accettato tecnicamente (Draft aperto, CI GREEN `#46161278802`).
 - **PR #3 (`phase7/p1-smart-hybrid` -> `a61d45a`)**: P1-Core SMART HYBRID + correzioni P7-P1-R1 (Draft aperto, CI GREEN `#46383197824`).
 - **PR #4 (`phase7/beta-windows-candidate`)**: Packaging Windows Beta Candidate + Decoratore 3D Universale.
-- **Branch `phase7/uat-r3-perf-gpu-usability` (risposta tecnica a P7-UAT-R3..R9, Beta pubblica ancora CONGELATA)**:
+- **Branch `phase7/uat-r3-perf-gpu-usability` (risposta tecnica a P7-UAT-R3..R10, Beta pubblica ancora CONGELATA)**:
+  - **UAT-R10 Eliminazione Access Violation nativi (`rtree` / `spatialindex_c-64.dll`), Isolamento Processo Nativo EXE & Diagnostica Crash Completa**:
+    - **Causa radice riprodotta su `rtree` 1.4.1 (`spatialindex_c-64.dll`)**: accessi concorrenti sullo stesso `trimesh.Trimesh` tra thread GUI (`desktop/viewport3d.py` hover background che ricadeva su `pick_visible_face`) e worker `EngineRunWorker` provocavano `OSError: exception: access violation reading 0x0000000000000000` in `rtree/index.py:832 (Index_Intersects_id)` e heap corruption (`0xc0000374`) su `destroy`.
+    - **Hardening librerie native & thread GUI**:
+      - `_RTREE_GLOBAL_LOCK` (`threading.RLock`, `get_rtree_lock()`) in `engine/geometry/raycast_accel.py` su tutte le query `trimesh.ray.intersects_location` e in `desktop/workers.py`.
+      - `Viewport3D.set_interaction_locked(busy)` invocato da `MainWindow._set_busy(busy)`; `_pick_face_fast` non ricade più su CPU `rtree` quando OpenGL picking ritorna `None` su sfondo vuoto.
+      - `_init_win32_apis()` thread-safe una-tantum in `engine/compute/resource_monitor.py` con `HANDLE` 64-bit `ctypes.c_void_p` espliciti su `kernel32`/`psapi`.
+      - `cleanup_thread_gl_resources()` in `engine/compute/gpu_backend.py` invocato in `finally:` al termine di ogni worker/processo.
+    - **Isolamento processo nativo EXE (`desktop/isolated_engine_worker.py`, `desktop/app.py`, `desktop/workers.py`, `desktop/main_window.py`)**:
+      - Nuovo entry point `--engine-worker-job <job_json>` con `multiprocessing.freeze_support()`, compatibile con `PyInstaller` frozen EXE e `python -m desktop.app`, con `QApplication` sul main thread del figlio per RTX 4060 OpenGL 4.3 Compute.
+      - `EngineRunWorker(isolate_process=...)` attivo da `MainWindow._on_run_engine()`, lettura streaming `__SF_EVT__:`, terminazione forzata su `cancel()`, cleanup `.staging_*`, zero auto-retry su crash nativo, e ricostruzione esatta `Manifold` (`reconstruct_nd_result_from_3mf`) per `OptionalPlateSplitWorker`.
+      - Diagnostica completa: `faulthandler` su `diagnostics/faulthandler_*.log`, log con `pid`/`build_sha`/`last_stage`/`traceback` e salvataggio di `diagnostics/crash_diagnostic_<timestamp>_<run_id>.json` senza toccare `last_geometry_gate_diagnostic.json`; guardia `_native_state_tainted` fail-closed fino a riavvio su eventuali fault in-process.
   - **UAT-R9 Rigore Equivalenza Phantom, Quantificazione Incertezza, Speedup Misurato, Cap Esplicito, Cancellazione Isolata & Build SHA**:
     - Controllo equivalenza di forma nel phantom cleanup (`engine/geometry/nondestructive_engine.py`): `pmf_clean = pmf - next_core_world` viene accettato **solo** dopo `_verify_manifold_geometric_equivalence(pmf, pmf_clean)` (`bbox_disp <= 1e-5 mm`, `sym_diff <= 1e-4 mm³`), registrato in `phantom_cleanup_audit`.
     - Audit duale 3MF su singolo reload (`_load_and_audit_3mf_parts` + `_evaluate_reload_verdict` + `_reload_3mf_dual_audit`) che conserva metriche `raw` e `resolved` ed espone `numerical_uncertainty` (`max_vertex_disp_mm`, `max_part_volume_delta_mm3`, `provenance_volume_uncertainty_upper_bound_mm3`, `measure_bound_terms`, `provenance_note`), con `provenance_part_manifolds` separato da `expected_part_manifolds` per garantire l'audit full-CAD indipendente senza falsi sliver XML.
@@ -32,8 +43,8 @@
   - **UAT-R4 Protezione RAM, Caricamento Transazionale & GPU OpenGL 4.3 Compute**: soglia di emergenza `1.50 GB` distinta da riserva adattiva `6.0 GB` (`low_memory_mode`), `preflight_check`, rollback transazionale in `MainWindow` e shader OpenGL 4.3 Compute (`sRGB -> CIELAB + Top-K + Sharma 2005 CIEDE2000`). Ordine merge manuale previsto: **`#2 -> #3 -> #4` -> PR #5 UAT-R3..R6** (nessun merge automatico, nessuna GitHub Release pubblica, nessuna stampa fisica).
 
 ## Distinzione rigorosa: Gate Generic Engine (P0 + P1 + Universal 3D + UAT-R3..R9) vs Gate Specifico Progetto PS5
-1. **Gate Generic Engine (`P0 + P1-Core + Universal 3D Decorator + P7-UAT-R3..R9`)**:
-   - `pytest -v` (`offscreen`): **`122 passed, 3 skipped`** (`304.66 s`; `0` fail — vs `434.46 s` prima di R9); suite nativa RTX 4060 `UAT R3–R9` (`tests/test_phase7_uat_r3_perf_gpu_usability.py`..`r9`): **`44 passed, 1 skipped in 161.42 s`** (`1` skip atteso `test_r4_gpu_crossover_and_compute_parity`). Fixture geometriche `phase6_general_fixtures_test.py`: **`7/7` PASS** (`overlap <= 8.35e-14 mm³`). `audit_public_release.py --strict`: **`253` file, `0` violazioni**.
+1. **Gate Generic Engine (`P0 + P1-Core + Universal 3D Decorator + P7-UAT-R3..R10`)**:
+   - `pytest -v` (`offscreen`): **`127 passed, 3 skipped`** (`414.62 s`; `0` fail); suite nativa RTX 4060 `UAT R3–R10` (`tests/test_phase7_uat_r*.py`): **`50 passed in 235.07 s`** (`0` skipped). Fixture geometriche `phase6_general_fixtures_test.py`: **`7/7` PASS** (`overlap <= 8.35e-14 mm³`). `audit_public_release.py --strict`: **`255` file, `0` violazioni**.
    - **Verifica & Profiling locale P7-UAT-R9 su asset curvo denso (`1.634.390` triangoli, soglie P0 invariate, metriche `SIMULATED`)**:
      - **Re-audit indipendente dei due export integrali `1,50 mm/px` conservati da R8 contro CAD locale esatto (frame originale, `provenance_part_manifolds=None`)**: entrambi **`roundtrip_passed=True`** con `unresolved_overlap_pairs_count=0` (`palette predefinita`: `60` parti, `sym_diff=0,000372 mm³`, `116,96 s`; `palette suggerita`: `61` parti, `sym_diff=0,000334 mm³`, `132,39 s`, `numerical_uncertainty` e `raw_union` registrati).
      - **Profiling R9 su patch centrale fissa (`0,60 mm/px`, `HYBRID` + palette suggerita 8 slot PLA)**: **`solve 100,12 s`** (rispetto a `140,12 s` di R8 = **`-28,55%`**) + `export+dual_roundtrip 67,20 s` (caricamento 3MF singolo), con breakdown completo su 17 stage (`parameterize_and_raycast=32,92 s`, `global_pocket_carve=13,54 s`, `post_clamp_optics=12,22 s`, `complementary_union=10,39 s`, `per_tile_csg=2,10 s`), entrambi i roundtrip `PASS`.

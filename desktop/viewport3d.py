@@ -118,6 +118,7 @@ class Viewport3DWidget(QWidget):
         self._radius_mm: float = 50.0
         self._selected_faces: set[int] = set()
         self._hover_faces: set[int] = set()
+        self._interaction_locked: bool = False
 
         # Live texture overlays & caches
         self._live_region_overlays: list[dict] = []
@@ -1378,7 +1379,20 @@ class Viewport3DWidget(QWidget):
         pt = self._canvas_host.mapFrom(self, event.position().toPoint())
         return float(pt.x()), float(pt.y())
 
-    def _pick_face_fast(self, px: float, py: float) -> int | None:
+    def set_interaction_locked(self, locked: bool) -> None:
+        """Disable mesh-picking/brush interactions that invoke CPU raycasting while a worker is busy."""
+        is_locked = bool(locked)
+        if is_locked == self._interaction_locked:
+            return
+        self._interaction_locked = is_locked
+        if is_locked:
+            had_hover = bool(self._hover_faces)
+            self._hover_faces.clear()
+            self._lasso_points_px.clear()
+            if had_hover:
+                self._render()
+
+    def _pick_face_fast(self, px: float, py: float, *, allow_cpu_fallback: bool = True) -> int | None:
         if self._mesh is None:
             return None
         if (
@@ -1388,10 +1402,16 @@ class Viewport3DWidget(QWidget):
         ):
             try:
                 fid = self._gl_canvas.pick_face_at_pixel(int(round(px)), int(round(py)))
-                if fid is not None and 0 <= int(fid) < len(self._mesh.faces):
+                # When OpenGL picking succeeds and returns None (empty canvas/background), do NOT fall back to CPU rtree.
+                if fid is None:
+                    return None
+                if 0 <= int(fid) < len(self._mesh.faces):
                     return int(fid)
+                return None
             except Exception:
                 pass
+        if not allow_cpu_fallback:
+            return None
         orig_w, dir_w = self.pixel_to_world_ray(px, py)
         fid, _ = pick_visible_face(self._mesh, orig_w, dir_w)
         return int(fid) if fid is not None else None
@@ -1401,7 +1421,7 @@ class Viewport3DWidget(QWidget):
             self._gl_canvas.release_gpu_resources()
 
     def _apply_brush_at(self, px: float, py: float, *, mode: str) -> None:
-        if self._mesh is None:
+        if self._mesh is None or self._interaction_locked:
             return
         orig_w, dir_w = self.pixel_to_world_ray(px, py)
         updated = brush_select_faces(
@@ -1418,7 +1438,7 @@ class Viewport3DWidget(QWidget):
             self._render()
 
     def _apply_click_pick(self, px: float, py: float, *, modifiers: Qt.KeyboardModifier) -> None:
-        if self._mesh is None:
+        if self._mesh is None or self._interaction_locked:
             return
         fid = self._pick_face_fast(px, py)
         if fid is None:
@@ -1456,7 +1476,12 @@ class Viewport3DWidget(QWidget):
             self._render()
             return
 
-        if self._mouse_btn == Qt.MouseButton.LeftButton and not self._show_uv_mode and self._mesh is not None:
+        if (
+            self._mouse_btn == Qt.MouseButton.LeftButton
+            and not self._show_uv_mode
+            and self._mesh is not None
+            and not self._interaction_locked
+        ):
             px, py = self._canvas_xy(event)
             if self._tool_mode in {"patch", "triangle", "body"}:
                 self._apply_click_pick(px, py, modifiers=event.modifiers())
@@ -1525,6 +1550,7 @@ class Viewport3DWidget(QWidget):
         # Hover highlight before click confirmation for direct face picking tools
         if (
             self._last_pos is None
+            and not self._interaction_locked
             and not self._show_uv_mode
             and self._mesh is not None
             and self._tool_mode in {"patch", "triangle", "body"}
@@ -1532,7 +1558,7 @@ class Viewport3DWidget(QWidget):
             and (len(self._mesh.faces) <= 20000 or self.is_gpu_rendering_active())
         ):
             px, py = self._canvas_xy(event)
-            fid = self._pick_face_fast(px, py)
+            fid = self._pick_face_fast(px, py, allow_cpu_fallback=(len(self._mesh.faces) <= 20000))
             new_hover: set[int] = set()
             if fid is not None:
                 if len(self._mesh.faces) > 20000 or self._tool_mode == "triangle":
@@ -1553,7 +1579,7 @@ class Viewport3DWidget(QWidget):
         self._last_pos = event.position()
         shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
 
-        if self._mouse_btn == Qt.MouseButton.LeftButton and not self._show_uv_mode:
+        if self._mouse_btn == Qt.MouseButton.LeftButton and not self._show_uv_mode and not self._interaction_locked:
             px, py = self._canvas_xy(event)
             if self._tool_mode == "brush_add":
                 self._apply_brush_at(px, py, mode="add")

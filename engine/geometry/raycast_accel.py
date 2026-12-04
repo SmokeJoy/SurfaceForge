@@ -3,10 +3,21 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import threading
 from typing import Any
 
 import numpy as np
 import trimesh
+
+# spatialindex_c-64.dll (rtree) is NOT thread-safe across concurrent Python threads reading or
+# building Index handles on Windows; serializing ray queries prevents 0x0 / 0xFFFFFFFFFFFFFFFF AVs
+# and heap corruption (0xc0000374).
+_RTREE_GLOBAL_LOCK = threading.RLock()
+
+
+def get_rtree_lock() -> threading.RLock:
+    """Return the process-wide reentrant lock guarding non-thread-safe rtree/spatialindex calls."""
+    return _RTREE_GLOBAL_LOCK
 
 
 class RaycastCancelledError(RuntimeError):
@@ -26,13 +37,14 @@ class SharedMeshRaycaster:
         if self._bvh_warmed or len(self.mesh.faces) == 0:
             self._bvh_warmed = True
             return
-        # Trigger single-ray BVH construction once
-        _ = self.mesh.ray.intersects_location(
-            np.zeros((1, 3), dtype=np.float64),
-            np.array([[0.0, 0.0, -1.0]], dtype=np.float64),
-            multiple_hits=False,
-        )
-        self._bvh_warmed = True
+        # Trigger single-ray BVH construction once under global rtree lock
+        with _RTREE_GLOBAL_LOCK:
+            _ = self.mesh.ray.intersects_location(
+                np.zeros((1, 3), dtype=np.float64),
+                np.array([[0.0, 0.0, -1.0]], dtype=np.float64),
+                multiple_hits=False,
+            )
+            self._bvh_warmed = True
 
     @staticmethod
     def transform_rays(
@@ -73,8 +85,9 @@ class SharedMeshRaycaster:
         if n_rays <= cs:
             if cancel_cb is not None and cancel_cb():
                 raise RaycastCancelledError("Raycast annullato cooperativamente.")
-            locs, rids, tids = self.mesh.ray.intersects_location(origins, dirs, multiple_hits=multiple_hits)
-            self._bvh_warmed = True
+            with _RTREE_GLOBAL_LOCK:
+                locs, rids, tids = self.mesh.ray.intersects_location(origins, dirs, multiple_hits=multiple_hits)
+                self._bvh_warmed = True
             return (
                 np.asarray(locs, dtype=np.float64),
                 np.asarray(rids, dtype=np.int64),
@@ -90,10 +103,11 @@ class SharedMeshRaycaster:
             if memory_guard is not None and ((s0 // cs) % 8 == 0):
                 memory_guard.check_memory("raycast_chunk", mode=memory_mode)
             s1 = min(n_rays, s0 + cs)
-            locs, rids, tids = self.mesh.ray.intersects_location(
-                origins[s0:s1], dirs[s0:s1], multiple_hits=multiple_hits
-            )
-            self._bvh_warmed = True
+            with _RTREE_GLOBAL_LOCK:
+                locs, rids, tids = self.mesh.ray.intersects_location(
+                    origins[s0:s1], dirs[s0:s1], multiple_hits=multiple_hits
+                )
+                self._bvh_warmed = True
             if len(locs) > 0:
                 all_locs.append(np.asarray(locs, dtype=np.float64))
                 all_rids.append(np.asarray(rids, dtype=np.int64) + s0)

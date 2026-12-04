@@ -155,6 +155,9 @@ class MainWindow(QMainWindow):
         self._pending_model_path: Path | None = None
         self._last_failed_model_msg: str = ""
         self._last_failed_diagnostic: dict | None = None
+        self._native_state_tainted: bool = False
+        self._last_crash_diagnostic_path: Path | None = None
+        self._last_worker_isolation_mode: str = ""
         self._active_region_idx: int = 0 if self.project.decor_regions else -1
         self._syncing_region_ui = False
         self._last_exported_3mfs: list[str] = []
@@ -1411,10 +1414,12 @@ class MainWindow(QMainWindow):
 
     def _set_busy(self, busy: bool) -> None:
         self.btn_run_engine.setEnabled(not busy)
-        self.btn_split_plates.setEnabled((not busy) and (self._last_nd_result is not None))
+        has_export = (self._last_nd_result is not None) or bool(self._last_exported_3mfs)
+        self.btn_split_plates.setEnabled((not busy) and has_export)
         self.btn_slice_offline.setEnabled(not busy)
         self.btn_compare_pareto.setEnabled(not busy)
         self.btn_cancel.setEnabled(busy)
+        self.viewport3d.set_interaction_locked(busy)
 
     def _refresh_decor_regions_table(self) -> None:
         regs = list(getattr(self.project, "decor_regions", []) or [])
@@ -1723,7 +1728,28 @@ class MainWindow(QMainWindow):
         self.txt_report.setPlainText(("\n\n".join([prev, "\n".join(lines)]) if prev else "\n".join(lines)))
         self.statusBar().showMessage("Confronto Pareto SMART HYBRID vs Baseline P0 completato (stimato post-clamp).")
 
-    def _on_run_engine(self, _checked: bool = False, *, conservative_extra_margin_mm: float = 0.0) -> None:
+    def _on_run_engine(
+        self,
+        _checked: bool = False,
+        *,
+        conservative_extra_margin_mm: float = 0.0,
+        inject_fault_mode: str = "",
+        isolate_override: bool | None = None,
+    ) -> None:
+        isolate_proc = (
+            bool(isolate_override)
+            if isolate_override is not None
+            else (os.environ.get("SURFACEFORGE_ISOLATE_ENGINE_WORKER", "1") != "0")
+        )
+        if self._native_state_tainted and not isolate_proc:
+            msg = (
+                "Stato nativo in-process invalidato dopo una precedente eccezione di memoria.\n\n"
+                "Chiudi e riavvia SurfaceForge Studio prima di eseguire una nuova elaborazione."
+            )
+            self.statusBar().showMessage("Bloccato fail-closed: stato nativo invalidato, riavvio richiesto.")
+            if not self._is_headless_or_nodialog():
+                QMessageBox.critical(self, "Riavvio Richiesto", msg)
+            return
         self._push_undo_snapshot()
         wf_mode = str(getattr(self.project, "selection_workflow_mode", "selected_surfaces") or "selected_surfaces")
         has_sel_faces = any(
@@ -1746,15 +1772,32 @@ class MainWindow(QMainWindow):
         self._last_preview_3mfs = []
         self._last_nd_result = None
         self._last_failed_diagnostic = None
+        self._last_worker_isolation_mode = "isolated_subprocess" if isolate_proc else "in_process"
         self.viewport3d.set_problem_cells(None, None, None)
         self.btn_split_plates.setEnabled(False)
         self._set_busy(True)
         self.progress.setValue(0)
+        sel_faces_total = sum(
+            len(getattr(r, "face_ids", []) or [])
+            for r in list(getattr(self.project, "decor_regions", []) or [])
+            if bool(getattr(r, "enabled", True))
+        )
+        LOGGER.info(
+            "Avvio EngineRunWorker (pid=%d, build=%s, isolated=%s, res=%s, backend=%s, sel_faces=%d)",
+            os.getpid(),
+            self.build_meta.get("build_sha", "unknown"),
+            isolate_proc,
+            getattr(self.project, "resolution_mm_per_px", None),
+            getattr(self.project, "compute_backend", "gpu_auto"),
+            sel_faces_total,
+        )
         self._engine_worker = EngineRunWorker(
             self.project,
             preloaded_mesh=self._loaded_mesh,
             preloaded_raycaster=self._loaded_raycaster,
             conservative_extra_margin_mm=float(conservative_extra_margin_mm),
+            isolate_process=isolate_proc,
+            inject_fault_mode=str(inject_fault_mode or ""),
         )
         self._engine_worker.progress.connect(self._on_worker_progress)
         self._engine_worker.finished_ok.connect(self._on_engine_finished)
@@ -1808,12 +1851,18 @@ class MainWindow(QMainWindow):
         return out_path
 
     def _on_split_plates(self) -> None:
-        if self._last_nd_result is None:
+        fallback_3mf = Path(self._last_exported_3mfs[0]) if self._last_exported_3mfs else None
+        if self._last_nd_result is None and (fallback_3mf is None or not fallback_3mf.is_file()):
             return
         self._sync_project_from_ui()
         self._set_busy(True)
         self.progress.setValue(0)
-        self._split_worker = OptionalPlateSplitWorker(self._last_nd_result, self.project, self.project.output_dir)
+        self._split_worker = OptionalPlateSplitWorker(
+            self._last_nd_result,
+            self.project,
+            self.project.output_dir,
+            integral_3mf_path=fallback_3mf,
+        )
         self._split_worker.progress.connect(self._on_worker_progress)
         self._split_worker.finished_ok.connect(self._on_split_finished)
         self._split_worker.failed.connect(self._on_worker_error)
@@ -2023,11 +2072,27 @@ class MainWindow(QMainWindow):
         )
 
     def _on_worker_error(self, msg: str) -> None:
+        worker_obj = self.sender()
+        if getattr(worker_obj, "native_state_tainted", False):
+            self._native_state_tainted = True
+            self._loaded_raycaster = None
+            if self._loaded_mesh is not None and hasattr(self._loaded_mesh, "_cache"):
+                self._loaded_mesh._cache.clear()
+        crash_p = getattr(worker_obj, "last_crash_diagnostic_path", None)
+        if crash_p is not None:
+            self._last_crash_diagnostic_path = crash_p
         self._set_busy(False)
         self._last_exported_3mfs = []
         self._last_module_layouts = []
         self.progress.setValue(0)
-        LOGGER.error("Errore worker: %s", msg)
+        LOGGER.error(
+            "Errore worker (pid=%d, build=%s, isolation=%s, crash_diag=%s): %s",
+            os.getpid(),
+            self.build_meta.get("build_sha", "unknown"),
+            self._last_worker_isolation_mode or "unknown",
+            str(crash_p) if crash_p is not None else "none",
+            msg,
+        )
         if os.environ.get("SURFACEFORGE_NO_DIALOGS") != "1":
             if self._last_failed_diagnostic is not None:
                 box = QMessageBox(self)

@@ -6,26 +6,24 @@ from dataclasses import dataclass, field
 import os
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
 _GPU_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_WIN32_API_LOCK = threading.Lock()
+_WIN32_APIS: dict[str, Any] | None = None
 
 
-class MemoryBudgetExceededError(RuntimeError):
-    """Raised fail-closed when process or system memory exceeds configured safety thresholds."""
-
-
-def read_process_memory_mb() -> dict[str, float]:
-    """Return actual OS process WorkingSet/RSS, Private bytes, and Peak WorkingSet in MiB."""
-    if sys.platform == "win32":
+def _init_win32_apis() -> dict[str, Any]:
+    """Configure thread-safe Win32 ctypes signatures once using explicit 64-bit c_void_p HANDLEs."""
+    global _WIN32_APIS
+    if _WIN32_APIS is not None:
+        return _WIN32_APIS
+    with _WIN32_API_LOCK:
+        if _WIN32_APIS is not None:
+            return _WIN32_APIS
         import ctypes
-
-        k32 = ctypes.windll.kernel32
-        k32.GetCurrentProcess.restype = ctypes.c_void_p
-        psapi = ctypes.windll.psapi
-        psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
-        psapi.GetProcessMemoryInfo.restype = ctypes.c_int
 
         class _PMC(ctypes.Structure):
             _fields_ = [
@@ -42,9 +40,84 @@ def read_process_memory_mb() -> dict[str, float]:
                 ("PrivateUsage", ctypes.c_size_t),
             ]
 
-        pmc = _PMC()
+        class _PE32(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.c_ulong),
+                ("cntUsage", ctypes.c_ulong),
+                ("th32ProcessID", ctypes.c_ulong),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", ctypes.c_ulong),
+                ("cntThreads", ctypes.c_ulong),
+                ("th32ParentProcessID", ctypes.c_ulong),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", ctypes.c_ulong),
+                ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        psapi = ctypes.windll.psapi
+
+        k32.GetCurrentProcess.argtypes = []
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+
+        k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_ulong, ctypes.c_ulong]
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+
+        k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PE32)]
+        k32.Process32FirstW.restype = ctypes.c_int
+
+        k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PE32)]
+        k32.Process32NextW.restype = ctypes.c_int
+
+        k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        k32.OpenProcess.restype = ctypes.c_void_p
+
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+
+        k32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(_MEMORYSTATUSEX)]
+        k32.GlobalMemoryStatusEx.restype = ctypes.c_int
+
+        psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PMC), ctypes.c_ulong]
+        psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+
+        _WIN32_APIS = {
+            "k32": k32,
+            "psapi": psapi,
+            "PMC": _PMC,
+            "PE32": _PE32,
+            "MEMORYSTATUSEX": _MEMORYSTATUSEX,
+            "INVALID_HANDLE": ctypes.c_void_p(-1).value,
+        }
+        return _WIN32_APIS
+
+
+class MemoryBudgetExceededError(RuntimeError):
+    """Raised fail-closed when process or system memory exceeds configured safety thresholds."""
+
+
+def read_process_memory_mb() -> dict[str, float]:
+    """Return actual OS process WorkingSet/RSS, Private bytes, and Peak WorkingSet in MiB."""
+    if sys.platform == "win32":
+        import ctypes
+
+        apis = _init_win32_apis()
+        pmc = apis["PMC"]()
         pmc.cb = ctypes.sizeof(pmc)
-        if psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+        if apis["psapi"].GetProcessMemoryInfo(apis["k32"].GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
             mib = 1024.0 * 1024.0
             return {
                 "working_set_mb": round(float(pmc.WorkingSetSize) / mib, 2),
@@ -81,27 +154,13 @@ def _find_child_pids(root_pid: int) -> list[int]:
         try:
             import ctypes
 
-            k32 = ctypes.windll.kernel32
+            apis = _init_win32_apis()
+            k32 = apis["k32"]
             TH32CS_SNAPPROCESS = 0x00000002
-
-            class _PE32(ctypes.Structure):
-                _fields_ = [
-                    ("dwSize", ctypes.c_ulong),
-                    ("cntUsage", ctypes.c_ulong),
-                    ("th32ProcessID", ctypes.c_ulong),
-                    ("th32DefaultHeapID", ctypes.c_size_t),
-                    ("th32ModuleID", ctypes.c_ulong),
-                    ("cntThreads", ctypes.c_ulong),
-                    ("th32ParentProcessID", ctypes.c_ulong),
-                    ("pcPriClassBase", ctypes.c_long),
-                    ("dwFlags", ctypes.c_ulong),
-                    ("szExeFile", ctypes.c_wchar * 260),
-                ]
-
             snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-            if snap and snap != ctypes.c_void_p(-1).value:
+            if snap and snap != apis["INVALID_HANDLE"]:
                 try:
-                    pe = _PE32()
+                    pe = apis["PE32"]()
                     pe.dwSize = ctypes.sizeof(pe)
                     ok = k32.Process32FirstW(snap, ctypes.byref(pe))
                     while ok:
@@ -153,33 +212,18 @@ def read_process_tree_memory_mb() -> dict[str, Any]:
     if sys.platform == "win32" and child_pids:
         import ctypes
 
-        k32 = ctypes.windll.kernel32
-        psapi = ctypes.windll.psapi
+        apis = _init_win32_apis()
+        k32 = apis["k32"]
+        psapi = apis["psapi"]
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         PROCESS_VM_READ = 0x0010
-
-        class _PMC(ctypes.Structure):
-            _fields_ = [
-                ("cb", ctypes.c_ulong),
-                ("PageFaultCount", ctypes.c_ulong),
-                ("PeakWorkingSetSize", ctypes.c_size_t),
-                ("WorkingSetSize", ctypes.c_size_t),
-                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                ("PagefileUsage", ctypes.c_size_t),
-                ("PeakPagefileUsage", ctypes.c_size_t),
-                ("PrivateUsage", ctypes.c_size_t),
-            ]
-
         mib = 1024.0 * 1024.0
         for pid in child_pids:
             h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, int(pid))
-            if not h:
+            if not h or h == apis["INVALID_HANDLE"]:
                 continue
             try:
-                pmc = _PMC()
+                pmc = apis["PMC"]()
                 pmc.cb = ctypes.sizeof(pmc)
                 if psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
                     tot_ws += float(pmc.WorkingSetSize) / mib
@@ -217,22 +261,10 @@ def read_system_memory_gb() -> dict[str, float]:
     if sys.platform == "win32":
         import ctypes
 
-        class _MEMORYSTATUSEX(ctypes.Structure):
-            _fields_ = [
-                ("dwLength", ctypes.c_ulong),
-                ("dwMemoryLoad", ctypes.c_ulong),
-                ("ullTotalPhys", ctypes.c_ulonglong),
-                ("ullAvailPhys", ctypes.c_ulonglong),
-                ("ullTotalPageFile", ctypes.c_ulonglong),
-                ("ullAvailPageFile", ctypes.c_ulonglong),
-                ("ullTotalVirtual", ctypes.c_ulonglong),
-                ("ullAvailVirtual", ctypes.c_ulonglong),
-                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-            ]
-
-        ms = _MEMORYSTATUSEX()
+        apis = _init_win32_apis()
+        ms = apis["MEMORYSTATUSEX"]()
         ms.dwLength = ctypes.sizeof(ms)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+        if apis["k32"].GlobalMemoryStatusEx(ctypes.byref(ms)):
             gib = 1024.0 ** 3
             return {
                 "total_gb": round(float(ms.ullTotalPhys) / gib, 2),

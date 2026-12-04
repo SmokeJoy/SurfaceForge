@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import faulthandler
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import sys
@@ -11,6 +13,7 @@ import time
 from desktop.runtime_paths import (
     discover_anycubic_slicer_exe,
     get_bundle_root,
+    get_user_data_dir,
     is_frozen,
     resolve_resource_path,
 )
@@ -558,12 +561,29 @@ def _resolve_smoke_isolated_user_data_dir(
 
 
 def main(argv: list[str] | None = None) -> int:
+    multiprocessing.freeze_support()
     args = list(argv) if argv is not None else list(sys.argv[1:])
+
+    # Dedicated isolated engine subprocess entry point (works identically under PyInstaller EXE & python -m)
+    for idx_a, tok in enumerate(args):
+        if tok == "--engine-worker-job" and idx_a + 1 < len(args):
+            from desktop.isolated_engine_worker import run_isolated_engine_job
+
+            return int(run_isolated_engine_job(Path(args[idx_a + 1])))
+
     smoke_ud = _resolve_smoke_isolated_user_data_dir(args)
     if smoke_ud:
         os.environ["SURFACEFORGE_USER_DATA_DIR"] = smoke_ud
         os.environ.setdefault("SURFACEFORGE_NO_DIALOGS", "1")
     logger = setup_studio_logging()
+    bmeta_boot = get_build_metadata()
+    try:
+        fh_dir = get_user_data_dir() / "diagnostics"
+        fh_dir.mkdir(parents=True, exist_ok=True)
+        fh_main = open(fh_dir / f"faulthandler_main_{os.getpid()}.log", "a", encoding="utf-8", errors="replace")
+        faulthandler.enable(file=fh_main, all_threads=True)
+    except Exception:
+        pass
 
     smoke_dir_str = os.environ.get("SURFACEFORGE_BETA_SMOKE_DIR", "").strip()
     univ_smoke_dir_str = os.environ.get("SURFACEFORGE_UNIVERSAL_SMOKE_DIR", "").strip()
@@ -601,7 +621,14 @@ def main(argv: list[str] | None = None) -> int:
     elif demo_pub.is_file():
         proj = StudioProject.load(demo_pub)
 
-    logger.info("Avvio SurfaceForge Studio v%s (project=%s, frozen=%s)", STUDIO_VERSION, proj.name if proj else "default", is_frozen())
+    logger.info(
+        "Avvio SurfaceForge Studio v%s (project=%s, frozen=%s, pid=%d, build_sha=%s)",
+        STUDIO_VERSION,
+        proj.name if proj else "default",
+        is_frozen(),
+        os.getpid(),
+        bmeta_boot.get("build_sha", "unknown"),
+    )
     win = MainWindow(initial_project=proj)
     win.show()
 
@@ -617,4 +644,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     raise SystemExit(main())

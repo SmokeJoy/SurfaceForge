@@ -514,6 +514,50 @@ def _get_thread_compute_runner(program_key: str = "topk"):
     return runner
 
 
+def cleanup_thread_gl_resources() -> None:
+    """Explicitly release thread-local OpenGL compute buffers, shader programs, surface, and context."""
+    cached = getattr(_THREAD_GL, "gamut_ssbo_cache", None)
+    shared = getattr(_THREAD_GL, "shared_ctx_surf_gl", None)
+    runners = getattr(_THREAD_GL, "runners", None)
+    ctx = shared[0] if (shared is not None and len(shared) >= 2) else None
+    surf = shared[1] if (shared is not None and len(shared) >= 2) else None
+
+    if ctx is not None and surf is not None:
+        try:
+            if ctx.makeCurrent(surf):
+                if cached is not None:
+                    try:
+                        cached[1].destroy()
+                    except Exception:
+                        pass
+                if isinstance(runners, dict):
+                    for r in runners.values():
+                        try:
+                            if len(r) >= 4 and r[3] is not None:
+                                r[3].release()
+                        except Exception:
+                            pass
+                try:
+                    ctx.doneCurrent()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    if surf is not None:
+        try:
+            surf.destroy()
+        except Exception:
+            pass
+
+    for attr in ("gamut_ssbo_cache", "runners", "shared_ctx_surf_gl"):
+        if hasattr(_THREAD_GL, attr):
+            try:
+                delattr(_THREAD_GL, attr)
+            except Exception:
+                setattr(_THREAD_GL, attr, None)
+
+
 def gpu_match_lab_to_gamut(
     target_lab_flat: np.ndarray,
     gamut_lab: np.ndarray,
