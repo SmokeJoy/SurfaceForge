@@ -752,7 +752,7 @@ def compute_adaptive_grid_for_region(
     span_v_mm: float,
     *,
     resolution_mm_per_px: float = 1.5,
-    max_grid_cells: int = 16384,
+    max_grid_cells: int | None = None,
     ram_budget_mb: int = 2048,
     tile_size_cells: int = 64,
     min_axis_nodes: int = 16,
@@ -766,11 +766,13 @@ def compute_adaptive_grid_for_region(
     nx_raw = max(min_axis_nodes, int(math.ceil(su / res_req)) + 1)
     ny_raw = max(min_axis_nodes, int(math.ceil(sv / res_req)) + 1)
 
-    # Under spatial tile streaming, CSG runs per bounded tile (~tile_size^2 cells) rather than full-grid
-    # monolithic hex cutters, so global 2D optical/ray buffers scale safely up to 262,144 cells within RAM.
+    # Under spatial tiled partitioning, CSG runs per bounded tile (~tile_size^2 cells) rather than full-grid
+    # monolithic hex cutters. When max_grid_cells is None (default), allow up to 262,144 cells in tiled mode;
+    # when an integer cap is explicitly requested, honor it strictly without silent raising.
     bytes_per_cell = 4096 if allow_tiled_streaming else 12288
     ram_cell_cap = max(256, int((max(128, int(ram_budget_mb)) * 1024 * 1024) // bytes_per_cell))
-    eff_max_cells = max(int(max_grid_cells), 262144) if allow_tiled_streaming else int(max_grid_cells)
+    default_cap = 262144 if allow_tiled_streaming else 16384
+    eff_max_cells = max(256, int(max_grid_cells)) if max_grid_cells is not None else default_cap
     hard_cell_cap = max(256, min(eff_max_cells, ram_cell_cap))
 
     raw_cells = max(1, (nx_raw - 1) * (ny_raw - 1))
@@ -779,8 +781,10 @@ def compute_adaptive_grid_for_region(
         scale_f = math.sqrt(float(hard_cell_cap) / float(raw_cells))
         nx = max(min_axis_nodes, int(math.floor((nx_raw - 1) * scale_f)) + 1)
         ny = max(min_axis_nodes, int(math.floor((ny_raw - 1) * scale_f)) + 1)
+        clamp_reason = "ram_budget_cap" if ram_cell_cap < eff_max_cells else "max_grid_cells_cap"
     else:
         nx, ny = nx_raw, ny_raw
+        clamp_reason = "none"
 
     actual_cells = (nx - 1) * (ny - 1)
     eff_mm_u = su / max(nx - 1, 1)
@@ -788,7 +792,7 @@ def compute_adaptive_grid_for_region(
     tile = max(8, int(tile_size_cells))
     ntx = max(1, int(math.ceil((nx - 1) / tile)))
     nty = max(1, int(math.ceil((ny - 1) / tile)))
-    est_ram_mb = round(actual_cells * 12288.0 / (1024.0 * 1024.0), 2)
+    est_ram_mb = round(actual_cells * float(bytes_per_cell) / (1024.0 * 1024.0), 2)
 
     return {
         "nx": int(nx),
@@ -798,7 +802,11 @@ def compute_adaptive_grid_for_region(
         "effective_mm_per_px_u": round(eff_mm_u, 4),
         "effective_mm_per_px_v": round(eff_mm_v, 4),
         "clamped_by_budget": bool(clamped),
-        "max_grid_cells": int(max_grid_cells),
+        "clamp_reason": clamp_reason,
+        "requested_max_grid_cells": int(max_grid_cells) if max_grid_cells is not None else None,
+        "effective_max_grid_cells": int(eff_max_cells),
+        "hard_cell_cap": int(hard_cell_cap),
+        "max_grid_cells": int(eff_max_cells),
         "ram_budget_mb": int(ram_budget_mb),
         "estimated_ram_mb": est_ram_mb,
         "tile_size_cells": tile,

@@ -69,7 +69,7 @@ class StudioProject:
     custom_printer_bed_xyz_mm: list[float] = field(default_factory=lambda: [255.0, 255.0, 260.0])
     custom_printer_border_mm: float = 2.5
     resolution_mm_per_px: float = 1.5
-    max_grid_cells: int = 16384
+    max_grid_cells: int | None = None
     ram_budget_mb: int = 2048
     decor_regions: list[DecorRegionProjectConfig] = field(default_factory=list)
     region_overlap_policy: str = "reject"  # "reject" | "priority"

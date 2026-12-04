@@ -23,6 +23,7 @@ from PySide6.QtCore import QEventLoop, QPoint, QTimer
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication
 from desktop import STUDIO_VERSION, __version__
+from desktop.build_info import get_build_metadata
 from desktop.logging_utils import setup_studio_logging
 from desktop.main_window import MainWindow
 from desktop.project_io import StudioProject
@@ -332,9 +333,13 @@ def _run_universal_smoke(app: QApplication, win: MainWindow, smoke_dir: Path, lo
     _pump_qt(app, 10)
     win.grab().save(str(smoke_dir / "04_large_388mm_integral_and_plate_prep.png"))
 
+    bmeta = get_build_metadata()
     report = {
         "studio_version": STUDIO_VERSION,
         "core_version": __version__,
+        "build_sha": bmeta["build_sha"],
+        "build_sha_full": bmeta["build_sha_full"],
+        "build_meta_source": bmeta["source"],
         "is_frozen": is_frozen(),
         "oblique_multiregion": {
             "picked_front_faces": len(patch_front),
@@ -487,9 +492,13 @@ def _run_uat_r3_smoke(app: QApplication, win: MainWindow, smoke_dir: Path, logge
     _pump_qt(app, 10)
     _grab_window_with_gl(win).save(str(smoke_dir / "04_comparison_tab.png"))
 
+    bmeta = get_build_metadata()
     report = {
         "studio_version": STUDIO_VERSION,
         "core_version": __version__,
+        "build_sha": bmeta["build_sha"],
+        "build_sha_full": bmeta["build_sha_full"],
+        "build_meta_source": bmeta["source"],
         "is_frozen": is_frozen(),
         "gpu_rendering_active": win.viewport3d.is_gpu_rendering_active(),
         "gpu_renderer_name": win.viewport3d.gpu_renderer_name(),

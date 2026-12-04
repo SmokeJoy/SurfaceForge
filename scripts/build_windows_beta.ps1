@@ -25,8 +25,18 @@ try {
         throw "PyInstaller executable not found at $PyInstallerExe. Run without -SkipSync first."
     }
 
+    $MetaPath = Join-Path $RepoRoot "desktop\_build_meta.json"
+    $GitShaFull = (& git rev-parse HEAD).Trim()
+    $GitShaShort = (& git rev-parse --short HEAD).Trim()
+    $BuildUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    @{
+        build_sha = $GitShaShort
+        build_sha_full = $GitShaFull
+        build_timestamp_utc = $BuildUtc
+    } | ConvertTo-Json | Set-Content -Path $MetaPath -Encoding UTF8
+
     $SpecPath = Join-Path $RepoRoot "packaging\surfaceforge_studio.spec"
-    Write-Host "[SurfaceForge Beta Build] Running PyInstaller on $SpecPath ..."
+    Write-Host "[SurfaceForge Beta Build] Running PyInstaller on $SpecPath (build_sha=$GitShaShort)..."
     & $PyInstallerExe --noconfirm --clean $SpecPath
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller build failed with exit code $LASTEXITCODE"
@@ -54,8 +64,12 @@ try {
     Write-Host "[SurfaceForge Beta Build] SUCCESS"
     Write-Host "  Bundle dir : $BundleDir"
     Write-Host "  Executable : $TargetExe"
+    Write-Host "  Build SHA  : $GitShaShort ($GitShaFull)"
     Write-Host "  Files      : $FileCount"
     Write-Host "  SHA256     : $Hash"
 } finally {
+    if ($MetaPath -and (Test-Path $MetaPath)) {
+        Remove-Item $MetaPath -Force -ErrorAction SilentlyContinue
+    }
     Pop-Location
 }

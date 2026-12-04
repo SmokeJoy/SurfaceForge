@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 import trimesh
 
 from desktop import STUDIO_VERSION, __version__
+from desktop.build_info import get_build_metadata
 from desktop.calibration_tab import CalibrationTabWidget
 from desktop.project_io import DecorRegionProjectConfig, FilamentSlotConfig, StudioProject
 from desktop.runtime_paths import (
@@ -130,7 +131,10 @@ class MainWindow(QMainWindow):
 
     def __init__(self, initial_project: StudioProject | None = None) -> None:
         super().__init__()
-        self.setWindowTitle(f"NoLimits3D SurfaceForge Studio v{STUDIO_VERSION} (Core {__version__})")
+        self.build_meta = get_build_metadata()
+        self.setWindowTitle(
+            f"NoLimits3D SurfaceForge Studio v{STUDIO_VERSION} (Core {__version__} · build {self.build_meta['build_sha']})"
+        )
         icon_p = resolve_resource_path("desktop/assets/surfaceforge_icon.ico")
         if icon_p.is_file():
             self.setWindowIcon(QIcon(str(icon_p)))

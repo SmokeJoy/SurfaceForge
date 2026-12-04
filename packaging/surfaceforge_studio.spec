@@ -14,6 +14,9 @@ datas = [
     (str(ROOT / "desktop" / "assets"), "desktop/assets"),
     (str(ROOT / "calibration" / "coupon_v2"), "calibration/coupon_v2"),
 ]
+build_meta_file = ROOT / "desktop" / "_build_meta.json"
+if build_meta_file.is_file():
+    datas.append((str(build_meta_file), "desktop"))
 binaries = []
 hiddenimports = []
 

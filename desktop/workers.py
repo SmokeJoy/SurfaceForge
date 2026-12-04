@@ -459,7 +459,8 @@ class EngineRunWorker(QThread):
                     )
 
                 res_mm_px = getattr(self.project, "resolution_mm_per_px", None)
-                max_cells = int(getattr(self.project, "max_grid_cells", 16384))
+                raw_max_cells = getattr(self.project, "max_grid_cells", None)
+                max_cells = int(raw_max_cells) if raw_max_cells is not None else None
                 ram_mb = int(getattr(self.project, "ram_budget_mb", 2048))
 
                 if raw_decor_regions:
