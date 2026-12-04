@@ -1,0 +1,242 @@
+{
+  "benchmark_kind": "PROCEDURAL_EQUIVALENT_1_62M_DENSE_CURVED_SHELL",
+  "private_ps5_cad_mounted": false,
+  "mesh_stats": {
+    "vertices": 811200,
+    "faces": 1622396,
+    "extents_mm": [
+      40.02,
+      261.1,
+      387.9
+    ],
+    "rear_clips_count": 15,
+    "picked_patch_faces": 808602
+  },
+  "compute_devices": {
+    "cpu_threads": 12,
+    "ram_total_gb": 31.29,
+    "ram_available_gb": 3.55,
+    "gpu_detected": true,
+    "gpu_name": "NVIDIA GeForce RTX 4060",
+    "vram_total_mb": 8188.0,
+    "vram_free_mb": 3305.0,
+    "gl33_available": true,
+    "gl43_compute_available": true,
+    "gl_version": "4.3.0 NVIDIA 617.42",
+    "fallback_reason": ""
+  },
+  "lut_benchmark_65536px": {
+    "backend_used": "gpu_opengl_compute",
+    "gpu_dispatch_verified": true,
+    "cpu_numpy_s": 0.3449,
+    "gpu_compute_s": 0.4047,
+    "exact_state_match_pct": 100.0,
+    "max_rgb_diff": 0.0,
+    "dispatch_info": {
+      "chunk_count": 1,
+      "est_vram_mb": 0.06
+    }
+  },
+  "engine_results": {
+    "gate_passed": true,
+    "region_audit": [
+      {
+        "region_name": "FrontPanel_UAT_R3",
+        "face_count": 808602,
+        "projection_mode": "planar_local",
+        "angular_span_deg": 21.66,
+        "span_uv_mm": [
+          387.9,
+          261.1
+        ],
+        "undecoratable_faces": 0,
+        "grid_info": {
+          "nx": 157,
+          "ny": 106,
+          "cell_count": 16380,
+          "requested_mm_per_px": 2.5,
+          "effective_mm_per_px_u": 2.4865,
+          "effective_mm_per_px_v": 2.4867,
+          "clamped_by_budget": false,
+          "max_grid_cells": 16384,
+          "ram_budget_mb": 2048,
+          "estimated_ram_mb": 191.95,
+          "tile_size_cells": 64,
+          "tile_grid": [
+            3,
+            2
+          ],
+          "tile_count": 6
+        },
+        "selected_valid_cells": 15862,
+        "paint_cells": 15862,
+        "unpaintable_cells": 0,
+        "painted_coverage_pct": 100.0,
+        "low_coverage_warning": false,
+        "ambiguous_rays": 0,
+        "overlap_resolved_mm3": 0.0,
+        "post_clamp_mean_delta_e_2000": 8.2706,
+        "post_clamp_ssim": 0.9107
+      }
+    ],
+    "unselected_faces_intact": true,
+    "metrics_simulated": {
+      "mean_delta_e_2000": 8.2706,
+      "p95_delta_e_2000": 15.3914,
+      "ssim": 0.9107
+    },
+    "collision_audit": {
+      "original_volume_cm3": 405.1228,
+      "structural_core_volume_cm3": 293.2345,
+      "decorative_materials_volume_cm3": 111.8882,
+      "volume_conservation_error_pct": 0.0,
+      "missing_from_orig_mm3": -1.541762977636779e-06,
+      "excess_outside_orig_mm3": 2.746666619272093e-10,
+      "symmetric_diff_mm3": -1.5414883109748518e-06,
+      "max_core_material_overlap_mm3": 2.71282996067157e-13,
+      "max_material_material_overlap_mm3": 0.0,
+      "total_pairwise_overlap_mm3": 1.1587841541564243e-13,
+      "min_protected_region_retention_pct": 100.0,
+      "protected_regions": [],
+      "all_watertight": true,
+      "gate_passed": true,
+      "gate_failures": [],
+      "collision_free_and_complementary": true,
+      "unselected_faces_audit": {
+        "unselected_face_count": 813794,
+        "interior_unselected_faces": 808602,
+        "checked_unselected_faces": 12069,
+        "max_deviation_mm": 0.0,
+        "carved_violations": 0,
+        "unselected_faces_intact": true
+      }
+    },
+    "thickness_audit": {
+      "valid_surface_cells": 15862,
+      "ambiguous_rejected_rays": 0,
+      "zero_carve_thin_wall_nodes": 0,
+      "thin_wall_fallback_cells": 0,
+      "thin_wall_excluded_cells": 0,
+      "fallback_mode": "direct_color",
+      "min_structural_wall_mm": 1.6,
+      "wall_thickness_median_mm": 3.912,
+      "residual_core_wall": {
+        "checked_carved_cells": 15862,
+        "min_residual_perp_wall_mm": 2.6286,
+        "violations": 0
+      }
+    }
+  },
+  "threemf_streaming_validation": {
+    "size_mb": 22.84,
+    "xml_mesh_objects": 6,
+    "reloaded_geometries": 6,
+    "total_reloaded_triangles": 1760042
+  },
+  "resource_profile": {
+    "total_elapsed_s": 158.902,
+    "cpu_threads_logical": 12,
+    "peak_process_ws_mb": 3710.98,
+    "peak_process_private_mb": 2869.03,
+    "min_sys_avail_gb": 2.56,
+    "sys_total_gb": 31.29,
+    "gpu_name": "NVIDIA GeForce RTX 4060",
+    "peak_vram_used_mb": 4650.0,
+    "vram_total_mb": 8188.0,
+    "stages": [
+      {
+        "stage": "fixture_generate_1_62m",
+        "dt_s": 0.7834,
+        "backend": "cpu",
+        "working_set_mb": 480.24,
+        "private_mb": 1165.2,
+        "peak_working_set_mb": 699.08,
+        "sys_avail_gb": 3.62,
+        "vram_used_mb": 4640.0,
+        "vram_total_mb": 8188.0,
+        "notes": ""
+      },
+      {
+        "stage": "selection_index_csr_bvh",
+        "dt_s": 0.0001,
+        "backend": "cpu",
+        "working_set_mb": 482.01,
+        "private_mb": 1166.76,
+        "peak_working_set_mb": 699.08,
+        "sys_avail_gb": 3.62,
+        "vram_used_mb": 4640.0,
+        "vram_total_mb": 8188.0,
+        "notes": ""
+      },
+      {
+        "stage": "pick_and_grow_patch",
+        "dt_s": 12.6077,
+        "backend": "cpu",
+        "working_set_mb": 1072.54,
+        "private_mb": 1792.68,
+        "peak_working_set_mb": 1213.39,
+        "sys_avail_gb": 3.61,
+        "vram_used_mb": 4640.0,
+        "vram_total_mb": 8188.0,
+        "notes": ""
+      },
+      {
+        "stage": "manifold_build",
+        "dt_s": 0.3958,
+        "backend": "cpu",
+        "working_set_mb": 1155.38,
+        "private_mb": 1881.29,
+        "peak_working_set_mb": 1829.88,
+        "sys_avail_gb": 3.52,
+        "vram_used_mb": 4650.0,
+        "vram_total_mb": 8188.0,
+        "notes": ""
+      },
+      {
+        "stage": "region_FrontPanel_UAT_R3",
+        "dt_s": 49.8129,
+        "backend": "gpu_opengl_compute",
+        "working_set_mb": 2164.95,
+        "private_mb": 2869.03,
+        "peak_working_set_mb": 2809.95,
+        "sys_avail_gb": 2.56,
+        "vram_used_mb": 4636.0,
+        "vram_total_mb": 8188.0,
+        "notes": ""
+      },
+      {
+        "stage": "export_integral_3mf_1_62m",
+        "dt_s": 52.4221,
+        "backend": "cpu",
+        "working_set_mb": 2104.59,
+        "private_mb": 2803.57,
+        "peak_working_set_mb": 3710.98,
+        "sys_avail_gb": 3.4,
+        "vram_used_mb": 4636.0,
+        "vram_total_mb": 8188.0,
+        "notes": ""
+      },
+      {
+        "stage": "validate_streaming_3mf_1_62m",
+        "dt_s": 16.6249,
+        "backend": "cpu",
+        "working_set_mb": 1925.98,
+        "private_mb": 2624.64,
+        "peak_working_set_mb": 3710.98,
+        "sys_avail_gb": 3.6,
+        "vram_used_mb": 4636.0,
+        "vram_total_mb": 8188.0,
+        "notes": ""
+      }
+    ]
+  },
+  "budget_warnings": [
+    "[fixture_generate] RAM sistema libera sotto riserva consigliata (3.62 GB < 6.0 GB).",
+    "[selection_index] RAM sistema libera sotto riserva consigliata (3.62 GB < 6.0 GB).",
+    "[after_manifold_build] RAM sistema libera sotto riserva consigliata (3.52 GB < 6.0 GB).",
+    "[raycast_chunk] RAM sistema libera sotto riserva consigliata (3.11 GB < 6.0 GB).",
+    "[raycast_chunk] RAM sistema libera sotto riserva consigliata (3.10 GB < 6.0 GB).",
+    "[region_FrontPanel_UAT_R3_pre_postclamp] RAM sistema libera sotto riserva consigliata (2.87 GB < 6.0 GB).",
+    "[post_export] RAM sistema libera sotto riserva consigliata (3.41 GB < 6.0 GB)."
+  ]
+}

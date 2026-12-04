@@ -1,0 +1,115 @@
+{
+  "studio_version": "0.2 Beta Candidate",
+  "core_version": "0.7.1b1",
+  "is_frozen": true,
+  "engine_used": "nondestructive_boolean",
+  "is_functional_printable": true,
+  "exported_3mf_count": 1,
+  "exported_3mf_names": [
+    "studio_nondestructive_export.3mf"
+  ],
+  "metrics": {
+    "mean_delta_e_2000": 7.5516,
+    "p95_delta_e_2000": 24.6956,
+    "roi_mean_delta_e_2000": 8.6039,
+    "ssim": 0.7417
+  },
+  "collision_audit": {
+    "all_watertight": true,
+    "collision_free_and_complementary": true,
+    "decorative_materials_volume_cm3": 10.1712,
+    "excess_outside_orig_mm3": 6.030332483364376e-14,
+    "gate_failures": [],
+    "gate_passed": true,
+    "max_core_material_overlap_mm3": 2.6497630045002607e-14,
+    "max_material_material_overlap_mm3": 2.192690473634684e-15,
+    "min_protected_region_retention_pct": 100.0,
+    "missing_from_orig_mm3": 9.110420751134995e-14,
+    "original_volume_cm3": 37.6827,
+    "protected_regions": [],
+    "structural_core_volume_cm3": 27.5115,
+    "symmetric_diff_mm3": 1.514075323449937e-13,
+    "total_pairwise_overlap_mm3": 1.6699800044336563e-14,
+    "volume_conservation_error_pct": 0.0
+  },
+  "thickness_audit": {
+    "ambiguous_rejected_rays": 0,
+    "fallback_mode": "direct_color",
+    "min_structural_wall_mm": 1.6,
+    "residual_core_wall": {
+      "checked_carved_cells": 4941,
+      "min_residual_perp_wall_mm": 2.443,
+      "violations": 0
+    },
+    "thin_wall_excluded_cells": 0,
+    "thin_wall_fallback_cells": 0,
+    "valid_surface_cells": 4941,
+    "wall_thickness_median_mm": 3.583,
+    "zero_carve_thin_wall_nodes": 0
+  },
+  "smart_hybrid_stats": {
+    "bg_cells": 4116,
+    "config_name": "SMART_QUALITY",
+    "optimization_honesty_note": "Euristico pre-booleano su bucket Z di superficie; il costo per sezioni piane esatte e' calcolato a posteriori sui solidi finali (stima, non ottimizzazione globale esatta).",
+    "optimization_method": "heuristic_surface_z_bucket_pruning",
+    "pruned_bg_layer_slots": 19,
+    "reassigned_bg_cells": 3011,
+    "roi_cells": 825,
+    "roi_defined": true,
+    "top_bg_slots": [
+      0,
+      1,
+      2,
+      3,
+      6
+    ]
+  },
+  "pareto_candidates": [
+    {
+      "name": "P0_BASELINE",
+      "roi_or_global_delta_e": 9.8136,
+      "global_delta_e": 7.4023,
+      "estimated_total_swaps": 222,
+      "gate_passed": true,
+      "is_pareto_nondominated": true
+    },
+    {
+      "name": "SMART_QUALITY",
+      "roi_or_global_delta_e": 9.8215,
+      "global_delta_e": 7.7714,
+      "estimated_total_swaps": 155,
+      "gate_passed": true,
+      "is_pareto_nondominated": true
+    },
+    {
+      "name": "SMART_BALANCED",
+      "roi_or_global_delta_e": 9.8876,
+      "global_delta_e": 9.4262,
+      "estimated_total_swaps": 129,
+      "gate_passed": true,
+      "is_pareto_nondominated": true
+    },
+    {
+      "name": "SMART_FAST",
+      "roi_or_global_delta_e": 9.828,
+      "global_delta_e": 10.6663,
+      "estimated_total_swaps": 116,
+      "gate_passed": true,
+      "is_pareto_nondominated": true
+    }
+  ],
+  "slicer_offline": {
+    "executed": true,
+    "module_count": 1,
+    "total_time_normal": "8h 38m 43s",
+    "tool_changes": 149,
+    "total_slicer_filament_g": 68.09,
+    "all_slot_verifications_passed": true,
+    "all_dialects_supported": true
+  },
+  "screenshots": [
+    "01_beta_main_window.png",
+    "02_beta_uv_roi_overlay.png",
+    "03_beta_pareto_and_slicer_report.png"
+  ]
+}

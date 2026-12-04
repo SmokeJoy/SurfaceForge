@@ -145,6 +145,12 @@ def analyze_gcode_breakdown(gcode_path: Path) -> dict[str, object]:
         "est_swap_overhead_s": est_swap_overhead_s,
         "est_motion_and_extrusion_s": est_extrude_plus_travel_s,
         "active_tools": sorted(base.get("per_extruder_model_net", {}).keys()),
+        "dialect_status": base.get("dialect_status", "SUPPORTED"),
+        "dialect_supported": base.get("dialect_supported", True),
+        "dialect_issues": base.get("dialect_issues", []),
+        "metrics_valid": base.get("metrics_valid", True),
+        "extrusion_mode": base.get("extrusion_mode", "IMPLICIT_RELATIVE"),
+        "unrecognized_tools": base.get("unrecognized_tools", []),
     }
 
 

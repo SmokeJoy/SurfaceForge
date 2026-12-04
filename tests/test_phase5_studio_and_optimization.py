@@ -88,7 +88,7 @@ def test_studio_project_io_and_headless_gui_pipeline(tmp_path: Path, monkeypatch
     monkeypatch.setenv("SURFACEFORGE_NO_EXEC", "1")
 
     proj = StudioProject.default_vice_city_8slot()
-    proj.model_path = ""  # use built-in wavy demo fixture
+    proj.model_path = str(ROOT / "examples" / "shell_with_clips_fixture.stl")
     proj.image_path = str(ROOT / "examples" / "demo_sunset_geometric_artwork.png")
     proj.output_dir = str(tmp_path / "studio_out")
     sfproj_path = tmp_path / "test.sfproj.json"

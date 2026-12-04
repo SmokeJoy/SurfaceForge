@@ -1,0 +1,243 @@
+{
+  "fixture": "make_dense_curved_shell_1_6m_fixture",
+  "private_ps5_stl_status": "ABSENT_FROM_WORKSPACE_AND_UNMOUNTED (user runs local retest on rebuilt EXE)",
+  "faces": 1622396,
+  "extents_mm": [
+    40.02,
+    261.1,
+    387.9
+  ],
+  "selected_front_faces": 808602,
+  "gpu_info": {
+    "available": true,
+    "name": "NVIDIA GeForce RTX 4060",
+    "used_mb": 4520.0,
+    "total_mb": 8188.0,
+    "free_mb": 3437.0,
+    "util_pct": 12.0
+  },
+  "system_memory": {
+    "total_gb": 31.29,
+    "available_gb": 7.89,
+    "load_pct": 74.0
+  },
+  "process_tree_end": {
+    "self_working_set_mb": 1095.33,
+    "self_private_mb": 1861.79,
+    "tree_working_set_mb": 1095.33,
+    "tree_private_mb": 1861.79,
+    "child_process_count": 0
+  },
+  "staged_benchmarks": [
+    {
+      "stage": "Stage_A_2.5mm",
+      "requested_mm_per_px": 2.5,
+      "effective_mm_per_px_u": 2.4865,
+      "effective_mm_per_px_v": 2.4867,
+      "grid_shape": [
+        null,
+        null
+      ],
+      "clamped_by_budget": false,
+      "elapsed_s": 103.381,
+      "peak_process_ws_mb": 3472.35,
+      "peak_process_private_mb": 2651.11,
+      "process_tree_ws_mb": 1539.28,
+      "peak_vram_mb": null,
+      "low_memory_mode": false,
+      "optical_backend_info": {
+        "requested": "cpu",
+        "actual_backend": "cpu_numpy",
+        "fallback_triggered": false,
+        "reason": "Selezionato manualmente CPU NumPy"
+      },
+      "per_stage_backends": {
+        "manifold_build": "cpu",
+        "region_DenseFront": "gpu_force"
+      },
+      "gate_passed": true,
+      "gate_failures": [],
+      "symmetric_diff_mm3": 2.7470199559484294e-10,
+      "max_core_material_overlap_mm3": 1.6679713166212196e-13,
+      "min_residual_perp_wall_mm": 2.8468,
+      "residual_wall_violations": 0,
+      "painted_coverage_pct": 100.0,
+      "coverage_metric_scope": "sampled_valid_grid_cells_not_exhaustive_triangles",
+      "unselected_faces_intact": true,
+      "unselected_audit_scope": "bounded_face_sample_not_per_clip_certification",
+      "metrics_simulated": {
+        "mean_delta_e_2000": 10.8708,
+        "p95_delta_e_2000": 43.9628,
+        "ssim": 0.8752
+      }
+    },
+    {
+      "stage": "Stage_B_1.5mm",
+      "requested_mm_per_px": 1.5,
+      "effective_mm_per_px_u": 1.4977,
+      "effective_mm_per_px_v": 1.492,
+      "grid_shape": [
+        null,
+        null
+      ],
+      "clamped_by_budget": false,
+      "elapsed_s": 146.296,
+      "peak_process_ws_mb": 3606.04,
+      "peak_process_private_mb": 2753.6,
+      "process_tree_ws_mb": 1658.77,
+      "peak_vram_mb": null,
+      "low_memory_mode": true,
+      "optical_backend_info": {
+        "requested": "cpu",
+        "actual_backend": "cpu_numpy",
+        "fallback_triggered": false,
+        "reason": "Selezionato manualmente CPU NumPy"
+      },
+      "per_stage_backends": {
+        "manifold_build": "cpu",
+        "region_DenseFront": "gpu_force"
+      },
+      "gate_passed": true,
+      "gate_failures": [],
+      "symmetric_diff_mm3": 2.742948099361433e-10,
+      "max_core_material_overlap_mm3": 5.075215590941585e-14,
+      "min_residual_perp_wall_mm": 2.8461,
+      "residual_wall_violations": 0,
+      "painted_coverage_pct": 100.0,
+      "coverage_metric_scope": "sampled_valid_grid_cells_not_exhaustive_triangles",
+      "unselected_faces_intact": true,
+      "unselected_audit_scope": "bounded_face_sample_not_per_clip_certification",
+      "metrics_simulated": {
+        "mean_delta_e_2000": 10.6544,
+        "p95_delta_e_2000": 43.8317,
+        "ssim": 0.9282
+      }
+    },
+    {
+      "stage": "Stage_C_1.0mm",
+      "requested_mm_per_px": 1.0,
+      "effective_mm_per_px_u": 0.9997,
+      "effective_mm_per_px_v": 0.9966,
+      "grid_shape": [
+        null,
+        null
+      ],
+      "clamped_by_budget": false,
+      "elapsed_s": 243.264,
+      "peak_process_ws_mb": 4675.47,
+      "peak_process_private_mb": 2927.05,
+      "process_tree_ws_mb": 1820.25,
+      "peak_vram_mb": null,
+      "low_memory_mode": true,
+      "optical_backend_info": {
+        "requested": "cpu",
+        "actual_backend": "cpu_numpy",
+        "fallback_triggered": false,
+        "reason": "Selezionato manualmente CPU NumPy"
+      },
+      "per_stage_backends": {
+        "manifold_build": "cpu",
+        "region_DenseFront": "gpu_force"
+      },
+      "gate_passed": true,
+      "gate_failures": [],
+      "symmetric_diff_mm3": 2.7430666410520434e-10,
+      "max_core_material_overlap_mm3": 1.718824328743665e-14,
+      "min_residual_perp_wall_mm": 2.8453,
+      "residual_wall_violations": 0,
+      "painted_coverage_pct": 100.0,
+      "coverage_metric_scope": "sampled_valid_grid_cells_not_exhaustive_triangles",
+      "unselected_faces_intact": true,
+      "unselected_audit_scope": "bounded_face_sample_not_per_clip_certification",
+      "metrics_simulated": {
+        "mean_delta_e_2000": 10.5386,
+        "p95_delta_e_2000": 43.7921,
+        "ssim": 0.942
+      }
+    }
+  ],
+  "optics_ciede2000_crossover": [
+    {
+      "resolution": "128x128",
+      "pixels": 16384,
+      "cpu_s": 0.1233,
+      "gpu_s": 0.003,
+      "speedup_x": 41.1,
+      "actual_gpu_backend": "gpu_opengl_compute",
+      "exact_match_pct": 100.0,
+      "est_vram_mb": 0.32
+    },
+    {
+      "resolution": "256x256",
+      "pixels": 65536,
+      "cpu_s": 0.3153,
+      "gpu_s": 0.0071,
+      "speedup_x": 44.41,
+      "actual_gpu_backend": "gpu_opengl_compute",
+      "exact_match_pct": 100.0,
+      "est_vram_mb": 1.25
+    },
+    {
+      "resolution": "512x512",
+      "pixels": 262144,
+      "cpu_s": 1.4432,
+      "gpu_s": 0.1085,
+      "speedup_x": 13.3,
+      "actual_gpu_backend": "gpu_opengl_compute",
+      "exact_match_pct": 100.0,
+      "est_vram_mb": 5.0
+    }
+  ],
+  "mesh_normals_areas_1_62m": {
+    "faces": 1622396,
+    "cpu_s": 0.2355,
+    "gpu_s": 0.1062,
+    "speedup_x": 2.22,
+    "actual_gpu_backend": "gpu_opengl_compute",
+    "max_normal_diff": 1.7881393432617188e-07,
+    "max_area_diff": 5.960464477539063e-08,
+    "est_vram_mb": 28.38
+  },
+  "three_cycle_load_select_release": {
+    "baseline_ws_mb": 1093.39,
+    "after_cycles_ws_mb": [
+      1096.33,
+      1098.33,
+      1095.33
+    ],
+    "net_growth_after_3_cycles_mb": 1.94
+  },
+  "total_benchmark_elapsed_s": 520.88,
+  "smart_hybrid_gpu_end_to_end": {
+    "stage": "Stage_A_2.5mm_smart_hybrid_gpu",
+    "requested_mm_per_px": 2.5,
+    "effective_mm_per_px_u": 2.4865,
+    "effective_mm_per_px_v": 2.4867,
+    "grid_shape": [
+      157,
+      106
+    ],
+    "clamped_by_budget": false,
+    "elapsed_s": 84.406,
+    "peak_process_ws_mb": 3547.66,
+    "process_tree_ws_mb": 1616.16,
+    "optical_backend_info": {
+      "requested": "gpu_force",
+      "backend": "gpu_opengl_compute",
+      "actual_backend": "gpu_opengl_compute",
+      "fallback_triggered": false,
+      "workload_ops": 3800160,
+      "crossover_ops": 500000,
+      "reason": "GPU OpenGL 4.3 Compute forzata su NVIDIA GeForce RTX 4060",
+      "chunk_count": 1,
+      "est_vram_mb": 0.32
+    },
+    "gate_passed": true,
+    "symmetric_diff_mm3": 2.7470199559484294e-10,
+    "metrics_simulated": {
+      "mean_delta_e_2000": 10.8708,
+      "p95_delta_e_2000": 43.9628,
+      "ssim": 0.8752
+    }
+  }
+}

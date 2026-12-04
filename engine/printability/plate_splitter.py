@@ -11,6 +11,8 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.spatial import ConvexHull
 
+from engine.printability.printer_profile import DEFAULT_KOBRA3_PROFILE, PrinterProfile
+
 
 KOBRA3_BED_SIZE_MM: tuple[float, float] = (255.0, 255.0)
 KOBRA3_EXCLUDE_BORDER_MM: float = 2.5
@@ -33,6 +35,9 @@ class PlateFitResult:
     prime_tower_slot_mm: tuple[float, float, float, float] | None  # (x0, y0, x1, y1)
     min_clearance_mm: float
     reason: str
+    placement_translation_xy_mm: tuple[float, float] = (0.0, 0.0)
+    placed_bounds_xy_mm: tuple[float, float, float, float] | None = None
+    prime_tower_origin_xy_mm: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -84,34 +89,134 @@ def _segments_intersect_or_rect_overlaps_poly(
     return True
 
 
+def _point_to_segment_dist(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    dx, dy = bx - ax, by - ay
+    l2 = dx * dx + dy * dy
+    if l2 <= 1e-18:
+        return float(np.hypot(px - ax, py - ay))
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
+    proj_x = ax + t * dx
+    proj_y = ay + t * dy
+    return float(np.hypot(px - proj_x, py - proj_y))
+
+
+def _min_distance_poly_to_rect(
+    poly: np.ndarray,
+    rect: tuple[float, float, float, float],
+) -> float:
+    """Exact minimum Euclidean distance between a 2D convex polygon and an axis-aligned rectangle."""
+    if _segments_intersect_or_rect_overlaps_poly(rect, poly):
+        return 0.0
+    x0, y0, x1, y1 = rect
+    rect_corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    rect_edges = [
+        (x0, y0, x1, y0),
+        (x1, y0, x1, y1),
+        (x1, y1, x0, y1),
+        (x0, y1, x0, y0),
+    ]
+    n_p = len(poly)
+    min_d = float("inf")
+    for cx, cy in rect_corners:
+        for i in range(n_p):
+            p0 = poly[i]
+            p1 = poly[(i + 1) % n_p]
+            d = _point_to_segment_dist(cx, cy, float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1]))
+            if d < min_d:
+                min_d = d
+    for vx, vy in poly:
+        fx, fy = float(vx), float(vy)
+        for ex0, ey0, ex1, ey1 in rect_edges:
+            d = _point_to_segment_dist(fx, fy, ex0, ey0, ex1, ey1)
+            if d < min_d:
+                min_d = d
+    return float(min_d)
+
+
 def _find_prime_tower_slot(
     placed_hull: np.ndarray,
     brim_mm: float,
     prime_tower_mm: tuple[float, float],
     clearance_mm: float = 4.0,
+    printer_profile: PrinterProfile | None = None,
 ) -> tuple[float, float, float, float] | None:
-    """Check 4 usable bed corners for a collision-free prime-tower slot."""
+    """Check 4 usable bed corners using exact Euclidean polygon-to-rect clearance >= brim + clearance."""
+    prof = printer_profile or DEFAULT_KOBRA3_PROFILE
     tw, th = prime_tower_mm
     pad = brim_mm + clearance_mm
-    umin = KOBRA3_USABLE_MIN_MM + 5.0
-    umax = KOBRA3_USABLE_MAX_MM - 5.0
-
-    # Expand hull outward from its centroid by `pad` safely via radial inflation
-    c = placed_hull.mean(axis=0)
-    vecs = placed_hull - c
-    norms = np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-6)
-    inflated = placed_hull + vecs / norms * pad
+    # Reserve 10 mm inside usable bed to accommodate prime_tower_brim_width + cone clearance
+    ux_min = prof.usable_min_x_mm + 10.0
+    ux_max = prof.usable_max_x_mm - 10.0
+    uy_min = prof.usable_min_y_mm + 10.0
+    uy_max = prof.usable_max_y_mm - 10.0
+    if (ux_max - ux_min) < tw or (uy_max - uy_min) < th:
+        return None
 
     candidates = [
-        (umax - tw, umax - th, umax, umax),  # top-right
-        (umin, umax - th, umin + tw, umax),  # top-left
-        (umax - tw, umin, umax, umin + th),  # bottom-right
-        (umin, umin, umin + tw, umin + th),  # bottom-left
+        (ux_max - tw, uy_max - th, ux_max, uy_max),  # top-right
+        (ux_min, uy_max - th, ux_min + tw, uy_max),  # top-left
+        (ux_max - tw, uy_min, ux_max, uy_min + th),  # bottom-right
+        (ux_min, uy_min, ux_min + tw, uy_min + th),  # bottom-left
     ]
     for rect in candidates:
-        if not _segments_intersect_or_rect_overlaps_poly(rect, inflated):
-            return tuple(round(v, 2) for v in rect)
+        if _min_distance_poly_to_rect(placed_hull, rect) >= pad - 1e-6:
+            return tuple(round(v, 4) for v in rect)  # type: ignore[return-value]
     return None
+
+
+def verify_bed_layout_and_tower_clearance(
+    points_xy: np.ndarray,
+    z_min_mm: float,
+    z_max_mm: float,
+    prime_tower_slot_mm: tuple[float, float, float, float] | None,
+    *,
+    brim_mm: float = 5.0,
+    clearance_mm: float = 4.0,
+    printer_profile: PrinterProfile | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify actual exported/reloaded bed bounds, Z envelope, tower bounds, and exact Euclidean clearance."""
+    prof = printer_profile or DEFAULT_KOBRA3_PROFILE
+    failures: list[str] = []
+    pts = np.asarray(points_xy, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 2 or len(pts) < 3:
+        return False, ["Empty or invalid XY geometry for bed layout verification."]
+
+    ux_min_b = prof.usable_min_x_mm + brim_mm
+    ux_max_b = prof.usable_max_x_mm - brim_mm
+    uy_min_b = prof.usable_min_y_mm + brim_mm
+    uy_max_b = prof.usable_max_y_mm - brim_mm
+    xmin, ymin = float(pts[:, 0].min()), float(pts[:, 1].min())
+    xmax, ymax = float(pts[:, 0].max()), float(pts[:, 1].max())
+    if xmin < ux_min_b - 1e-3 or xmax > ux_max_b + 1e-3 or ymin < uy_min_b - 1e-3 or ymax > uy_max_b + 1e-3:
+        failures.append(
+            f"Placed XY bounds ({xmin:.3f},{ymin:.3f})..({xmax:.3f},{ymax:.3f}) violate usable+brim "
+            f"[{ux_min_b:.1f},{ux_max_b:.1f}]x[{uy_min_b:.1f},{uy_max_b:.1f}] ({prof.name})."
+        )
+    if z_min_mm < -1e-3 or z_max_mm > prof.max_z_mm + 1e-3:
+        failures.append(f"Z envelope [{z_min_mm:.3f}, {z_max_mm:.3f}] exceeds [0, {prof.max_z_mm:.1f}] ({prof.name}).")
+
+    if prime_tower_slot_mm is None:
+        failures.append("Missing verified prime_tower_slot_mm.")
+    else:
+        tx0, ty0, tx1, ty1 = prime_tower_slot_mm
+        if (
+            tx0 < prof.usable_min_x_mm - 1e-3
+            or ty0 < prof.usable_min_y_mm - 1e-3
+            or tx1 > prof.usable_max_x_mm + 1e-3
+            or ty1 > prof.usable_max_y_mm + 1e-3
+        ):
+            failures.append(
+                f"Prime tower {prime_tower_slot_mm} outside usable bed "
+                f"[{prof.usable_min_x_mm},{prof.usable_max_x_mm}]x[{prof.usable_min_y_mm},{prof.usable_max_y_mm}]."
+            )
+        hull = ConvexHull(pts)
+        hull_pts = pts[hull.vertices]
+        dist = _min_distance_poly_to_rect(hull_pts, prime_tower_slot_mm)
+        req_dist = brim_mm + clearance_mm
+        if dist < req_dist - 1e-3:
+            failures.append(f"Prime tower clearance {dist:.4f} mm < required {req_dist:.2f} mm (brim+clearance).")
+
+    return len(failures) == 0, failures
 
 
 def evaluate_plate_fit(
@@ -121,8 +226,10 @@ def evaluate_plate_fit(
     brim_mm: float = 5.0,
     prime_tower_mm: tuple[float, float] = (35.0, 35.0),
     angle_step_deg: float = 2.5,
+    printer_profile: PrinterProfile | None = None,
 ) -> PlateFitResult:
-    """Evaluate whether a 2D polygon footprint (+brim +prime tower) fits Kobra 3 bed."""
+    """Evaluate whether a 2D polygon footprint (+brim +prime tower) fits the configured printer bed."""
+    prof = printer_profile or DEFAULT_KOBRA3_PROFILE
     pts = np.asarray(points_xy, dtype=np.float64)
     if pts.ndim != 2 or pts.shape[1] != 2 or len(pts) < 3:
         return PlateFitResult(
@@ -131,7 +238,7 @@ def evaluate_plate_fit(
             aabb_unrotated_xy_mm=(0.0, 0.0),
             rotated_span_xy_mm=(0.0, 0.0),
             hull_area_mm2=0.0,
-            usable_bed_mm=(KOBRA3_USABLE_SPAN_MM, KOBRA3_USABLE_SPAN_MM),
+            usable_bed_mm=(prof.usable_span_x_mm, prof.usable_span_y_mm),
             prime_tower_slot_mm=None,
             min_clearance_mm=-1.0,
             reason="Invalid or empty 2D point set",
@@ -142,22 +249,26 @@ def evaluate_plate_fit(
     hull_pts = pts[hull.vertices]
     hull_area = float(hull.volume)  # in 2D scipy ConvexHull, .volume is area
 
-    if z_height_mm > KOBRA3_MAX_Z_MM:
+    if z_height_mm > prof.max_z_mm:
         return PlateFitResult(
             fits=False,
             best_angle_deg=0.0,
             aabb_unrotated_xy_mm=(round(float(aabb_span[0]), 2), round(float(aabb_span[1]), 2)),
             rotated_span_xy_mm=(round(float(aabb_span[0]), 2), round(float(aabb_span[1]), 2)),
             hull_area_mm2=round(hull_area, 2),
-            usable_bed_mm=(KOBRA3_USABLE_SPAN_MM, KOBRA3_USABLE_SPAN_MM),
+            usable_bed_mm=(prof.usable_span_x_mm, prof.usable_span_y_mm),
             prime_tower_slot_mm=None,
-            min_clearance_mm=round(KOBRA3_MAX_Z_MM - z_height_mm, 2),
-            reason=f"Z height {z_height_mm:.1f} mm exceeds Kobra 3 max Z {KOBRA3_MAX_Z_MM:.1f} mm",
+            min_clearance_mm=round(prof.max_z_mm - z_height_mm, 2),
+            reason=f"Z height {z_height_mm:.1f} mm exceeds {prof.name} max Z {prof.max_z_mm:.1f} mm",
         )
 
     best_fit: PlateFitResult | None = None
     best_fallback: PlateFitResult | None = None
     best_max_span = 1e12
+    ux_min_b = prof.usable_min_x_mm + brim_mm
+    ux_max_b = prof.usable_max_x_mm - brim_mm
+    uy_min_b = prof.usable_min_y_mm + brim_mm
+    uy_max_b = prof.usable_max_y_mm - brim_mm
 
     angles = np.arange(0.0, 180.0, angle_step_deg, dtype=np.float64)
     for ang in angles:
@@ -168,23 +279,40 @@ def evaluate_plate_fit(
         rmax = rot.max(axis=0)
         span = rmax - rmin
 
-        # Must fit inside [KOBRA3_USABLE_MIN_MM + brim, KOBRA3_USABLE_MAX_MM - brim]
         req = span + 2.0 * brim_mm
-        clearance = min(KOBRA3_USABLE_SPAN_MM - req[0], KOBRA3_USABLE_SPAN_MM - req[1])
-        placed_candidates = [
-            rot - rmin + np.array([KOBRA3_USABLE_MIN_MM + brim_mm, KOBRA3_USABLE_MIN_MM + brim_mm]),
-            rot - rmin + np.array([0.5 * (255.0 - span[0]), 0.5 * (255.0 - span[1])]),
+        clearance = min(prof.usable_span_x_mm - req[0], prof.usable_span_y_mm - req[1])
+        placed_shifts = [
+            np.array([ux_min_b - rmin[0], uy_min_b - rmin[1]], dtype=np.float64),
+            np.array([0.5 * (prof.bed_x_mm - span[0]) - rmin[0], 0.5 * (prof.bed_y_mm - span[1]) - rmin[1]], dtype=np.float64),
+            np.array([ux_min_b - rmin[0], uy_max_b - rmax[1]], dtype=np.float64),
+            np.array([ux_max_b - rmax[0], uy_min_b - rmin[1]], dtype=np.float64),
+            np.array([ux_max_b - rmax[0], uy_max_b - rmax[1]], dtype=np.float64),
         ]
 
         tower_slot = None
+        chosen_shift = placed_shifts[0]
+        chosen_bounds: tuple[float, float, float, float] | None = None
         if clearance >= 0.0:
-            for placed in placed_candidates:
-                if (placed.min() >= KOBRA3_USABLE_MIN_MM + brim_mm - 1e-6) and (
-                    placed.max() <= KOBRA3_USABLE_MAX_MM - brim_mm + 1e-6
+            for sh in placed_shifts:
+                placed = rot + sh
+                pmin = placed.min(axis=0)
+                pmax = placed.max(axis=0)
+                if (
+                    float(pmin[0]) >= ux_min_b - 1e-6
+                    and float(pmax[0]) <= ux_max_b + 1e-6
+                    and float(pmin[1]) >= uy_min_b - 1e-6
+                    and float(pmax[1]) <= uy_max_b + 1e-6
                 ):
-                    slot = _find_prime_tower_slot(placed, brim_mm, prime_tower_mm)
+                    slot = _find_prime_tower_slot(placed, brim_mm, prime_tower_mm, printer_profile=prof)
                     if slot is not None:
                         tower_slot = slot
+                        chosen_shift = sh
+                        chosen_bounds = (
+                            round(float(pmin[0]), 6),
+                            round(float(pmin[1]), 6),
+                            round(float(pmax[0]), 6),
+                            round(float(pmax[1]), 6),
+                        )
                         break
 
         res = PlateFitResult(
@@ -193,16 +321,19 @@ def evaluate_plate_fit(
             aabb_unrotated_xy_mm=(round(float(aabb_span[0]), 2), round(float(aabb_span[1]), 2)),
             rotated_span_xy_mm=(round(float(span[0]), 2), round(float(span[1]), 2)),
             hull_area_mm2=round(hull_area, 2),
-            usable_bed_mm=(KOBRA3_USABLE_SPAN_MM, KOBRA3_USABLE_SPAN_MM),
+            usable_bed_mm=(prof.usable_span_x_mm, prof.usable_span_y_mm),
             prime_tower_slot_mm=tower_slot,
             min_clearance_mm=round(float(clearance * 0.5), 2),
-            reason="Fits Kobra 3 usable bed with brim & prime tower"
+            reason=f"Fits {prof.name} usable bed with brim & prime tower"
             if (clearance >= 0.0 and tower_slot is not None)
             else (
                 "No collision-free prime-tower slot"
                 if clearance >= 0.0
-                else f"Span+brim ({req[0]:.1f}x{req[1]:.1f} mm) exceeds 250x250 mm"
+                else f"Span+brim ({req[0]:.1f}x{req[1]:.1f} mm) exceeds {prof.usable_span_x_mm:.0f}x{prof.usable_span_y_mm:.0f} mm ({prof.name})"
             ),
+            placement_translation_xy_mm=(round(float(chosen_shift[0]), 6), round(float(chosen_shift[1]), 6)),
+            placed_bounds_xy_mm=chosen_bounds,
+            prime_tower_origin_xy_mm=(tower_slot[0], tower_slot[1]) if tower_slot is not None else None,
         )
         max_s = max(float(span[0]), float(span[1]))
         if res.fits:
