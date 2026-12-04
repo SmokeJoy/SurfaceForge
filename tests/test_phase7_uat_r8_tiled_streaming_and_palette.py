@@ -354,6 +354,39 @@ def test_r8_full_cad_measure_bound_fails_closed_on_missing_or_shifted_part(tmp_p
         for f in rt_shifted["failures"]
     )
 
+    # 3) verify_3mf_roundtrip_against_cad with provenance_part_manifolds must still verify against full CAD
+    #    (never fall back to per_part_expected_diff) and MUST fail closed on missing or shifted parts.
+    expected_part_mfs: dict[str, tuple[m3d.Manifold, int]] = {"StructuralCore_F0": (res.core_manifold, 1)}
+    for nm, pmf, sl in res.material_export_parts:
+        expected_part_mfs[nm] = (pmf, sl + 1)
+
+    valid_path = tmp_path / "valid_part.3mf"
+    export_multimaterial_3mf(all_parts, valid_path, bed_center_xy=cxy)
+    rt_valid_prov = nde.verify_3mf_roundtrip_against_cad(
+        valid_path,
+        res.original_manifold,
+        compare_in_bed_frame=True,
+        provenance_part_manifolds=expected_part_mfs,
+    )
+    assert rt_valid_prov["roundtrip_passed"] is True
+    assert rt_valid_prov["symmetric_diff_verification_method"] != "per_part_expected_diff"
+
+    rt_missing_prov = nde.verify_3mf_roundtrip_against_cad(
+        missing_path,
+        res.original_manifold,
+        compare_in_bed_frame=True,
+        provenance_part_manifolds=expected_part_mfs,
+    )
+    assert rt_missing_prov["roundtrip_passed"] is False
+
+    rt_shifted_prov = nde.verify_3mf_roundtrip_against_cad(
+        shifted_path,
+        res.original_manifold,
+        compare_in_bed_frame=True,
+        provenance_part_manifolds=expected_part_mfs,
+    )
+    assert rt_shifted_prov["roundtrip_passed"] is False
+
 
 def test_r8_post_clamp_optics_reads_translucent_f0_overlay_over_colored_base() -> None:
     """A thin translucent F0 (Slot 0) top overlay (< 0.80 mm) over a colored base filament must be

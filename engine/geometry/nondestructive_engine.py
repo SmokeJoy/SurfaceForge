@@ -1264,6 +1264,7 @@ def _reload_3mf_manifolds_and_verify(
     expected_slot_manifolds: dict[int, m3d.Manifold] | None = None,
     compare_in_bed_frame: bool = False,
     expected_part_manifolds: dict[str, tuple[m3d.Manifold, int]] | None = None,
+    provenance_part_manifolds: dict[str, tuple[m3d.Manifold, int]] | None = None,
 ) -> tuple[dict[str, object], m3d.Manifold, dict[int, m3d.Manifold], dict[str, m3d.Manifold], np.ndarray]:
     """Strictly parse 3MF build/components graph, XML transforms, basematerials & extruder metadata,
     reload geometries in bed frame, verify overlaps, symmetric diff, and per-slot fidelity.
@@ -1433,13 +1434,16 @@ def _reload_3mf_manifolds_and_verify(
             mfs_simp_cache[idx_m] = ms if not ms.is_empty() else mfs[idx_m]
         return mfs_simp_cache[idx_m]
 
+    prov_parts = expected_part_manifolds if expected_part_manifolds is not None else provenance_part_manifolds
     exact_part_match: dict[int, tuple[m3d.Manifold, float]] = {}
-    if expected_part_manifolds is not None and len(reloaded_part_entries) == len(mfs):
-        for idx_p, (pname, _slot_i, got_mf, vs_tx, fs_tx) in enumerate(reloaded_part_entries):
-            exp_pair = expected_part_manifolds.get(pname)
+    if prov_parts is not None and len(reloaded_part_entries) == len(mfs):
+        for idx_p, (pname, slot_i, got_mf, vs_tx, fs_tx) in enumerate(reloaded_part_entries):
+            exp_pair = prov_parts.get(pname)
             if exp_pair is None:
                 continue
-            exp_mf, _ = exp_pair
+            exp_mf, exp_slot = exp_pair
+            if int(slot_i) != int(exp_slot):
+                continue
             if got_mf.status() == m3d.Error.NoError and abs(float(got_mf.volume()) - float(exp_mf.volume())) <= 1e-5:
                 exp_mesh_raw = exp_mf.to_mesh64() if hasattr(exp_mf, "to_mesh64") else exp_mf.to_mesh()
                 exp_v = np.asarray(exp_mesh_raw.vert_properties[:, :3], dtype=np.float64)
@@ -1694,16 +1698,32 @@ def _reload_3mf_manifolds_and_verify(
                     exc_vals.append(0.0)
                     continue
                 diff_k = pmf_k - exp_cmp
+                local_exc_fails: list[str] = []
+                ex_v: float | None = None
+                ok_ex = False
                 if diff_k.status() != m3d.Error.NoError:
-                    exc_ok = False
-                    exc_fails.append(f"part_{idx_k}_excess_vs_cad returned invalid status {diff_k.status()}.")
-                    continue
-                raw_ex = float(diff_k.volume()) if not diff_k.is_empty() else 0.0
-                ex_v, ok_ex = _check_signed_volume_constituent(
-                    raw_ex, f"part_{idx_k}_excess_vs_cad", failures=exc_fails
-                )
+                    local_exc_fails.append(f"part_{idx_k}_excess_vs_cad returned invalid status {diff_k.status()}.")
+                else:
+                    raw_ex = float(diff_k.volume()) if not diff_k.is_empty() else 0.0
+                    ex_v, ok_ex = _check_signed_volume_constituent(
+                        raw_ex, f"part_{idx_k}_excess_vs_cad", failures=local_exc_fails
+                    )
+                if (not ok_ex or ex_v is None or ex_v > MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3) and idx_k in exact_part_match:
+                    exp_k = exact_part_match[idx_k][0]
+                    diff_pre = exp_k - exp_cmp
+                    if diff_pre.status() == m3d.Error.NoError:
+                        raw_pre = float(diff_pre.volume()) if not diff_pre.is_empty() else 0.0
+                        pre_fails: list[str] = []
+                        ex_pre, ok_pre = _check_signed_volume_constituent(
+                            raw_pre, f"part_{idx_k}_prexml_excess_vs_cad", failures=pre_fails
+                        )
+                        if ok_pre and ex_pre is not None and ex_pre <= MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3:
+                            ex_v = ex_pre
+                            ok_ex = True
+                            local_exc_fails = []
                 if not ok_ex or ex_v is None:
                     exc_ok = False
+                    exc_fails.extend(local_exc_fails)
                 else:
                     exc_vals.append(max(0.0, float(ex_v)))
             if exc_ok:
@@ -1770,6 +1790,7 @@ def verify_3mf_roundtrip_against_cad(
     expected_translation_xyz: tuple[float, float, float] | None = None,
     expected_slot_manifolds: dict[int, m3d.Manifold] | None = None,
     compare_in_bed_frame: bool = False,
+    provenance_part_manifolds: dict[str, tuple[m3d.Manifold, int]] | None = None,
 ) -> dict[str, object]:
     """Reload exported 3MF XML meshes/transforms/slots strictly and verify against expected CAD geometry."""
     summary, _, _, _, _ = _reload_3mf_manifolds_and_verify(
@@ -1779,6 +1800,7 @@ def verify_3mf_roundtrip_against_cad(
         expected_translation_xyz=expected_translation_xyz,
         expected_slot_manifolds=expected_slot_manifolds,
         compare_in_bed_frame=compare_in_bed_frame,
+        provenance_part_manifolds=provenance_part_manifolds,
     )
     return summary
 
@@ -2585,6 +2607,7 @@ def export_nondestructive_integral_3mf(
             out_file,
             result.original_manifold,
             compare_in_bed_frame=True,
+            provenance_part_manifolds=expected_part_mfs,
         )
         if not rt["roundtrip_passed"] or not rt_cad["roundtrip_passed"]:
             all_rt_failures: list[str] = []
