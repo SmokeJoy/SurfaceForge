@@ -3815,6 +3815,34 @@ def _split_pocket_canonically_world(
     return norm_pieces, core_return
 
 
+def _check_region_ctx_residual_wall(
+    core_mf: m3d.Manifold,
+    core_tm: trimesh.Trimesh,
+    core_rc: SharedMeshRaycaster,
+    ctx: dict[str, object],
+) -> tuple[dict[str, object], list[str]]:
+    """Run verify_residual_wall_thickness for a saved region verification context."""
+    rm_ctx = str(ctx.get("ray_mode_used", "+Z"))
+    return verify_residual_wall_thickness(
+        core_mf,
+        None,
+        ctx["u_grid"],
+        ctx["v_grid"],
+        ctx["d_outer_g"],
+        ctx["wall_perp_g"],
+        ctx["ncos_g"],
+        ctx["paint_cells"],
+        float(ctx["min_wall"]),  # type: ignore[arg-type]
+        "+Z" if rm_ctx == "+Z" else "cylindrical_local_y",
+        core_world_mesh=core_tm,
+        core_world_raycaster=core_rc,
+        local_to_world_4x4=ctx["local_to_world_4x4"],
+        world_to_local_4x4=ctx["world_to_local_4x4"],
+        cylinder_center_xz_mm=ctx.get("cylinder_center_xz_mm"),
+        cylinder_radius_mm=ctx.get("cylinder_radius_mm"),
+    )
+
+
 def _compute_region_solids_world(
     orig_mesh: trimesh.Trimesh,
     orig_mf: m3d.Manifold,
@@ -3835,6 +3863,7 @@ def _compute_region_solids_world(
     tile_size_cells: int = 64,
     overlap_policy: str = "reject",
     has_prior_regions: bool = False,
+    prior_wall_verify_ctxs: list[dict[str, object]] | None = None,
     smart_hybrid_config=None,
     progress_cb=None,
     cancel_cb=None,
@@ -4528,7 +4557,8 @@ def _compute_region_solids_world(
     excluded_cells_mask = np.zeros_like(paint_cells)
     initial_violations = 0
     iterations_run = 0
-    max_repair_iters = 3
+    prior_ctxs = [c for c in list(prior_wall_verify_ctxs or []) if isinstance(c, dict)]
+    max_repair_iters = 4 if prior_ctxs else 3
 
     material_world_mfs: dict[int, m3d.Manifold] = {}
     material_world_export_pieces: dict[int, list[tuple[str, m3d.Manifold]]] = {}
@@ -4634,9 +4664,17 @@ def _compute_region_solids_world(
                 )
 
             n_v = int(res_wall_stats.get("violations", 0))
+            prior_viols: list[dict[str, object]] = []
+            if prior_ctxs and np.any(carve_cells):
+                core_tm_rc = SharedMeshRaycaster(core_tm_out, default_chunk_size=1024)
+                for p_ctx in prior_ctxs:
+                    p_stats, _ = _check_region_ctx_residual_wall(core_out, core_tm_rc.mesh if hasattr(core_tm_rc, "mesh") else core_tm_out, core_tm_rc, p_ctx)
+                    prior_viols.extend(list(p_stats.get("violating_cells") or []))
+                del core_tm_rc
+
             if it_g == 0:
-                initial_violations = n_v
-            if n_v > 0 and it_g < max_repair_iters:
+                initial_violations = n_v + len(prior_viols)
+            if (n_v > 0 or prior_viols) and it_g < max_repair_iters:
                 target_pad = 0.06 + extra_margin
                 for vc in list(res_wall_stats.get("violating_cells") or []):
                     jv = int(vc["j"])
@@ -4654,6 +4692,45 @@ def _compute_region_solids_world(
                         excluded_cells_mask[jv, iv] = True
                     else:
                         reduced_cells_mask[jv, iv] = True
+
+                if prior_viols and np.any(carve_cells):
+                    c_pts = 0.25 * (
+                        pts_world_flat[:-1, :-1]
+                        + pts_world_flat[:-1, 1:]
+                        + pts_world_flat[1:, :-1]
+                        + pts_world_flat[1:, 1:]
+                    )
+                    r_hit = max(2.2 * eff_res, min_wall + req_opt_depth + 1.5)
+                    for pv in prior_viols:
+                        w_xyz = pv.get("world_xyz")
+                        if not w_xyz:
+                            continue
+                        carve_idx = np.argwhere(carve_cells)
+                        if len(carve_idx) == 0:
+                            break
+                        pts_c = c_pts[carve_idx[:, 0], carve_idx[:, 1]]
+                        dists = np.linalg.norm(pts_c - np.asarray(w_xyz, dtype=np.float64)[None, :], axis=1)
+                        hit_sel = np.where(dists <= r_hit)[0]
+                        if len(hit_sel) == 0:
+                            best_k = int(np.argmin(dists))
+                            if float(dists[best_k]) <= r_hit * 1.5:
+                                hit_sel = np.array([best_k], dtype=np.int64)
+                        deficit_pv = max(0.0, float(pv.get("deficit_mm", 0.2)))
+                        delta_ray_pv = (deficit_pv + target_pad) / 0.5 + 0.10
+                        for k_idx in hit_sel:
+                            jv = int(carve_idx[k_idx, 0])
+                            iv = int(carve_idx[k_idx, 1])
+                            pocket_depth_g[jv : jv + 2, iv : iv + 2] = np.maximum(
+                                0.0, pocket_depth_g[jv : jv + 2, iv : iv + 2] - delta_ray_pv
+                            )
+                            min_nd = float(np.min(pocket_depth_g[jv : jv + 2, iv : iv + 2]))
+                            if min_nd < layer_height_mm or it_g >= 1:
+                                carve_cells[jv, iv] = False
+                                paint_cells[jv, iv] = False
+                                excluded_cells_mask[jv, iv] = True
+                            else:
+                                reduced_cells_mask[jv, iv] = True
+
                 if not np.any(carve_cells):
                     p_in, core_out = m3d.Manifold(), cur_core_mf
                     core_tm_out = manifold_to_trimesh(core_out)
@@ -5323,6 +5400,9 @@ def apply_nondestructive_multi_region_painting(
                 tile_size_cells=tile_size_cells,
                 overlap_policy=overlap_policy,
                 has_prior_regions=(idx_r > 0),
+                prior_wall_verify_ctxs=[
+                    r["_wall_verify_ctx"] for r in reg_outputs if isinstance(r.get("_wall_verify_ctx"), dict)
+                ],
                 smart_hybrid_config=smart_hybrid_config,
                 progress_cb=progress_cb,
                 cancel_cb=cancel_cb,
@@ -5428,25 +5508,7 @@ def apply_nondestructive_multi_region_painting(
                 ctx = prev_out.get("_wall_verify_ctx")
                 if not isinstance(ctx, dict):
                     continue
-                rm_ctx = str(ctx.get("ray_mode_used", "+Z"))
-                prev_stats, prev_fails = verify_residual_wall_thickness(
-                    core_mf,
-                    None,
-                    ctx["u_grid"],
-                    ctx["v_grid"],
-                    ctx["d_outer_g"],
-                    ctx["wall_perp_g"],
-                    ctx["ncos_g"],
-                    ctx["paint_cells"],
-                    float(ctx["min_wall"]),
-                    "+Z" if rm_ctx == "+Z" else "cylindrical_local_y",
-                    core_world_mesh=core_final_tm,
-                    core_world_raycaster=core_final_rc,
-                    local_to_world_4x4=ctx["local_to_world_4x4"],
-                    world_to_local_4x4=ctx["world_to_local_4x4"],
-                    cylinder_center_xz_mm=ctx.get("cylinder_center_xz_mm"),
-                    cylinder_radius_mm=ctx.get("cylinder_radius_mm"),
-                )
+                prev_stats, prev_fails = _check_region_ctx_residual_wall(core_mf, core_final_tm, core_final_rc, ctx)
                 if prev_fails:
                     extra_failures.extend(f"[Final multi-region core check '{prev_out['region_name']}'] {pf}" for pf in prev_fails)
                     prev_awr = prev_out.get("adaptive_wall_repair")

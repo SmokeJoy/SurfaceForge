@@ -26,7 +26,7 @@ def get_build_metadata() -> dict[str, str]:
     meta_file = resolve_resource_path("desktop/_build_meta.json")
     if meta_file.is_file():
         try:
-            raw = json.loads(meta_file.read_text(encoding="utf-8"))
+            raw = json.loads(meta_file.read_text(encoding="utf-8-sig"))
             if isinstance(raw, dict):
                 short_sha = str(raw.get("build_sha", "") or "").strip()
                 full_sha = str(raw.get("build_sha_full", "") or "").strip()

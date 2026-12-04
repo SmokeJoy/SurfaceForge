@@ -29,11 +29,12 @@ try {
     $GitShaFull = (& git rev-parse HEAD).Trim()
     $GitShaShort = (& git rev-parse --short HEAD).Trim()
     $BuildUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-    @{
+    $MetaJson = @{
         build_sha = $GitShaShort
         build_sha_full = $GitShaFull
         build_timestamp_utc = $BuildUtc
-    } | ConvertTo-Json | Set-Content -Path $MetaPath -Encoding UTF8
+    } | ConvertTo-Json
+    [System.IO.File]::WriteAllText($MetaPath, $MetaJson, (New-Object System.Text.UTF8Encoding($false)))
 
     $SpecPath = Join-Path $RepoRoot "packaging\surfaceforge_studio.spec"
     Write-Host "[SurfaceForge Beta Build] Running PyInstaller on $SpecPath (build_sha=$GitShaShort)..."

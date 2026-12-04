@@ -562,6 +562,7 @@ def main(argv: list[str] | None = None) -> int:
     smoke_ud = _resolve_smoke_isolated_user_data_dir(args)
     if smoke_ud:
         os.environ["SURFACEFORGE_USER_DATA_DIR"] = smoke_ud
+        os.environ.setdefault("SURFACEFORGE_NO_DIALOGS", "1")
     logger = setup_studio_logging()
 
     smoke_dir_str = os.environ.get("SURFACEFORGE_BETA_SMOKE_DIR", "").strip()

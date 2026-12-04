@@ -240,3 +240,68 @@ def test_r9_build_metadata_exposed_in_studio_version_and_window() -> None:
         assert f"build {meta['build_sha']}" in title
     finally:
         win.close()
+
+
+def test_r9_build_metadata_parses_utf8_bom_meta_json(tmp_path: Path, monkeypatch) -> None:
+    """get_build_metadata() MUST parse embedded _build_meta.json even when encoded with a UTF-8 BOM."""
+    import json
+    from desktop import build_info
+
+    meta_file = tmp_path / "desktop" / "_build_meta.json"
+    meta_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"build_sha": "abc1234", "build_sha_full": "abc1234deadbeef", "build_timestamp_utc": "2026-12-04T12:00:00Z"}
+    meta_file.write_bytes(b"\xef\xbb\xbf" + json.dumps(payload).encode("utf-8"))
+
+    monkeypatch.setattr(build_info, "resolve_resource_path", lambda rel: tmp_path / rel)
+    build_info.get_build_metadata.cache_clear()
+    try:
+        parsed = build_info.get_build_metadata()
+        assert parsed["source"] == "embedded_build_meta"
+        assert parsed["build_sha"] == "abc1234"
+        assert parsed["build_sha_full"] == "abc1234deadbeef"
+    finally:
+        build_info.get_build_metadata.cache_clear()
+
+
+def test_r9_multiregion_adjacent_wall_repair_passes_p0_without_relaxation(tmp_path: Path) -> None:
+    """Adjacent multi-region carving on oblique multiface fixture must pass P0 Final multi-region core check without relaxing limits."""
+    from engine.geometry.surface_selection import grow_contiguous_patch
+    from engine.geometry.universal_fixtures import make_oblique_curved_multiface_fixture
+
+    fix = make_oblique_curved_multiface_fixture()
+    mesh = fix["mesh"]
+    seed_front = int(fix["front_seed_face"])
+    seed_side = int(fix["side_seed_face"])
+    patch_front = grow_contiguous_patch(mesh, seed_front, angle_threshold_deg=40.0)
+    patch_side = [f for f in grow_contiguous_patch(mesh, seed_side, angle_threshold_deg=30.0) if f not in set(patch_front)]
+    if not patch_side:
+        patch_side = [seed_side]
+
+    art1 = np.full((64, 64, 3), [35, 195, 225], dtype=np.uint8)
+    art1[16:48, 16:48] = [245, 200, 45]
+    art2 = np.full((64, 64, 3), [220, 60, 70], dtype=np.uint8)
+    art2[16:48, 16:48] = [240, 240, 235]
+
+    regs = [
+        DecorRegionSpec(name="Regione_2", face_ids=patch_side, image=Image.fromarray(art2), priority=2),
+        DecorRegionSpec(name="Regione_1", face_ids=patch_front, image=Image.fromarray(art1), priority=1),
+    ]
+    fils = default_vice_city_8_palette()
+    res = apply_nondestructive_multi_region_painting(
+        mesh,
+        regs,
+        fils,
+        protected_mask=ProtectedGeometryMask(min_structural_wall_mm=1.60),
+        matching_mode="smart_hybrid",
+        layer_height_mm=0.12,
+        max_top_layers=6,
+        resolution_mm_per_px=2.5,
+        compute_backend="cpu_numpy",
+    )
+    assert res.gate_passed is True
+    assert bool(res.unselected_faces_intact) is True
+    ex = export_nondestructive_integral_3mf(res, fils, tmp_path / "exports")
+    mod = ex["modules"][0]
+    assert Path(mod["threemf_path"]).is_file()
+    assert bool(mod["roundtrip"]["roundtrip_passed"]) is True
+    assert bool(mod["roundtrip_vs_cad"]["roundtrip_passed"]) is True
