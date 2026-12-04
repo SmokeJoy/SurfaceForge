@@ -142,6 +142,7 @@ def reconstruct_post_clamp_optics(
     roi_defined: bool = False,
     pre_clamp_sim_cell: np.ndarray | None = None,
     air_gap_tol_mm: float = 0.05,
+    intended_core_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, object]]:
     """Reconstruct actual post-clamp simulated sRGB & regional metrics directly from final CAD solids."""
     ny, nx = u_grid.shape
@@ -235,7 +236,7 @@ def reconstruct_post_clamp_optics(
                 local_layers[-1] = (prev_f, prev_t + thick_perp)
             else:
                 local_layers.append((f_idx, thick_perp))
-            if f_idx == 0 and len(local_layers) >= 1 and local_layers[0][0] == 0:
+            if f_idx == 0 and (len(local_layers) >= 2 or thick_perp >= 0.80):
                 break
             if len(local_layers) >= 3:
                 break
@@ -272,18 +273,26 @@ def reconstruct_post_clamp_optics(
     sim_nodal[:-1, -1] = sim_cell[:, -1]
     sim_nodal[-1, -1] = sim_cell[-1, -1]
 
-    # Disjoint per-cell classification over valid_cells, keeping no-hit rays explicitly separate!
+    # Disjoint per-cell classification over valid_cells, keeping no-hit rays and intentional F0 core color separate!
     ray_unavailable = valid_cells & ray_no_hit_flat.reshape(ch, cw)
     eval_valid_cells = valid_cells & (~ray_unavailable)
     has_decor = has_decor_flat.reshape(ch, cw) & eval_valid_cells
     has_opt_stack = has_optical_stack_flat.reshape(ch, cw) & has_decor
     exposed_core = eval_valid_cells & (~has_decor)
 
-    protected_mask = (prot_cells & exposed_core) | (paint_cells & exposed_core)
+    intended_f0 = (
+        eval_valid_cells & paint_cells & exposed_core & np.asarray(intended_core_mask, dtype=bool)
+        if intended_core_mask is not None
+        else np.zeros_like(exposed_core)
+    )
+    protected_or_unexplained = ((prot_cells & exposed_core) | (paint_cells & exposed_core)) & (~intended_f0)
+    # Backwards-compatible protected_mask covers all exposed core inside valid/paint area while sub-metrics separate them
+    protected_mask = protected_or_unexplained | intended_f0
     unpainted_mask = eval_valid_cells & (~has_decor) & (~protected_mask)
     painted_optical_mask = has_opt_stack
     painted_direct_mask = has_decor & (~has_opt_stack)
     painted_all_mask = painted_optical_mask | painted_direct_mask
+    effective_matched_mask = painted_all_mask | intended_f0
 
     total_valid = max(int(valid_cells.sum()), 1)
     breakdown = {
@@ -296,11 +305,24 @@ def reconstruct_post_clamp_optics(
         "painted_direct_solid_cells": int(painted_direct_mask.sum()),
         "direct_fallback_cells": int((direct_fb_cells & eval_valid_cells).sum()),
         "protected_core_exposed_cells": int(protected_mask.sum()),
+        "intentional_core_color_cells": int(intended_f0.sum()),
+        "unexplained_or_protected_core_cells": int(protected_or_unexplained.sum()),
+        "effective_color_matched_cells": int(effective_matched_mask.sum()),
         "unpainted_thin_or_steep_cells": int(unpainted_mask.sum()),
         "painted_coverage_pct": round(100.0 * float(painted_all_mask.sum()) / total_valid, 2),
         "protected_area_pct": round(100.0 * float(protected_mask.sum()) / total_valid, 2),
+        "intentional_core_color_pct": round(100.0 * float(intended_f0.sum()) / total_valid, 2),
+        "unexplained_or_protected_core_pct": round(100.0 * float(protected_or_unexplained.sum()) / total_valid, 2),
+        "effective_color_matched_pct": round(100.0 * float(effective_matched_mask.sum()) / total_valid, 2),
         "unpainted_area_pct": round(100.0 * float(unpainted_mask.sum()) / total_valid, 2),
         "unavailable_area_pct": round(100.0 * float(ray_unavailable.sum()) / total_valid, 2),
+        "mask_definitions": {
+            "painted_total_cells": "Cells covered by non-core decorative solids (Decor_F*).",
+            "intentional_core_color_cells": "Paintable cells where the optical solver intentionally selected StructuralCore F0 solid color (zero carving).",
+            "unexplained_or_protected_core_cells": "Cells where StructuralCore F0 is exposed due to protection boxes, thin-wall exclusion, or repair rollback.",
+            "unpainted_thin_or_steep_cells": "Valid object cells excluded from painting due to steep normal angle or insufficient wall thickness.",
+            "effective_color_matched_cells": "Disjoint union of painted_total_cells and intentional_core_color_cells.",
+        },
     }
 
     global_metrics = _masked_color_metrics(target_cell, sim_cell, eval_valid_cells) or {
@@ -310,6 +332,7 @@ def reconstruct_post_clamp_optics(
         "ssim": 1.0,
     }
     painted_metrics = _masked_color_metrics(target_cell, sim_cell, painted_all_mask)
+    effective_matched_metrics = _masked_color_metrics(target_cell, sim_cell, effective_matched_mask)
 
     roi_metrics = None
     bg_metrics = None
@@ -338,6 +361,7 @@ def reconstruct_post_clamp_optics(
         "coverage_breakdown": breakdown,
         "global_valid_surface": global_metrics,
         "painted_region_only": painted_metrics,
+        "effective_matched_region_metrics": effective_matched_metrics,
         "roi_post_clamp": roi_metrics,
         "background_post_clamp": bg_metrics,
         "pre_vs_post_clamp_mean_delta_e_shift": pre_vs_post_shift,

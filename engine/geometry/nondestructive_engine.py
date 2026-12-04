@@ -623,6 +623,28 @@ def _manifold_mesh64_reload_drift_mm3(mf: m3d.Manifold) -> float:
     return abs(float(reloaded.volume()) - float(mf.volume()))
 
 
+def _safe_bbox(mf: object) -> tuple[float, ...] | None:
+    if mf is None or not hasattr(mf, "bounding_box") or not hasattr(mf, "is_empty"):
+        return None
+    if mf.is_empty():  # type: ignore[union-attr]
+        return None
+    return tuple(float(v) for v in mf.bounding_box())  # type: ignore[union-attr]
+
+
+def _aabbs_disjoint(bb_a: tuple[float, ...] | np.ndarray | None, bb_b: tuple[float, ...] | np.ndarray | None, eps: float = 1e-4) -> bool:
+    """Return True if two axis-aligned bounding boxes (x0,y0,z0,x1,y1,z1) are strictly separated by > eps."""
+    if bb_a is None or bb_b is None:
+        return False
+    return bool(
+        float(bb_a[3]) < float(bb_b[0]) - eps
+        or float(bb_b[3]) < float(bb_a[0]) - eps
+        or float(bb_a[4]) < float(bb_b[1]) - eps
+        or float(bb_b[4]) < float(bb_a[1]) - eps
+        or float(bb_a[5]) < float(bb_b[2]) - eps
+        or float(bb_b[5]) < float(bb_a[2]) - eps
+    )
+
+
 def verify_nondestructive_complementary(
     orig_mf: m3d.Manifold,
     core_mf: m3d.Manifold,
@@ -650,7 +672,7 @@ def verify_nondestructive_complementary(
 
     if named_mats:
         mats_union_mf = (
-            m3d.Manifold.batch_boolean([mf for _, mf in named_mats], m3d.OpType.Add)
+            _balanced_union_manifolds([mf for _, mf in named_mats])
             if len(named_mats) > 1
             else named_mats[0][1]
         )
@@ -662,8 +684,9 @@ def verify_nondestructive_complementary(
         union_mf = core_mf
     union_status = union_mf.status()
     failures: list[str] = []
+    union_sym_failures: list[str] = []
     if union_status != m3d.Error.NoError:
-        failures.append(f"Union of Core + materials returned non-NoError manifold status: {union_status}.")
+        union_sym_failures.append(f"Union of Core + materials returned non-NoError manifold status: {union_status}.")
         raw_missing_mm3 = 0.0
         raw_excess_mm3 = 0.0
         missing_mm3: float | None = None
@@ -674,7 +697,7 @@ def verify_nondestructive_complementary(
         missing_mf = orig_mf - union_mf
         excess_mf = union_mf - orig_mf
         if missing_mf.status() != m3d.Error.NoError or excess_mf.status() != m3d.Error.NoError:
-            failures.append(
+            union_sym_failures.append(
                 f"Symmetric difference constituents returned invalid status "
                 f"(missing={missing_mf.status()}, excess={excess_mf.status()})."
             )
@@ -693,17 +716,30 @@ def verify_nondestructive_complementary(
                 "missing_from_orig",
                 "excess_outside_orig",
                 label_sum="Symmetric difference vs CAD",
-                failures=failures,
+                failures=union_sym_failures,
             )
     sym_diff_status = "VALID" if sym_diff_valid else "INVALID_SIGNED_VOLUME_CONSTITUENT"
+    raw_union_sym_diff_mm3 = sym_diff_mm3 if sym_diff_valid else None
+    sym_diff_method = "direct_union"
+    measure_bound_sym_diff_mm3: float | None = None
     volume_delta_abs_mm3 = abs(combined_vol - orig_vol)
 
     pairwise_overlaps_valid = True
     pairwise_overlap_pairs: list[dict[str, object]] = []
     min_raw_pairwise_overlap = 0.0
+    core_bb = _safe_bbox(core_mf)
+    mat_bbs = [_safe_bbox(mf_m) for _, mf_m in named_mats]
 
-    def _audit_overlap_pair(pair_label: str, mf_a: m3d.Manifold, mf_b: m3d.Manifold) -> tuple[float, float, bool]:
+    def _audit_overlap_pair(
+        pair_label: str,
+        mf_a: m3d.Manifold,
+        mf_b: m3d.Manifold,
+        bb_a: tuple[float, ...] | None = None,
+        bb_b: tuple[float, ...] | None = None,
+    ) -> tuple[float, float, bool]:
         nonlocal pairwise_overlaps_valid, min_raw_pairwise_overlap
+        if bb_a is not None and bb_b is not None and _aabbs_disjoint(bb_a, bb_b):
+            return 0.0, 0.0, True
         inter = mf_a ^ mf_b
         st = inter.status()
         if st != m3d.Error.NoError:
@@ -753,8 +789,8 @@ def verify_nondestructive_complementary(
     max_core_mat_overlap = 0.0
     total_core_mat_overlap = 0.0
     raw_total_core_mat_overlap = 0.0
-    for pname, mf_m in named_mats:
-        raw_v, san_v, ok_v = _audit_overlap_pair(f"Core^{pname}", core_mf, mf_m)
+    for idx_m, (pname, mf_m) in enumerate(named_mats):
+        raw_v, san_v, ok_v = _audit_overlap_pair(f"Core^{pname}", core_mf, mf_m, core_bb, mat_bbs[idx_m])
         raw_total_core_mat_overlap += raw_v
         if ok_v:
             total_core_mat_overlap += san_v
@@ -765,8 +801,10 @@ def verify_nondestructive_complementary(
     total_mat_mat_overlap = 0.0
     raw_total_mat_mat_overlap = 0.0
     for i, (p1, m1) in enumerate(named_mats):
-        for p2, m2 in named_mats[i + 1 :]:
-            raw_v, san_v, ok_v = _audit_overlap_pair(f"{p1}^{p2}", m1, m2)
+        bb1 = mat_bbs[i]
+        for j in range(i + 1, len(named_mats)):
+            p2, m2 = named_mats[j]
+            raw_v, san_v, ok_v = _audit_overlap_pair(f"{p1}^{p2}", m1, m2, bb1, mat_bbs[j])
             raw_total_mat_mat_overlap += raw_v
             if ok_v:
                 total_mat_mat_overlap += san_v
@@ -792,6 +830,58 @@ def verify_nondestructive_complementary(
         if not manifold_to_trimesh(mf).is_watertight:
             all_watertight = False
             break
+
+    # If direct CSG union dropped coplanar boundary slivers (> 0.01 mm3) across disjoint parts,
+    # apply the exact Lebesgue measure-theoretic bound against untouched orig_mf when parts are clean.
+    if not (sym_diff_valid and sym_diff_mm3 is not None and sym_diff_mm3 <= MAX_SYMMETRIC_DIFF_ABS_MM3):
+        if (
+            all_watertight
+            and pairwise_overlaps_valid
+            and max_core_mat_overlap <= MAX_OVERLAP_ABS_MM3
+            and max_mat_mat_overlap <= MAX_OVERLAP_ABS_MM3
+        ):
+            exc_fails: list[str] = []
+            exc_vals: list[float] = []
+            exc_ok = True
+            for pname_k, pmf_k in all_mfs:
+                if pmf_k.is_empty():
+                    exc_vals.append(0.0)
+                    continue
+                diff_k = pmf_k - orig_mf
+                if diff_k.status() != m3d.Error.NoError:
+                    exc_ok = False
+                    exc_fails.append(f"part_{pname_k}_excess_vs_orig returned invalid status {diff_k.status()}.")
+                    continue
+                raw_ex = float(diff_k.volume()) if not diff_k.is_empty() else 0.0
+                ex_v, ok_ex = _check_signed_volume_constituent(
+                    raw_ex, f"part_{pname_k}_excess_vs_orig", failures=exc_fails
+                )
+                if not ok_ex or ex_v is None:
+                    exc_ok = False
+                else:
+                    exc_vals.append(max(0.0, float(ex_v)))
+            if exc_ok:
+                tot_excess = float(sum(exc_vals))
+                s_ov = float(sanitized_total_pairwise_overlap or 0.0)
+                m_bound = volume_delta_abs_mm3 + s_ov + 2.0 * tot_excess
+                measure_bound_sym_diff_mm3 = m_bound
+                if m_bound <= MAX_SYMMETRIC_DIFF_ABS_MM3:
+                    sym_diff_mm3 = m_bound
+                    sym_diff_valid = True
+                    sym_diff_status = "VALID_MEASURE_THEORETIC_BOUND"
+                    missing_mm3 = max(0.0, orig_vol - combined_vol + s_ov) + tot_excess
+                    excess_mm3 = tot_excess
+                    sym_diff_method = "measure_theoretic_bound_over_disjoint_parts"
+                else:
+                    failures.extend(union_sym_failures)
+                    failures.extend(exc_fails)
+            else:
+                failures.extend(union_sym_failures)
+                failures.extend(exc_fails)
+        else:
+            failures.extend(union_sym_failures)
+    else:
+        failures.extend(union_sym_failures)
 
     protected_retention: list[dict[str, object]] = []
     min_retention_pct = 100.0
@@ -844,6 +934,9 @@ def verify_nondestructive_complementary(
         "symmetric_diff_mm3": sym_diff_mm3,
         "symmetric_diff_valid": sym_diff_valid,
         "symmetric_diff_status": sym_diff_status,
+        "symmetric_diff_verification_method": sym_diff_method,
+        "raw_union_symmetric_diff_mm3": raw_union_sym_diff_mm3,
+        "measure_bound_symmetric_diff_mm3": measure_bound_sym_diff_mm3,
         "union_status": str(union_status),
         "manifold_statuses": {
             "original": str(orig_mf.status()),
@@ -1366,13 +1459,18 @@ def _reload_3mf_manifolds_and_verify(
                 del exp_mesh_raw, exp_v, exp_f
 
     max_pw = 0.0
+    sum_pw = 0.0
     reloaded_overlaps_valid = True
     pairwise_overlap_audit: list[dict[str, object]] = []
     ambiguous_overlap_pairs_count = 0
     resolved_overlap_pairs_count = 0
     unresolved_overlap_pairs_count = 0
+    mfs_bbs = [_safe_bbox(m) for m in mfs]
     for i in range(len(mfs)):
+        bb_i = mfs_bbs[i]
         for j in range(i + 1, len(mfs)):
+            if _aabbs_disjoint(bb_i, mfs_bbs[j]):
+                continue
             inter = mfs[i] ^ mfs[j]
             if inter.status() != m3d.Error.NoError:
                 reloaded_overlaps_valid = False
@@ -1459,11 +1557,17 @@ def _reload_3mf_manifolds_and_verify(
                     pairwise_overlap_audit.append(extra_audit)
                 if ok_iv and iv is not None:
                     max_pw = max(max_pw, iv)
+                    sum_pw += max(0.0, iv)
 
     per_slot_sym_diff: dict[int, float] = {}
     exp_slots_clean: dict[int, m3d.Manifold] = {}
     sym_diff: float | None = 0.0
+    sym_diff_method = "direct_union"
+    raw_union_sym_diff_out: float | None = None
+    measure_bound_sym_diff_out: float | None = None
+    per_part_excess_vs_cad_mm3: float | None = None
     if expected_part_manifolds is not None:
+        sym_diff_method = "per_part_expected_diff"
         parts_ok = len(reloaded_part_entries) == len(expected_part_manifolds) and set(reloaded_by_name.keys()) == set(expected_part_manifolds.keys())
         if not parts_ok:
             failures.append(
@@ -1523,6 +1627,7 @@ def _reload_3mf_manifolds_and_verify(
                 label_sum="roundtrip_sym_diff",
                 failures=failures,
             )
+            raw_union_sym_diff_out = sym_diff
     else:
         reloaded_union = _union_core_and_parts(mfs)
         slot_sum_valid = True
@@ -1551,14 +1656,16 @@ def _reload_3mf_manifolds_and_verify(
                     if sd > MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3:
                         failures.append(f"3MF slot {s_idx} geometry symmetric diff {sd:.6f} mm3 > {MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3} mm3.")
 
+        raw_union_failures: list[str] = []
         _, _, raw_sym_diff, union_ok = _combine_sym_diff_constituents(
             float((exp_cmp - reloaded_union).volume()),
             float((reloaded_union - exp_cmp).volume()),
             "roundtrip_union_diff_a",
             "roundtrip_union_diff_b",
             label_sum="roundtrip_union_sym_diff",
-            failures=failures,
+            failures=raw_union_failures,
         )
+        raw_union_sym_diff_out = raw_sym_diff if union_ok else None
         vol_delta = abs(float(reloaded_union.volume()) - float(exp_cmp.volume()))
         if (
             expected_slot_manifolds is not None
@@ -1570,7 +1677,55 @@ def _reload_3mf_manifolds_and_verify(
             # Set-theoretic identity: vol((U A_s) Δ (U B_s)) <= sum_s vol(A_s Δ B_s)
             slot_sum = float(sum(per_slot_sym_diff.values()))
             sym_diff = min(raw_sym_diff, slot_sum) if (union_ok and raw_sym_diff is not None) else slot_sum
+            sym_diff_method = "slot_sum_bound"
+            if sym_diff > MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3:
+                failures.extend(raw_union_failures)
+        elif union_ok and raw_sym_diff is not None and raw_sym_diff <= MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3:
+            sym_diff = raw_sym_diff
+        elif all_wt and len(mfs) > 0 and reloaded_overlaps_valid and max_pw <= MAX_OVERLAP_ABS_MM3:
+            # Independent Lebesgue measure-theoretic bound against untouched CAD exp_cmp (O),
+            # avoiding false coplanar XML batch_boolean(Add) union drops when originalID is stripped:
+            # vol(O Δ U P_k) <= |vol(O) - sum_k vol(P_k)| + sum_{i<j} vol(P_i ^ P_j) + 2 * sum_k vol(P_k \ O)
+            exc_fails: list[str] = []
+            exc_vals: list[float] = []
+            exc_ok = True
+            for idx_k, pmf_k in enumerate(mfs):
+                if pmf_k.is_empty():
+                    exc_vals.append(0.0)
+                    continue
+                diff_k = pmf_k - exp_cmp
+                if diff_k.status() != m3d.Error.NoError:
+                    exc_ok = False
+                    exc_fails.append(f"part_{idx_k}_excess_vs_cad returned invalid status {diff_k.status()}.")
+                    continue
+                raw_ex = float(diff_k.volume()) if not diff_k.is_empty() else 0.0
+                ex_v, ok_ex = _check_signed_volume_constituent(
+                    raw_ex, f"part_{idx_k}_excess_vs_cad", failures=exc_fails
+                )
+                if not ok_ex or ex_v is None:
+                    exc_ok = False
+                else:
+                    exc_vals.append(max(0.0, float(ex_v)))
+            if exc_ok:
+                tot_excess = float(sum(exc_vals))
+                v_orig = float(exp_cmp.volume())
+                v_sum = float(sum(float(m.volume()) for m in mfs))
+                m_bound = abs(v_orig - v_sum) + sum_pw + 2.0 * tot_excess
+                per_part_excess_vs_cad_mm3 = tot_excess
+                measure_bound_sym_diff_out = m_bound
+                if m_bound <= MAX_ROUNDTRIP_SYMMETRIC_DIFF_ABS_MM3:
+                    sym_diff = m_bound
+                    sym_diff_method = "measure_theoretic_bound_over_disjoint_parts"
+                else:
+                    failures.extend(raw_union_failures)
+                    failures.extend(exc_fails)
+                    sym_diff = min(raw_sym_diff, m_bound) if (union_ok and raw_sym_diff is not None) else m_bound
+            else:
+                failures.extend(raw_union_failures)
+                failures.extend(exc_fails)
+                sym_diff = raw_sym_diff if union_ok else None
         else:
+            failures.extend(raw_union_failures)
             sym_diff = raw_sym_diff if union_ok else None
 
     if not all_wt or len(mfs) == 0:
@@ -1590,11 +1745,16 @@ def _reload_3mf_manifolds_and_verify(
         "used_physical_slots": sorted(reloaded_by_slot.keys()),
         "pairwise_overlaps_valid": reloaded_overlaps_valid,
         "max_pairwise_overlap_mm3": max_pw if reloaded_overlaps_valid else None,
+        "sum_pairwise_overlap_mm3": sum_pw if reloaded_overlaps_valid else None,
         "pairwise_overlap_audit": pairwise_overlap_audit,
         "ambiguous_overlap_pairs_count": ambiguous_overlap_pairs_count,
         "resolved_overlap_pairs_count": resolved_overlap_pairs_count,
         "unresolved_overlap_pairs_count": unresolved_overlap_pairs_count,
         "symmetric_diff_mm3": sym_diff,
+        "symmetric_diff_verification_method": sym_diff_method,
+        "raw_union_symmetric_diff_mm3": raw_union_sym_diff_out,
+        "measure_bound_symmetric_diff_mm3": measure_bound_sym_diff_out,
+        "per_part_excess_vs_cad_mm3": per_part_excess_vs_cad_mm3,
         "per_slot_symmetric_diff_mm3": per_slot_sym_diff,
         "failures": failures,
         "threemf_validation": val,
@@ -2391,7 +2551,6 @@ def export_nondestructive_integral_3mf(
         pslot = int(slots[f_idx])
         tm_m = manifold_to_trimesh(mf)
         export_parts.append((str(pname), tm_m, MaterialSpec(fil.name, fil.rgb, pslot)))
-        expected_slot_mfs[pslot] = (expected_slot_mfs[pslot] + mf) if pslot in expected_slot_mfs else mf
         expected_part_mfs[str(pname)] = (mf, pslot)
         ace_slot_mapping[fil.name] = pslot
 
@@ -2418,12 +2577,22 @@ def export_nondestructive_integral_3mf(
         rt, _, _, _, reloaded_pts = _reload_3mf_manifolds_and_verify(
             out_file,
             result.original_manifold,
-            expected_slot_manifolds=expected_slot_mfs,
+            expected_slot_manifolds=None,
             compare_in_bed_frame=True,
             expected_part_manifolds=expected_part_mfs,
         )
-        if not rt["roundtrip_passed"]:
-            raise GeometryGateError(f"Integral 3MF roundtrip gate failed on {out_file.name}: {rt['failures']}")
+        rt_cad = verify_3mf_roundtrip_against_cad(
+            out_file,
+            result.original_manifold,
+            compare_in_bed_frame=True,
+        )
+        if not rt["roundtrip_passed"] or not rt_cad["roundtrip_passed"]:
+            all_rt_failures: list[str] = []
+            if not rt["roundtrip_passed"]:
+                all_rt_failures.extend(f"[per-part] {f}" for f in rt.get("failures", []))
+            if not rt_cad["roundtrip_passed"]:
+                all_rt_failures.extend(f"[full-cad] {f}" for f in rt_cad.get("failures", []))
+            raise GeometryGateError(f"Integral 3MF roundtrip gate failed on {out_file.name}: {all_rt_failures}")
 
         rel_min = reloaded_pts.min(axis=0)
         rel_max = reloaded_pts.max(axis=0)
@@ -2453,6 +2622,7 @@ def export_nondestructive_integral_3mf(
                     "used_physical_slots": list(rt["used_physical_slots"]),
                     "extents_mm": [round(float(v), 3) for v in (rel_max - rel_min)],
                     "roundtrip": rt,
+                    "roundtrip_vs_cad": rt_cad,
                 }
             ],
         }
@@ -3233,6 +3403,212 @@ def _verify_unselected_faces_intact(
     }
 
 
+def _balanced_union_manifolds(mfs_list: list[m3d.Manifold], *, chunk_size: int = 8) -> m3d.Manifold:
+    """Tree-reduce Manifold unions in bounded batches to keep peak C++ intermediate memory bounded."""
+    cur = [m for m in mfs_list if m is not None and not m.is_empty() and float(m.volume()) > 1e-9]
+    if not cur:
+        return m3d.Manifold()
+    while len(cur) > 1:
+        nxt: list[m3d.Manifold] = []
+        for s0 in range(0, len(cur), chunk_size):
+            blk = cur[s0 : s0 + chunk_size]
+            nxt.append(m3d.Manifold.batch_boolean(blk, m3d.OpType.Add) if len(blk) > 1 else blk[0])
+        cur = nxt
+        gc.collect()
+    return cur[0]
+
+
+def _split_pocket_canonically_world(
+    pocket_in: m3d.Manifold,
+    u_sub: np.ndarray,
+    v_sub: np.ndarray,
+    d_out_sub: np.ndarray,
+    d_pbot_sub: np.ndarray,
+    d_surf_bot_sub: np.ndarray,
+    carve_sub: np.ndarray,
+    b_sub: np.ndarray,
+    t_sub: np.ndarray,
+    l2w_4x4: np.ndarray,
+    *,
+    build_cutter_fn,
+    alt_cutter_fn=None,
+    fallback_cutter_fns: list[object] | None = None,
+    overshoot: float = 0.80,
+    collapse_single_tier: bool = True,
+    force_two_tier_labels: bool = False,
+) -> tuple[dict[int, dict[str, m3d.Manifold]], m3d.Manifold]:
+    """Partition pocket_in into disjoint (filament, tier) solids via exact Manifold.split().
+
+    Returns (pieces_by_fil_tier: {f_idx: {"top": mf, "bot": mf} | {"": mf}}, uncarved_core_return_mf).
+    Cells where b_sub == 0 and t_sub >= 0 sit directly over StructuralCore_F0 (single top overlay,
+    no Decor_F0_bot needed). Sequential rem.split(cutter_f) with exact per-split volume/overlap/drift
+    validation eliminates coplanar boolean slivers.
+    """
+    pieces_by_fil: dict[int, dict[str, m3d.Manifold]] = {}
+    core_return = m3d.Manifold()
+    if pocket_in.is_empty() or float(pocket_in.volume()) <= 1e-6 or not np.any(carve_sub):
+        return pieces_by_fil, pocket_in if (not pocket_in.is_empty() and float(pocket_in.volume()) > 1e-6) else core_return
+
+    fb_fns: list[object] = list(fallback_cutter_fns or [])
+    if alt_cutter_fn is not None and alt_cutter_fn not in fb_fns:
+        fb_fns.insert(0, alt_cutter_fn)
+
+    def _pair_max_drift(a: m3d.Manifold, b: m3d.Manifold) -> float:
+        da = _manifold_mesh64_reload_drift_mm3(a) if (not a.is_empty() and float(a.volume()) > 1e-6) else 0.0
+        db = _manifold_mesh64_reload_drift_mm3(b) if (not b.is_empty() and float(b.volume()) > 1e-6) else 0.0
+        return max(da, db)
+
+    def _split_exact_clean(
+        target_mf: m3d.Manifold,
+        d_hi: np.ndarray,
+        d_lo: np.ndarray,
+        mask_s: np.ndarray,
+    ) -> tuple[m3d.Manifold, m3d.Manifold]:
+        t_vol = float(target_mf.volume())
+
+        def _eval_split(a: m3d.Manifold, b: m3d.Manifold) -> tuple[bool, float, float, float, float]:
+            ok_st = (a.status() == m3d.Error.NoError and b.status() == m3d.Error.NoError)
+            if not ok_st:
+                return False, float("inf"), float("inf"), float("inf"), 1e9
+            va = float(a.volume()) if not a.is_empty() else 0.0
+            vb = float(b.volume()) if not b.is_empty() else 0.0
+            vol_err = abs((va + vb) - t_vol)
+            drift = _pair_max_drift(a, b)
+            ov = 0.0
+            if vol_err > 1e-5 and not a.is_empty() and not b.is_empty():
+                inter_ab = a ^ b
+                if inter_ab.status() == m3d.Error.NoError:
+                    ov = float(inter_ab.volume()) if not inter_ab.is_empty() else 0.0
+                else:
+                    ov = 1e6
+            is_clean = (vol_err <= 1e-4) and (drift <= 1e-4) and (abs(ov) <= 1e-5)
+            score = max(0.0, vol_err - 1e-4) * 1000.0 + max(0.0, abs(ov) - 1e-5) * 1000.0 + drift
+            return is_clean, score, vol_err, ov, drift
+
+        cutter_0 = build_cutter_fn(u_sub, v_sub, d_hi, d_lo, mask_s)
+        if cutter_0.is_empty() or float(cutter_0.volume()) <= 1e-6:
+            del cutter_0
+            return m3d.Manifold(), target_mf
+        best_a, best_b = target_mf.split(cutter_0)
+        del cutter_0
+        clean, best_score, best_ve, best_ov, _ = _eval_split(best_a, best_b)
+        if clean:
+            return best_a, best_b
+
+        for fb_fn in fb_fns:
+            cutter_fb = fb_fn(u_sub, v_sub, d_hi, d_lo, mask_s)  # type: ignore[operator]
+            if not cutter_fb.is_empty() and float(cutter_fb.volume()) > 1e-6:
+                cand_a, cand_b = target_mf.split(cutter_fb)
+                c_clean, c_score, c_ve, c_ov, _ = _eval_split(cand_a, cand_b)
+                if c_score < best_score:
+                    best_a, best_b, best_score, best_ve, best_ov = cand_a, cand_b, c_score, c_ve, c_ov
+                    if c_clean:
+                        del cutter_fb
+                        return best_a, best_b
+            del cutter_fb
+
+        # Micro-offset (2 um) breaks exact coplanar staircase degeneracies without altering geometry
+        cutter_mo = build_cutter_fn(u_sub, v_sub, d_hi + 2e-3, d_lo - 2e-3, mask_s)
+        if not cutter_mo.is_empty() and float(cutter_mo.volume()) > 1e-6:
+            cand_a, cand_b = target_mf.split(cutter_mo)
+            c_clean, c_score, c_ve, c_ov, _ = _eval_split(cand_a, cand_b)
+            if c_score < best_score:
+                best_a, best_b, best_score, best_ve, best_ov = cand_a, cand_b, c_score, c_ve, c_ov
+        del cutter_mo
+
+        if (best_ve > 1e-4 or abs(best_ov) > 1e-5) and best_a.status() == m3d.Error.NoError:
+            b_comp = target_mf - best_a
+            _, comp_score, _, _, _ = _eval_split(best_a, b_comp)
+            if comp_score < best_score:
+                best_b = b_comp
+        return best_a, best_b
+
+    d_outside = d_out_sub + overshoot
+    d_deep = d_pbot_sub - overshoot
+
+    # Real 2-layer stacked cells (non-core base + translucent top overlay)
+    two_layer_nc = carve_sub & (b_sub != 0) & (t_sub >= 0)
+
+    if np.any(~carve_sub):
+        _, nearest_idx = distance_transform_edt(~carve_sub, return_indices=True)
+        b_ext = b_sub[tuple(nearest_idx)]
+        t_ext = t_sub[tuple(nearest_idx)]
+        ext_mask = binary_dilation(carve_sub, iterations=1)
+    else:
+        b_ext = b_sub
+        t_ext = t_sub
+        ext_mask = carve_sub
+
+    two_e = ext_mask & (b_ext != 0) & (t_ext >= 0)
+    top_assign_all = np.where(b_ext == 0, np.where(t_ext >= 0, t_ext, 0), np.where(t_ext >= 0, t_ext, b_ext))
+    bot_assign_all = np.where((b_ext != 0) & (t_ext >= 0), b_ext, -1)
+
+    has_any_two_layer = bool(np.any(two_layer_nc))
+    if has_any_two_layer:
+        two_nodes = np.zeros_like(d_outside, dtype=bool)
+        two_nodes[:-1, :-1] |= two_e
+        two_nodes[:-1, 1:] |= two_e
+        two_nodes[1:, :-1] |= two_e
+        two_nodes[1:, 1:] |= two_e
+        d_mid_raw = np.minimum(d_outside - 0.08, np.maximum(d_deep + 0.08, d_surf_bot_sub))
+        d_mid = np.where(two_nodes, d_mid_raw, d_pbot_sub - 0.5 * overshoot)
+        top_pocket, bot_pocket = _split_exact_clean(pocket_in, d_outside + 0.10, d_mid, ext_mask)
+    else:
+        top_pocket, bot_pocket = pocket_in, m3d.Manifold()
+
+    def _split_tier(tier_mf: m3d.Manifold, assign_map: np.ndarray, valid_carve: np.ndarray, *, tier_label: str) -> None:
+        if tier_mf.is_empty() or float(tier_mf.volume()) <= 1e-6:
+            return
+        active_here = sorted(int(x) for x in set(assign_map[valid_carve].tolist()) if int(x) >= 0)
+        if not active_here:
+            # Unassigned micro-border stays mapped to the primary active top filament inside this pocket
+            fallback_f = sorted(int(x) for x in set(b_sub[carve_sub].tolist()) if int(x) >= 0)
+            if fallback_f:
+                pieces_by_fil.setdefault(fallback_f[0], {})[tier_label] = tier_mf
+            return
+        if len(active_here) == 1:
+            pieces_by_fil.setdefault(active_here[0], {})[tier_label] = tier_mf
+            return
+        rem = tier_mf
+        for f_idx in active_here[:-1]:
+            if rem.is_empty() or float(rem.volume()) <= 1e-6:
+                break
+            # Strictly disjoint on carved cells, padded only into ~valid_carve border
+            m_f = np.where(valid_carve, assign_map == f_idx, (assign_map == f_idx) & ext_mask)
+            if not np.any(m_f):
+                continue
+            piece_f, rem = _split_exact_clean(rem, d_outside + 0.10, d_deep - 0.10, m_f)
+            if not piece_f.is_empty() and float(piece_f.volume()) > 1e-6:
+                pieces_by_fil.setdefault(f_idx, {})[tier_label] = piece_f
+        if not rem.is_empty() and float(rem.volume()) > 1e-6:
+            pieces_by_fil.setdefault(active_here[-1], {})[tier_label] = rem
+
+    top_assign_strict = np.where(b_sub == 0, np.where(t_sub >= 0, t_sub, 0), np.where(t_sub >= 0, t_sub, b_sub))
+    top_assign_padded = np.where(carve_sub, top_assign_strict, top_assign_all)
+    if has_any_two_layer:
+        _split_tier(top_pocket, top_assign_padded, carve_sub, tier_label="top")
+        # Assign bottom pocket across real 2-layer cells; any unattributed edge uses nearest 2-layer base
+        two_bases = sorted(int(x) for x in set(b_sub[two_layer_nc].tolist()) if int(x) > 0)
+        fallback_b = two_bases[0] if two_bases else 0
+        bot_assign_strict = np.where(two_layer_nc, b_sub, -1)
+        bot_assign_padded = np.where(two_layer_nc, bot_assign_strict, np.where(bot_assign_all > 0, bot_assign_all, fallback_b))
+        _split_tier(bot_pocket, bot_assign_padded, two_layer_nc, tier_label="bot")
+    else:
+        _split_tier(top_pocket, top_assign_padded, carve_sub, tier_label="top" if force_two_tier_labels else "")
+
+    # Collapse single-tier filaments cleanly from "_top"/"_bot" to "" ONLY when caller requests final collapse
+    norm_pieces: dict[int, dict[str, m3d.Manifold]] = {}
+    for fi, tdict in pieces_by_fil.items():
+        non_empty = {k: v for k, v in tdict.items() if not v.is_empty() and float(v.volume()) > 1e-6}
+        if not non_empty:
+            continue
+        if collapse_single_tier and len(non_empty) == 1:
+            norm_pieces[fi] = {"": next(iter(non_empty.values()))}
+        else:
+            norm_pieces[fi] = non_empty
+    return norm_pieces, core_return
+
+
 def _compute_region_solids_world(
     orig_mesh: trimesh.Trimesh,
     orig_mf: m3d.Manifold,
@@ -3273,6 +3649,7 @@ def _compute_region_solids_world(
         sample_artwork_for_uv,
         validate_selection_for_mesh,
     )
+    from engine.optics.multifilament import apply_clamp_aware_state_selection
     from engine.optics.post_clamp_optics import reconstruct_post_clamp_optics
     from engine.optics.roi import rasterize_roi_regions
     from engine.optics.smart_hybrid import SmartHybridConfig, optimize_smart_hybrid_states
@@ -3292,6 +3669,14 @@ def _compute_region_solids_world(
             f"Regione '{region.name}': tutte le {len(valid_fids)} facce selezionate risultano troppo oblique/non decorabili (cos < {region.min_normal_cos})."
         )
 
+    use_cyl_v = bool(
+        param.projection_mode == "cylindrical_local"
+        and param.cylinder_center_xz_mm is not None
+        and param.cylinder_radius_mm is not None
+        and param.cylinder_axis_is_v
+    )
+    allow_tiled_streaming = (not use_cyl_v) and (int(max_grid_cells) >= 16384) and (int(tile_size_cells) >= 8)
+
     eff_res = float(resolution_mm_per_px) if resolution_mm_per_px is not None else max(
         0.75, min(4.0, max(param.span_u_mm, param.span_v_mm) / 84.0)
     )
@@ -3302,6 +3687,7 @@ def _compute_region_solids_world(
         max_grid_cells=max_grid_cells,
         ram_budget_mb=ram_budget_mb,
         tile_size_cells=tile_size_cells,
+        allow_tiled_streaming=allow_tiled_streaming,
     )
     nx, ny = int(grid_info["nx"]), int(grid_info["ny"])
 
@@ -3337,8 +3723,6 @@ def _compute_region_solids_world(
     us = np.linspace(u0_mm - pad_u, u1_mm + pad_u, nx, dtype=np.float64)
     vs = np.linspace(v0_mm - pad_v, v1_mm + pad_v, ny, dtype=np.float64)
     u_grid, v_grid = np.meshgrid(us, vs)
-
-    use_cyl_v = bool(param.projection_mode == "cylindrical_local" and param.cylinder_center_xz_mm is not None and param.cylinder_radius_mm is not None and param.cylinder_axis_is_v)
 
     def _sample_local_rays(ug: np.ndarray, vg: np.ndarray):
         sh = ug.shape
@@ -3633,41 +4017,78 @@ def _compute_region_solids_world(
             compute_backend=compute_backend,
         )
 
-    if np.any(direct_fb_cells) and protected_mask.protect_low_thickness_fallback == "direct_color":
-        from engine.optics.metrics import delta_e_2000
-        from engine.optics.beer_lambert import linear_rgb_to_lab, srgb_to_linear
-        solid_ids = np.where(gamut.top_idx < 0)[0]
-        fb_lab = linear_rgb_to_lab(srgb_to_linear(target_cell[direct_fb_cells]))
-        de_s = delta_e_2000(fb_lab[:, None, :], gamut.lab[solid_ids][None, :, :])
-        fb_solids = solid_ids[np.argmin(de_s, axis=1)]
-        st_flat = state_cell.copy()
-        st_flat[direct_fb_cells] = fb_solids
-        state_cell = st_flat
-        sim_cell = gamut.srgb[state_cell]
+    avail_cell_perp = np.maximum(
+        0.0,
+        np.minimum(
+            np.minimum(margin_perp_g[:-1, :-1], margin_perp_g[:-1, 1:]),
+            np.minimum(margin_perp_g[1:, :-1], margin_perp_g[1:, 1:]),
+        ),
+    )
+    if protected_mask.protect_low_thickness_fallback != "direct_color":
+        paint_cells = paint_cells & (avail_cell_perp >= req_opt_depth - 1e-6)
+        if not np.any(paint_cells):
+            raise GeometryGateError(
+                f"Regione '{region.name}' non decorabile: 0 celle con margine sufficiente (fallback='exclude')."
+            )
+
+    base_sub_target = max(float(layer_height_mm) * 2.0, 0.24)
+    state_cell, sim_cell, clamp_aware_stats = apply_clamp_aware_state_selection(
+        target_cell,
+        state_cell,
+        gamut,
+        avail_cell_perp,
+        paint_cells,
+        core_idx=0,
+        base_min_mm=base_sub_target,
+    )
+    smart_hybrid_stats["clamp_aware_selection"] = clamp_aware_stats
 
     b_cell = gamut.base_idx[state_cell]
     t_cell = gamut.top_idx[state_cell]
     mm_cell = gamut.top_mm[state_cell]
 
+    # Cells matching StructuralCore F0 solid color remain uncarved inside StructuralCore_F0
+    intended_core_cells = paint_cells & (b_cell == 0) & (t_cell < 0)
+    carve_cells = paint_cells & (~intended_core_cells)
+    # Direct fallback cells for telemetry: cells forced to 1-filament solid below full req_opt_depth
+    direct_fb_cells = paint_cells & (t_cell < 0) & (b_cell != 0) & (avail_cell_perp < req_opt_depth)
+
+    req_cell_perp = np.zeros_like(avail_cell_perp, dtype=np.float64)
+    m_core_over = carve_cells & (b_cell == 0) & (t_cell >= 0)
+    m_solid_nc = carve_cells & (b_cell != 0) & (t_cell < 0)
+    m_stack_nc = carve_cells & (b_cell != 0) & (t_cell >= 0)
+    req_cell_perp[m_core_over] = np.minimum(avail_cell_perp[m_core_over], np.maximum(mm_cell[m_core_over], layer_height_mm))
+    # Maximize solid opacity where depth allows while staying <= req_opt_depth and <= avail_cell_perp
+    req_cell_perp[m_solid_nc] = np.minimum(avail_cell_perp[m_solid_nc], req_opt_depth)
+    req_cell_perp[m_stack_nc] = np.minimum(
+        avail_cell_perp[m_stack_nc],
+        np.maximum(mm_cell[m_stack_nc] + max(0.36, base_sub_target), min(req_opt_depth, float(max_top_layers) * layer_height_mm + 0.36)),
+    )
+
     overshoot = 0.80
     safe_ncos_g = np.maximum(ncos_g, 0.25)
+    ncos_cell = np.clip(0.25 * (ncos_g[:-1, :-1] + ncos_g[:-1, 1:] + ncos_g[1:, :-1] + ncos_g[1:, 1:]), 0.40, 1.0)
     max_ray_carve_g = np.where(paint_nodes, np.maximum(0.0, margin_perp_g / safe_ncos_g), 0.0)
-    pocket_depth_g = np.minimum(max_ray_carve_g, req_opt_depth / np.clip(ncos_g, 0.40, 1.0))
+    req_cell_ray = np.where(carve_cells, req_cell_perp / np.maximum(ncos_cell, 0.30), 0.0)
+    pocket_depth_g = np.zeros_like(max_ray_carve_g, dtype=np.float64)
+    pocket_depth_g[:-1, :-1] = np.maximum(pocket_depth_g[:-1, :-1], req_cell_ray)
+    pocket_depth_g[:-1, 1:] = np.maximum(pocket_depth_g[:-1, 1:], req_cell_ray)
+    pocket_depth_g[1:, :-1] = np.maximum(pocket_depth_g[1:, :-1], req_cell_ray)
+    pocket_depth_g[1:, 1:] = np.maximum(pocket_depth_g[1:, 1:], req_cell_ray)
+    pocket_depth_g = np.minimum(pocket_depth_g, max_ray_carve_g)
 
     d_outside = d_outer_f + overshoot
-    ncos_cell = np.clip(0.25 * (ncos_g[:-1, :-1] + ncos_g[:-1, 1:] + ncos_g[1:, :-1] + ncos_g[1:, 1:]), 0.40, 1.0)
 
-    # Helper mapping grid -> local manifold for planar_local (+Z in local frame) or cylindrical_local_y
-    def _build_grid_mf(top_d: np.ndarray, bot_d: np.ndarray, mask_c: np.ndarray) -> m3d.Manifold:
+    def _build_grid_mf_sub(ug: np.ndarray, vg: np.ndarray, top_d: np.ndarray, bot_d: np.ndarray, mask_c: np.ndarray) -> m3d.Manifold:
         if ray_mode_used == "cylindrical_local_y":
             ca, cz = param.cylinder_center_xz_mm  # type: ignore[misc]
             rad_c = max(float(param.cylinder_radius_mm), 1.0)  # type: ignore[arg-type]
-            th_g = u_grid / rad_c
+            th_g = ug / rad_c
             sin_t, cos_t = np.sin(th_g), np.cos(th_g)
-            ny_g, nx_g = u_grid.shape
+            ny_g, nx_g = ug.shape
             n_uv = ny_g * nx_g
-            top_pts = np.column_stack([(ca + top_d * sin_t).ravel(), v_grid.ravel(), (cz + top_d * cos_t).ravel()])
-            bot_pts = np.column_stack([(ca + bot_d * sin_t).ravel(), v_grid.ravel(), (cz + bot_d * cos_t).ravel()])
+            top_pts = np.column_stack([(ca + top_d * sin_t).ravel(), vg.ravel(), (cz + top_d * cos_t).ravel()])
+            bot_pts = np.column_stack([(ca + bot_d * sin_t).ravel(), vg.ravel(), (cz + bot_d * cos_t).ravel()])
             verts_c = np.vstack([top_pts, bot_pts])
             tris_c: list[list[int]] = []
             jj, ii = np.nonzero(mask_c)
@@ -3692,7 +4113,31 @@ def _compute_region_solids_world(
             m_c.merge()
             mf_c = m3d.Manifold(m_c)
             return mf_c if mf_c.volume() >= 0 else m3d.Manifold()
-        return _build_tiled_grid_manifold(u_grid, v_grid, top_d, bot_d, mask_c, "+Z", tile_size_cells=tile_size_cells, cancel_cb=cancel_cb)
+        return _build_tiled_grid_manifold(ug, vg, top_d, bot_d, mask_c, "+Z", tile_size_cells=tile_size_cells, cancel_cb=cancel_cb)
+
+    def _build_world_pocket_sub(ug: np.ndarray, vg: np.ndarray, d_t: np.ndarray, d_b: np.ndarray, msk: np.ndarray) -> m3d.Manifold:
+        if ray_mode_used != "+Z":
+            loc_mf = _build_grid_mf_sub(ug, vg, d_t, d_b, msk)
+            return loc_mf.transform(l2w_3x4) if not loc_mf.is_empty() else m3d.Manifold()
+        if cutter_strategy in {"s2pocket_bo_cutters", "stride2_world"}:
+            return _build_exact_grid_manifold_world_fallback(ug, vg, d_t, d_b, msk, param.local_to_world_4x4, cancel_cb=cancel_cb)
+        return _build_boundary_only_grid_manifold_world(
+            ug, vg, d_t, d_b, msk, param.local_to_world_4x4,
+            alt_diagonal=(cutter_strategy == "boundary_only_alt_diag"),
+            cancel_cb=cancel_cb,
+        )
+
+    def _build_world_cutter_sub(ug: np.ndarray, vg: np.ndarray, d_t: np.ndarray, d_b: np.ndarray, msk: np.ndarray) -> m3d.Manifold:
+        if ray_mode_used != "+Z":
+            loc_mf = _build_grid_mf_sub(ug, vg, d_t, d_b, msk)
+            return loc_mf.transform(l2w_3x4) if not loc_mf.is_empty() else m3d.Manifold()
+        if cutter_strategy == "stride2_world":
+            return _build_exact_grid_manifold_world_fallback(ug, vg, d_t, d_b, msk, param.local_to_world_4x4, cancel_cb=cancel_cb)
+        return _build_boundary_only_grid_manifold_world(
+            ug, vg, d_t, d_b, msk, param.local_to_world_4x4,
+            alt_diagonal=(cutter_strategy == "boundary_only_alt_diag"),
+            cancel_cb=cancel_cb,
+        )
 
     def _cell_centers_world_xyz(mask_c: np.ndarray) -> list[list[float]]:
         if not np.any(mask_c):
@@ -3706,8 +4151,11 @@ def _compute_region_solids_world(
             sel_p = sel_p[::step_p]
         return [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in sel_p[:2000]]
 
+    tile_step = max(8, int(tile_size_cells))
+    use_tiled_streaming = (ray_mode_used == "+Z") and ((nx - 1) > tile_step or (ny - 1) > tile_step)
     if progress_cb is not None:
-        progress_cb(60, f"Booleane a tile su '{region.name}' ({nx - 1}x{ny - 1} celle, {eff_res:.2f} mm/px)...")
+        mode_lbl = "tiled streaming" if use_tiled_streaming else "booleana canonica"
+        progress_cb(60, f"Partizione {mode_lbl} su '{region.name}' ({nx - 1}x{ny - 1} celle, {eff_res:.2f} mm/px)...")
 
     initial_paint_cells = int(paint_cells.sum())
     reduced_cells_mask = np.zeros_like(paint_cells)
@@ -3716,7 +4164,6 @@ def _compute_region_solids_world(
     iterations_run = 0
     max_repair_iters = 3
 
-    pocket_raw_world = m3d.Manifold()
     material_world_mfs: dict[int, m3d.Manifold] = {}
     material_world_export_pieces: dict[int, list[tuple[str, m3d.Manifold]]] = {}
     next_core_world = cur_core_mf
@@ -3726,252 +4173,399 @@ def _compute_region_solids_world(
     res_wall_failures: list[str] = []
     t_cell_work = t_cell.copy()
 
-    def _build_world_pocket_mf(d_t: np.ndarray, d_b: np.ndarray, msk: np.ndarray) -> m3d.Manifold:
-        if cutter_strategy in {"s2pocket_bo_cutters", "stride2_world"}:
-            return _build_exact_grid_manifold_world_fallback(
-                u_grid, v_grid, d_t, d_b, msk, param.local_to_world_4x4, cancel_cb=cancel_cb
-            )
-        return _build_boundary_only_grid_manifold_world(
-            u_grid,
-            v_grid,
-            d_t,
-            d_b,
-            msk,
-            param.local_to_world_4x4,
-            alt_diagonal=(cutter_strategy == "boundary_only_alt_diag"),
-            cancel_cb=cancel_cb,
+    def _pad_tile_with_apron(
+        ug_s: np.ndarray,
+        vg_s: np.ndarray,
+        do_s: np.ndarray,
+        d_pbot_s: np.ndarray,
+        d_sbot_s: np.ndarray,
+        crv_s: np.ndarray,
+        b_s: np.ndarray,
+        t_s: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Extend tile cutters transversely across planar split seams to avoid coplanar overlap/drift."""
+        du = float(ug_s[0, 1] - ug_s[0, 0]) if ug_s.shape[1] > 1 else 1.0
+        dv = float(vg_s[1, 0] - vg_s[0, 0]) if vg_s.shape[0] > 1 else 1.0
+        au, av = 0.35 * du, 0.35 * dv
+        u1 = np.concatenate([[ug_s[0, 0] - au], ug_s[0, :], [ug_s[0, -1] + au]])
+        v1 = np.concatenate([[vg_s[0, 0] - av], vg_s[:, 0], [vg_s[-1, 0] + av]])
+        ug2, vg2 = np.meshgrid(u1, v1)
+        return (
+            ug2,
+            vg2,
+            np.pad(do_s, ((1, 1), (1, 1)), mode="edge"),
+            np.pad(d_pbot_s, ((1, 1), (1, 1)), mode="edge"),
+            np.pad(d_sbot_s, ((1, 1), (1, 1)), mode="edge"),
+            np.pad(crv_s, ((1, 1), (1, 1)), mode="edge"),
+            np.pad(b_s, ((1, 1), (1, 1)), mode="edge"),
+            np.pad(t_s, ((1, 1), (1, 1)), mode="edge"),
         )
 
-    def _build_world_cutter_mf(d_t: np.ndarray, d_b: np.ndarray, msk: np.ndarray) -> m3d.Manifold:
-        if cutter_strategy == "stride2_world":
-            return _build_exact_grid_manifold_world_fallback(
-                u_grid, v_grid, d_t, d_b, msk, param.local_to_world_4x4, cancel_cb=cancel_cb
-            )
-        return _build_boundary_only_grid_manifold_world(
-            u_grid,
-            v_grid,
-            d_t,
-            d_b,
-            msk,
-            param.local_to_world_4x4,
-            alt_diagonal=(cutter_strategy == "boundary_only_alt_diag"),
-            cancel_cb=cancel_cb,
-        )
-
-    for iter_idx in range(max_repair_iters + 1):
-        iterations_run = iter_idx + 1
-        d_pocket_bot = d_outer_f - pocket_depth_g
-
-        if ray_mode_used == "+Z":
-            pocket_raw_world = _build_world_pocket_mf(d_outside, d_pocket_bot, paint_cells)
-        else:
-            pocket_raw_local = _build_grid_mf(d_outside, d_pocket_bot, paint_cells)
-            pocket_raw_world = pocket_raw_local.transform(l2w_3x4) if not pocket_raw_local.is_empty() else m3d.Manifold()
-            del pocket_raw_local
-        if not protected_union_world.is_empty() and not pocket_raw_world.is_empty():
-            pocket_raw_world = pocket_raw_world - protected_union_world
-
-        if iter_idx == 0 and has_prior_regions and not pocket_raw_world.is_empty():
-            ov_mf = (pocket_raw_world ^ orig_mf) - cur_core_mf
-            ov_vol = float(ov_mf.volume()) if not ov_mf.is_empty() else 0.0
-            if ov_vol > 1e-4:
-                if overlap_policy == "reject":
-                    raise GeometryGateError(
-                        f"Sovrapposizione volumetrica 3D ({ov_vol:.4f} mm^3) sulla regione '{region.name}' (overlap_policy='reject')."
-                    )
-                resolved_ov_vol = ov_vol
-
-        # Canonical single pocket split in CAD WORLD space so Core and Pocket share exact boundary triangulation
-        if not pocket_raw_world.is_empty() and float(pocket_raw_world.volume()) > 1e-6:
-            pocket_in_world, next_core_world = cur_core_mf.split(pocket_raw_world)
-        else:
-            pocket_in_world, next_core_world = m3d.Manifold(), cur_core_mf
-        core_world_tm = manifold_to_trimesh(next_core_world)
-
-        if ray_mode_used == "+Z":
-            res_wall_stats, res_wall_failures = verify_residual_wall_thickness(
-                next_core_world,
-                None,
-                u_grid,
-                v_grid,
-                d_outer_g,
-                wall_perp_g,
-                ncos_g,
-                paint_cells,
-                min_wall,
-                "+Z",
-                core_world_mesh=core_world_tm,
-                local_to_world_4x4=param.local_to_world_4x4,
-                world_to_local_4x4=param.world_to_local_4x4,
-            )
-        else:
-            res_wall_stats, res_wall_failures = verify_residual_wall_thickness(
-                next_core_world,
-                None,
-                u_grid,
-                v_grid,
-                d_outer_g,
-                wall_perp_g,
-                ncos_g,
-                paint_cells,
-                min_wall,
-                "cylindrical_local_y",
-                core_world_mesh=core_world_tm,
-                local_to_world_4x4=param.local_to_world_4x4,
-                world_to_local_4x4=param.world_to_local_4x4,
-                cylinder_center_xz_mm=param.cylinder_center_xz_mm,
-                cylinder_radius_mm=param.cylinder_radius_mm,
-            )
-
-        n_viol = int(res_wall_stats.get("violations", 0))
-        if iter_idx == 0:
-            initial_violations = n_viol
-        if n_viol > 0 and iter_idx < max_repair_iters:
-            # Bounded adaptive local wall repair: reduce local pocket depth or exclude offending steep cells
-            target_pad = 0.06 + extra_margin
-            for vc in list(res_wall_stats.get("violating_cells") or []):
-                j_v = int(vc["j"])
-                i_v = int(vc["i"])
-                ncos_v = max(float(vc.get("ncos_used", 0.5)), 0.25)
-                deficit = max(0.0, (min_wall + target_pad) - float(vc["res_perp_mm"]))
-                delta_ray = deficit / ncos_v + 0.06
-                pocket_depth_g[j_v : j_v + 2, i_v : i_v + 2] = np.maximum(
-                    0.0,
-                    pocket_depth_g[j_v : j_v + 2, i_v : i_v + 2] - delta_ray,
-                )
-                min_node_d = float(np.min(pocket_depth_g[j_v : j_v + 2, i_v : i_v + 2]))
-                if min_node_d < layer_height_mm or iter_idx >= 1:
-                    paint_cells[j_v, i_v] = False
-                    excluded_cells_mask[j_v, i_v] = True
-                else:
-                    reduced_cells_mask[j_v, i_v] = True
-
-            if not np.any(paint_cells):
-                raise GeometryGateError(
-                    f"Regione '{region.name}' non decorabile: nessuna cella rimasta dopo la correzione adattiva dello spessore."
-                )
-            if progress_cb is not None:
-                progress_cb(65 + min(10, iter_idx * 4), f"Correzione spessore adattiva ({n_viol} celle -> pass {iter_idx + 1}/{max_repair_iters})...")
-            del core_world_tm
-            gc.collect()
-            continue
-
-        # Wall gate converged (or max iterations reached): partition canonical pocket_in_world across active filaments
-        avail_cell = 0.25 * (pocket_depth_g[:-1, :-1] + pocket_depth_g[:-1, 1:] + pocket_depth_g[1:, :-1] + pocket_depth_g[1:, 1:])
-        too_shallow_2l = paint_cells & (t_cell_work >= 0) & (avail_cell < (layer_height_mm * 1.5))
-        if np.any(too_shallow_2l):
-            t_cell_work = np.where(too_shallow_2l, -1, t_cell_work)
-        two_layer_cells = paint_cells & (t_cell_work >= 0)
-        t_surf_cell = np.clip(mm_cell / ncos_cell, layer_height_mm, np.maximum(avail_cell - 0.12, layer_height_mm))
-        if np.any(two_layer_cells):
-            tz_max_g = np.maximum(pocket_depth_g - 0.06, 0.5 * pocket_depth_g)
-            tz_glob = np.minimum(_cell_thickness_to_nodal(t_surf_cell, two_layer_cells, layer_height_mm), tz_max_g)
-            d_surf_bot = d_outer_f - tz_glob
-        else:
-            d_surf_bot = d_pocket_bot
-
-        material_world_mfs = {}
-        material_world_export_pieces = {}
-        active_fils = sorted(
-            set(int(x) for x in b_cell[paint_cells].tolist())
-            | set(int(x) for x in t_cell_work[two_layer_cells].tolist() if int(x) >= 0)
-        )
-        if pocket_in_world.is_empty() or float(pocket_in_world.volume()) <= 1e-6 or not active_fils:
-            break
-        if len(active_fils) == 1:
-            material_world_mfs[active_fils[0]] = pocket_in_world
-            material_world_export_pieces[active_fils[0]] = [("", pocket_in_world)]
-            break
-
-        d_deep = d_pocket_bot - overshoot
-        d_mid_raw = np.minimum(d_outside - 0.08, np.maximum(d_deep + 0.08, d_surf_bot))
-        if np.any(~paint_cells):
-            _, nearest_idx = distance_transform_edt(~paint_cells, return_indices=True)
-            b_ext = b_cell[tuple(nearest_idx)]
-            t_ext = t_cell_work[tuple(nearest_idx)]
-            ext_mask = binary_dilation(paint_cells, iterations=2)
-        else:
-            b_ext = b_cell
-            t_ext = t_cell_work
-            ext_mask = paint_cells
-        two_e = ext_mask & (t_ext >= 0)
-        one_e = ext_mask & (t_ext < 0)
-        # Keep exact d_mid on all 2-layer cell corners while pushing 1-layer nodes below d_pocket_bot
-        # to eliminate vertical T-junctions and artificial coplanar tier splits inside 1-layer cells.
-        two_nodes = np.zeros_like(d_outside, dtype=bool)
-        if np.any(two_e):
-            two_nodes[:-1, :-1] |= two_e
-            two_nodes[:-1, 1:] |= two_e
-            two_nodes[1:, :-1] |= two_e
-            two_nodes[1:, 1:] |= two_e
-        d_mid = np.where(two_nodes, d_mid_raw, d_pocket_bot - 0.5 * overshoot)
-
-        def _build_tier_world_cutter(dt: np.ndarray, db: np.ndarray, msk: np.ndarray) -> m3d.Manifold:
-            if ray_mode_used == "+Z":
-                return _build_world_cutter_mf(dt, db, msk)
-            loc_mf = _build_grid_mf(dt, db, msk)
-            return loc_mf.transform(l2w_3x4) if not loc_mf.is_empty() else m3d.Manifold()
-
-        for f_idx in active_fils:
+    def _run_global_pocket_carve_and_wall_repair() -> tuple[m3d.Manifold, m3d.Manifold, trimesh.Trimesh]:
+        nonlocal initial_violations, iterations_run, resolved_ov_vol, res_wall_stats, res_wall_failures
+        p_in = m3d.Manifold()
+        core_out = cur_core_mf
+        core_tm_out = trimesh.Trimesh()
+        for it_g in range(max_repair_iters + 1):
             if cancel_cb is not None and cancel_cb():
-                raise RuntimeError("Operazione annullata cooperativamente.")
-            m_top = (one_e & (b_ext == f_idx)) | (two_e & (t_ext == f_idx))
-            m_bot = (one_e & (b_ext == f_idx)) | (two_e & (b_ext == f_idx))
-            tier_pieces: list[tuple[str, m3d.Manifold]] = []
-            for tier_tag, d_hi, d_lo, t_mask in (
-                ("top", d_outside, d_mid, m_top),
-                ("bot", d_mid, d_deep, m_bot),
-            ):
-                if not np.any(t_mask):
-                    continue
-                cutter_tier = _build_tier_world_cutter(d_hi, d_lo, t_mask)
-                if cutter_tier.is_empty() or float(cutter_tier.volume()) <= 1e-6:
-                    del cutter_tier
-                    continue
-                clipped_tier = pocket_in_world ^ cutter_tier
-                del cutter_tier
-                if (
-                    ray_mode_used == "+Z"
-                    and cutter_strategy != "stride2_world"
-                    and not clipped_tier.is_empty()
-                    and float(clipped_tier.volume()) > 1e-6
-                ):
-                    drift_bo = _manifold_mesh64_reload_drift_mm3(clipped_tier)
-                    if drift_bo > 1e-4:
-                        cutter_s2 = _build_exact_grid_manifold_world_fallback(
-                            u_grid,
-                            v_grid,
-                            d_hi,
-                            d_lo,
-                            t_mask,
-                            param.local_to_world_4x4,
-                            cancel_cb=cancel_cb,
+                raise RuntimeError("Operazione annullata cooperativamente durante la verifica pareti.")
+            iterations_run = it_g + 1
+            d_pbot_g = d_outer_f - pocket_depth_g
+            p_raw = _build_world_pocket_sub(u_grid, v_grid, d_outside, d_pbot_g, carve_cells)
+            if not protected_union_world.is_empty() and not p_raw.is_empty():
+                p_raw = p_raw - protected_union_world
+            if it_g == 0 and has_prior_regions and not p_raw.is_empty():
+                ov_mf = (p_raw ^ orig_mf) - cur_core_mf
+                ov_vol = float(ov_mf.volume()) if not ov_mf.is_empty() else 0.0
+                if ov_vol > 1e-4:
+                    if overlap_policy == "reject":
+                        raise GeometryGateError(
+                            f"Sovrapposizione volumetrica 3D ({ov_vol:.4f} mm^3) sulla regione '{region.name}' (overlap_policy='reject')."
                         )
-                        if not cutter_s2.is_empty() and float(cutter_s2.volume()) > 1e-6:
-                            clipped_s2 = pocket_in_world ^ cutter_s2
-                            del cutter_s2
-                            if (
-                                not clipped_s2.is_empty()
-                                and float(clipped_s2.volume()) > 1e-6
-                                and _manifold_mesh64_reload_drift_mm3(clipped_s2) < drift_bo
-                            ):
-                                clipped_tier = clipped_s2
-                        else:
-                            del cutter_s2
-                if not clipped_tier.is_empty() and float(clipped_tier.volume()) > 1e-6:
-                    tier_pieces.append((tier_tag, clipped_tier))
-            if not tier_pieces:
+                    resolved_ov_vol = max(resolved_ov_vol, ov_vol)
+
+            if not p_raw.is_empty() and float(p_raw.volume()) > 1e-6:
+                p_in, core_out = cur_core_mf.split(p_raw)
+            else:
+                p_in, core_out = m3d.Manifold(), cur_core_mf
+            del p_raw
+
+            core_tm_out = manifold_to_trimesh(core_out)
+            verify_mask_g = carve_cells if use_tiled_streaming else paint_cells
+            if ray_mode_used == "+Z":
+                res_wall_stats, res_wall_failures = verify_residual_wall_thickness(
+                    core_out,
+                    None,
+                    u_grid,
+                    v_grid,
+                    d_outer_g,
+                    wall_perp_g,
+                    ncos_g,
+                    verify_mask_g,
+                    min_wall,
+                    "+Z",
+                    core_world_mesh=core_tm_out,
+                    local_to_world_4x4=param.local_to_world_4x4,
+                    world_to_local_4x4=param.world_to_local_4x4,
+                )
+            else:
+                res_wall_stats, res_wall_failures = verify_residual_wall_thickness(
+                    core_out,
+                    None,
+                    u_grid,
+                    v_grid,
+                    d_outer_g,
+                    wall_perp_g,
+                    ncos_g,
+                    verify_mask_g,
+                    min_wall,
+                    "cylindrical_local_y",
+                    core_world_mesh=core_tm_out,
+                    local_to_world_4x4=param.local_to_world_4x4,
+                    world_to_local_4x4=param.world_to_local_4x4,
+                    cylinder_center_xz_mm=param.cylinder_center_xz_mm,
+                    cylinder_radius_mm=param.cylinder_radius_mm,
+                )
+
+            n_v = int(res_wall_stats.get("violations", 0))
+            if it_g == 0:
+                initial_violations = n_v
+            if n_v > 0 and it_g < max_repair_iters:
+                target_pad = 0.06 + extra_margin
+                for vc in list(res_wall_stats.get("violating_cells") or []):
+                    jv = int(vc["j"])
+                    iv = int(vc["i"])
+                    nc_v = max(float(vc.get("ncos_used", 0.5)), 0.25)
+                    deficit = max(0.0, (min_wall + target_pad) - float(vc["res_perp_mm"]))
+                    delta_ray = deficit / nc_v + 0.06
+                    pocket_depth_g[jv : jv + 2, iv : iv + 2] = np.maximum(
+                        0.0, pocket_depth_g[jv : jv + 2, iv : iv + 2] - delta_ray
+                    )
+                    min_nd = float(np.min(pocket_depth_g[jv : jv + 2, iv : iv + 2]))
+                    if min_nd < layer_height_mm or it_g >= 1:
+                        carve_cells[jv, iv] = False
+                        paint_cells[jv, iv] = False
+                        excluded_cells_mask[jv, iv] = True
+                    else:
+                        reduced_cells_mask[jv, iv] = True
+                if not np.any(carve_cells):
+                    p_in, core_out = m3d.Manifold(), cur_core_mf
+                    core_tm_out = manifold_to_trimesh(core_out)
+                    res_wall_stats = {"checked_carved_cells": 0, "min_residual_perp_wall_mm": None, "violations": 0, "violating_cells": []}
+                    res_wall_failures = []
+                    break
                 continue
-            if len(tier_pieces) == 1:
-                only_mf = tier_pieces[0][1]
+            break
+        return p_in, core_out, core_tm_out
+
+    pocket_in_global, next_core_world, core_world_tm = _run_global_pocket_carve_and_wall_repair()
+    if not np.any(paint_cells):
+        raise GeometryGateError(
+            f"Regione '{region.name}' non decorabile: nessuna cella rimasta dopo la correzione adattiva dello spessore."
+        )
+    if not pocket_in_global.is_empty() and not next_core_world.is_empty():
+        ov_pk_core_mf = pocket_in_global ^ next_core_world
+        ov_pk_core = float(ov_pk_core_mf.volume()) if (ov_pk_core_mf.status() == m3d.Error.NoError and not ov_pk_core_mf.is_empty()) else 1.0
+        dv_pk_core = abs(float(pocket_in_global.volume()) + float(next_core_world.volume()) - float(cur_core_mf.volume()))
+        if ov_pk_core > 1e-4 or dv_pk_core > 1e-4:
+            comp_pk = cur_core_mf - next_core_world
+            if comp_pk.status() == m3d.Error.NoError:
+                pocket_in_global = comp_pk
+
+    avail_g = 0.25 * (
+        pocket_depth_g[:-1, :-1] + pocket_depth_g[:-1, 1:] + pocket_depth_g[1:, :-1] + pocket_depth_g[1:, 1:]
+    )
+    too_sh_g = carve_cells & (b_cell != 0) & (t_cell_work >= 0) & (avail_g < (layer_height_mm * 1.5))
+    if np.any(too_sh_g):
+        t_cell_work[too_sh_g] = -1
+    two_nc_g = carve_cells & (b_cell != 0) & (t_cell_work >= 0)
+    if np.any(two_nc_g):
+        t_surf_g = np.clip(mm_cell / ncos_cell, layer_height_mm, np.maximum(avail_g - 0.12, layer_height_mm))
+        tz_max_g = np.maximum(pocket_depth_g - 0.06, 0.5 * pocket_depth_g)
+        tz_g = np.minimum(_cell_thickness_to_nodal(t_surf_g, two_nc_g, layer_height_mm), tz_max_g)
+        d_surf_bot_g = d_outer_f - tz_g
+    else:
+        d_surf_bot_g = d_outer_f - pocket_depth_g
+    d_pbot_global = d_outer_f - pocket_depth_g
+
+    fallback_cutter_subs: list[object] = []
+    if ray_mode_used == "+Z":
+        if cutter_strategy != "stride2_world":
+            fallback_cutter_subs.append(
+                lambda ug, vg, d_t, d_b, msk: _build_exact_grid_manifold_world_fallback(
+                    ug, vg, d_t, d_b, msk, param.local_to_world_4x4, cancel_cb=cancel_cb
+                )
+            )
+        if cutter_strategy != "boundary_only_alt_diag":
+            fallback_cutter_subs.append(
+                lambda ug, vg, d_t, d_b, msk: _build_boundary_only_grid_manifold_world(
+                    ug, vg, d_t, d_b, msk, param.local_to_world_4x4, alt_diagonal=True, cancel_cb=cancel_cb
+                )
+            )
+        if cutter_strategy in {"stride2_world", "boundary_only_alt_diag"}:
+            fallback_cutter_subs.append(
+                lambda ug, vg, d_t, d_b, msk: _build_boundary_only_grid_manifold_world(
+                    ug, vg, d_t, d_b, msk, param.local_to_world_4x4, alt_diagonal=False, cancel_cb=cancel_cb
+                )
+            )
+
+    if not use_tiled_streaming:
+        single_pieces, core_ret = _split_pocket_canonically_world(
+            pocket_in_global,
+            u_grid,
+            v_grid,
+            d_outer_f,
+            d_pbot_global,
+            d_surf_bot_g,
+            carve_cells,
+            b_cell,
+            t_cell_work,
+            param.local_to_world_4x4,
+            build_cutter_fn=_build_world_cutter_sub,
+            fallback_cutter_fns=fallback_cutter_subs,
+            overshoot=overshoot,
+        )
+        del pocket_in_global
+        if not core_ret.is_empty() and float(core_ret.volume()) > 1e-7:
+            next_core_world = next_core_world + core_ret
+            core_world_tm = manifold_to_trimesh(next_core_world)
+        del core_ret
+        for f_idx, tdict in sorted(single_pieces.items()):
+            if len(tdict) == 1:
+                only_mf = next(iter(tdict.values()))
                 material_world_export_pieces[f_idx] = [("", only_mf)]
                 material_world_mfs[f_idx] = only_mf
             else:
-                material_world_export_pieces[f_idx] = tier_pieces
-                material_world_mfs[f_idx] = m3d.Manifold.batch_boolean(
-                    [pmf for _, pmf in tier_pieces], m3d.OpType.Add
-                )
-        break
+                ordered_t = [(k, tdict[k]) for k in ("top", "bot") if k in tdict]
+                material_world_export_pieces[f_idx] = ordered_t
+                material_world_mfs[f_idx] = _balanced_union_manifolds([pmf for _, pmf in ordered_t])
+    else:
+        i_cuts = sorted(set(list(range(0, nx - 1, tile_step)) + [nx - 1]))
+        j_cuts = sorted(set(list(range(0, ny - 1, tile_step)) + [ny - 1]))
+        ntx = len(i_cuts) - 1
+        nty = len(j_cuts) - 1
+        grid_info["tile_grid"] = [ntx, nty]
+        grid_info["tile_count"] = int(ntx * nty)
+
+        R_w = np.asarray(param.local_to_world_4x4[:3, :3], dtype=np.float64)
+        t_w = np.asarray(param.local_to_world_4x4[:3, 3], dtype=np.float64)
+        n_u = R_w[:, 0]
+        n_v = R_w[:, 1]
+        off_u0 = float(np.dot(t_w, n_u))
+        off_v0 = float(np.dot(t_w, n_v))
+
+        tiled_buckets: dict[tuple[int, str, int], list[m3d.Manifold]] = defaultdict(list)
+        core_ret_buckets: list[m3d.Manifold] = []
+        has_global_two_layer = bool(np.any(two_nc_g))
+
+        # Partition ONLY pocket_in_global so StructuralCore_F0 remains a single seamless manifold
+        rem_u = pocket_in_global
+        del pocket_in_global
+        u_strips: list[m3d.Manifold] = []
+        for idx_i in i_cuts[1:-1]:
+            rem_u, lo_strip = rem_u.split_by_plane(n_u.tolist(), float(us[idx_i] + off_u0))
+            u_strips.append(lo_strip)
+        u_strips.append(rem_u)
+        del rem_u
+
+        total_tiles = ntx * nty
+        done_tiles = 0
+        for tx_idx, strip_mf in enumerate(u_strips):
+            if strip_mf.is_empty():
+                done_tiles += nty
+                continue
+            rem_v = strip_mf
+            v_tiles: list[m3d.Manifold] = []
+            for idx_j in j_cuts[1:-1]:
+                rem_v, lo_tile = rem_v.split_by_plane(n_v.tolist(), float(vs[idx_j] + off_v0))
+                v_tiles.append(lo_tile)
+            v_tiles.append(rem_v)
+            del rem_v, strip_mf
+
+            i0, i1 = i_cuts[tx_idx], i_cuts[tx_idx + 1]
+            for ty_idx, tile_mf in enumerate(v_tiles):
+                if cancel_cb is not None and cancel_cb():
+                    raise RuntimeError("Operazione annullata cooperativamente durante tile streaming.")
+                j0, j1 = j_cuts[ty_idx], j_cuts[ty_idx + 1]
+                q_color = (tx_idx % 2) * 2 + (ty_idx % 2)
+                if not tile_mf.is_empty() and float(tile_mf.volume()) > 1e-6:
+                    crv_s = carve_cells[j0:j1, i0:i1]
+                    if not np.any(crv_s):
+                        core_ret_buckets.append(tile_mf)
+                    else:
+                        ug_a, vg_a, do_a, dpb_a, dsb_a, crv_a, b_a, t_a = _pad_tile_with_apron(
+                            u_grid[j0 : j1 + 1, i0 : i1 + 1],
+                            v_grid[j0 : j1 + 1, i0 : i1 + 1],
+                            d_outer_f[j0 : j1 + 1, i0 : i1 + 1],
+                            d_pbot_global[j0 : j1 + 1, i0 : i1 + 1],
+                            d_surf_bot_g[j0 : j1 + 1, i0 : i1 + 1],
+                            crv_s,
+                            b_cell[j0:j1, i0:i1],
+                            t_cell_work[j0:j1, i0:i1],
+                        )
+                        pieces_tile, core_ret_t = _split_pocket_canonically_world(
+                            tile_mf,
+                            ug_a,
+                            vg_a,
+                            do_a,
+                            dpb_a,
+                            dsb_a,
+                            crv_a,
+                            b_a,
+                            t_a,
+                            param.local_to_world_4x4,
+                            build_cutter_fn=_build_world_cutter_sub,
+                            fallback_cutter_fns=fallback_cutter_subs,
+                            overshoot=overshoot,
+                            collapse_single_tier=False,
+                            force_two_tier_labels=has_global_two_layer,
+                        )
+                        for f_idx, tdict in pieces_tile.items():
+                            for ttag, pmf in tdict.items():
+                                tiled_buckets[(int(f_idx), str(ttag), q_color)].append(pmf)
+                        if not core_ret_t.is_empty() and float(core_ret_t.volume()) > 1e-7:
+                            core_ret_buckets.append(core_ret_t)
+                        del pieces_tile, core_ret_t
+                del tile_mf
+                done_tiles += 1
+                if memory_guard is not None and (done_tiles % 4 == 0 or done_tiles == total_tiles):
+                    memory_guard.check_memory(f"region_{region.name}_tile_{done_tiles}_{total_tiles}", mode="final")
+                if progress_cb is not None:
+                    pct_p = 60 + int(22 * done_tiles / max(total_tiles, 1))
+                    progress_cb(pct_p, f"Tile streaming '{region.name}': {done_tiles}/{total_tiles} blocchi...")
+                if done_tiles % 4 == 0:
+                    gc.collect()
+        del u_strips
+
+        if core_ret_buckets:
+            next_core_world = _balanced_union_manifolds([next_core_world, *core_ret_buckets])
+            core_world_tm = manifold_to_trimesh(next_core_world)
+        del core_ret_buckets
+
+        # Combine strictly non-touching 4-color checkerboard tiles via Manifold.compose (zero boolean, zero reload drift)
+        by_fil_tier_quads: dict[int, dict[str, dict[int, m3d.Manifold]]] = defaultdict(lambda: defaultdict(dict))
+        for (f_idx, ttag, q_color), plist in sorted(tiled_buckets.items()):
+            valid_plist = [m for m in plist if not m.is_empty() and float(m.volume()) > 1e-6]
+            if not valid_plist:
+                continue
+            umf = m3d.Manifold.compose(valid_plist) if len(valid_plist) > 1 else valid_plist[0]
+            if not umf.is_empty() and float(umf.volume()) > 1e-6:
+                norm_tag = "top" if ttag in {"top", ""} else "bot"
+                by_fil_tier_quads[int(f_idx)][norm_tag][int(q_color)] = umf
+        del tiled_buckets
+        gc.collect()
+
+        for f_idx, tdict in sorted(by_fil_tier_quads.items()):
+            top_quads = sorted(tdict.get("top", {}).items())
+            bot_quads = sorted(tdict.get("bot", {}).items())
+            if top_quads and bot_quads:
+                export_list = [(f"top_q{q}", mf) for q, mf in top_quads] + [(f"bot_q{q}", mf) for q, mf in bot_quads]
+            else:
+                only_quads = top_quads or bot_quads
+                if len(only_quads) == 1:
+                    export_list = [("", only_quads[0][1])]
+                else:
+                    export_list = [(f"q{q}", mf) for q, mf in only_quads]
+            material_world_export_pieces[f_idx] = export_list
+            all_q_mfs = [pmf for _, pmf in export_list]
+            material_world_mfs[f_idx] = (
+                m3d.Manifold.compose(all_q_mfs) if len(all_q_mfs) > 1 else all_q_mfs[0]
+            )
+
+        # Global final residual core wall verification across full Core
+        res_wall_stats, res_wall_failures = verify_residual_wall_thickness(
+            next_core_world,
+            None,
+            u_grid,
+            v_grid,
+            d_outer_g,
+            wall_perp_g,
+            ncos_g,
+            paint_cells,
+            min_wall,
+            "+Z",
+            core_world_mesh=core_world_tm,
+            local_to_world_4x4=param.local_to_world_4x4,
+            world_to_local_4x4=param.world_to_local_4x4,
+        )
+
+    # Strict volume-preserving cleanup for zero-volume coplanar phantom edge tetrahedra vs next_core_world
+    core_bb_loc = _safe_bbox(next_core_world)
+    if core_bb_loc is not None:
+        for f_idx, exp_list in list(material_world_export_pieces.items()):
+            cleaned_list: list[tuple[str, m3d.Manifold]] = []
+            changed = False
+            for ttag, pmf in exp_list:
+                if not pmf.is_empty() and not _aabbs_disjoint(core_bb_loc, _safe_bbox(pmf)):
+                    ov_c = next_core_world ^ pmf
+                    if (
+                        ov_c.status() == m3d.Error.NoError
+                        and not ov_c.is_empty()
+                        and float(ov_c.volume()) > 5e-4
+                    ):
+                        pmf_clean = pmf - next_core_world
+                        if (
+                            pmf_clean.status() == m3d.Error.NoError
+                            and not pmf_clean.is_empty()
+                            and abs(float(pmf.volume()) - float(pmf_clean.volume())) <= 1e-4
+                            and _manifold_mesh64_reload_drift_mm3(pmf_clean) <= 1e-4
+                        ):
+                            ov_after = next_core_world ^ pmf_clean
+                            if ov_after.status() == m3d.Error.NoError and (
+                                ov_after.is_empty() or abs(float(ov_after.volume())) <= 1e-4
+                            ):
+                                pmf = pmf_clean
+                                changed = True
+                cleaned_list.append((ttag, pmf))
+            if changed:
+                material_world_export_pieces[f_idx] = cleaned_list
+                rem_mfs = [m for _, m in cleaned_list if not m.is_empty()]
+                if len(rem_mfs) == 1:
+                    material_world_mfs[f_idx] = rem_mfs[0]
+                elif rem_mfs:
+                    material_world_mfs[f_idx] = (
+                        m3d.Manifold.compose(rem_mfs) if use_tiled_streaming else _balanced_union_manifolds(rem_mfs)
+                    )
 
     if memory_guard is not None:
         memory_guard.check_memory(f"region_{region.name}_pre_postclamp", mode="final")
@@ -4007,6 +4601,7 @@ def _compute_region_solids_world(
         roi_mask_cells=roi_cell if roi_defined else None,
         roi_defined=roi_defined,
         pre_clamp_sim_cell=sim_cell,
+        intended_core_mask=intended_core_cells,
     ) if ray_mode_used == "+Z" else (
         np.clip(np.pad(sim_cell, ((0, 1), (0, 1), (0, 0)), mode="edge"), 0.0, 1.0),
         {
@@ -4099,6 +4694,7 @@ def _compute_region_solids_world(
         "wall_thickness_median_mm": round(float(np.median(wall_perp_g[valid_nodes & sel_hit_nodes])), 3) if np.any(valid_nodes & sel_hit_nodes) else 0.0,
         "roi_summary": roi_summary,
         "smart_hybrid_stats": smart_hybrid_stats,
+        "tiled_streaming_used": bool(use_tiled_streaming),
     }
 
 
@@ -4339,6 +4935,8 @@ def apply_nondestructive_multi_region_painting(
                 "low_coverage_warning": out_r["low_coverage_warning"],
                 "ambiguous_rays": out_r["ambiguous_rays"],
                 "overlap_resolved_mm3": out_r["overlap_resolved_mm3"],
+                "tiled_streaming_used": bool(out_r.get("tiled_streaming_used", False)),
+                "smart_hybrid_stats": dict(out_r.get("smart_hybrid_stats") or {}),
                 "adaptive_wall_repair": awr_summary_r,
                 "post_clamp_mean_delta_e_2000": round(float(g_pc["mean_delta_e_2000"]), 4),
                 "post_clamp_ssim": round(float(g_pc["ssim"]), 4),

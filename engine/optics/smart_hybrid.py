@@ -287,6 +287,20 @@ def optimize_smart_hybrid_states(
     if roi_defined and roi_mask_cells is not None:
         roi = roi_mask_cells.astype(bool) & paint_cells
     else:
+        if (not cfg.bg_direct_only) and float(cfg.bg_swap_penalty_de) <= 1.25:
+            # When NO explicit ROI is defined and user chose a quality-preserving profile (SMART_QUALITY),
+            # never degrade 100% of the artwork by treating the whole surface as low-priority background.
+            return full_state, full_sim, {
+                "config_name": cfg.name,
+                "optimization_method": "heuristic_surface_z_bucket_pruning",
+                "roi_defined": False,
+                "roi_mode_note": "no_roi_defined_preserving_full_surface_quality",
+                "bg_cells": 0,
+                "roi_cells": int(paint_cells.sum()),
+                "pruned_bg_layer_slots": 0,
+                "reassigned_bg_cells": 0,
+                "top_bg_slots": [],
+            }
         roi = np.zeros((ch, cw), dtype=bool)
     bg_cells = paint_cells & (~roi)
 

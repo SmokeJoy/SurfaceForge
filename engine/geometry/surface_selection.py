@@ -756,6 +756,7 @@ def compute_adaptive_grid_for_region(
     ram_budget_mb: int = 2048,
     tile_size_cells: int = 64,
     min_axis_nodes: int = 16,
+    allow_tiled_streaming: bool = False,
 ) -> dict[str, object]:
     """Compute physical mm/px surface sampling grid respecting explicit RAM & compute limits without rescaling mesh."""
     res_req = max(0.15, float(resolution_mm_per_px))
@@ -765,9 +766,12 @@ def compute_adaptive_grid_for_region(
     nx_raw = max(min_axis_nodes, int(math.ceil(su / res_req)) + 1)
     ny_raw = max(min_axis_nodes, int(math.ceil(sv / res_req)) + 1)
 
-    # Approximate peak RAM per cell across optical + boolean hex arrays (~12 KB/cell conservative budget)
-    ram_cell_cap = max(256, int((max(128, int(ram_budget_mb)) * 1024 * 1024) // 12288))
-    hard_cell_cap = max(256, min(int(max_grid_cells), ram_cell_cap))
+    # Under spatial tile streaming, CSG runs per bounded tile (~tile_size^2 cells) rather than full-grid
+    # monolithic hex cutters, so global 2D optical/ray buffers scale safely up to 262,144 cells within RAM.
+    bytes_per_cell = 4096 if allow_tiled_streaming else 12288
+    ram_cell_cap = max(256, int((max(128, int(ram_budget_mb)) * 1024 * 1024) // bytes_per_cell))
+    eff_max_cells = max(int(max_grid_cells), 262144) if allow_tiled_streaming else int(max_grid_cells)
+    hard_cell_cap = max(256, min(eff_max_cells, ram_cell_cap))
 
     raw_cells = max(1, (nx_raw - 1) * (ny_raw - 1))
     clamped = raw_cells > hard_cell_cap

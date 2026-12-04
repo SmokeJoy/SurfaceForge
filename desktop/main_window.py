@@ -466,8 +466,11 @@ class MainWindow(QMainWindow):
         btn_add_f.clicked.connect(self._add_filament_slot)
         btn_rem_f = QPushButton("- Rimuovi Ultimo")
         btn_rem_f.clicked.connect(self._remove_filament_slot)
+        btn_sugg_f = QPushButton("Suggerisci Palette da Immagine...")
+        btn_sugg_f.clicked.connect(self._suggest_palette_for_active_image)
         row_fbtn.addWidget(btn_add_f)
         row_fbtn.addWidget(btn_rem_f)
+        row_fbtn.addWidget(btn_sugg_f)
         f_lay.addLayout(row_fbtn)
         self.left_tabs.addTab(tab_fil, "2. Filamenti")
 
@@ -1266,6 +1269,74 @@ class MainWindow(QMainWindow):
         self._push_undo_snapshot()
         self.project.filaments.pop()
         self._refresh_filament_table()
+
+    def _suggest_palette_for_active_image(self) -> None:
+        from PIL import Image
+
+        from engine.optics.beer_lambert import Filament
+        from engine.optics.palette_advisor import suggest_palette_for_image
+
+        img_str = ""
+        if self.project.decor_regions:
+            idx = max(0, min(self._active_region_index(), len(self.project.decor_regions) - 1))
+            img_str = str(self.project.decor_regions[idx].image_path or "")
+        if not img_str:
+            img_str = str(self.project.image_path or "")
+        img_p = resolve_resource_path(img_str) if img_str else Path("")
+        if not img_str or not img_p.is_file():
+            QMessageBox.warning(self, "Nessuna Immagine", "Seleziona prima un'immagine valida sul progetto o sulla regione.")
+            return
+
+        cur_fils = [
+            Filament(f.name, tuple(int(c) for c in f.rgb), td_mm=float(f.td_mm))
+            for f in self.project.filaments[:8]
+        ]
+        try:
+            with Image.open(img_p) as im:
+                report = suggest_palette_for_image(
+                    im.convert("RGB"),
+                    current_filaments=cur_fils,
+                    max_slots=8,
+                    fixed_core_filament=cur_fils[0] if cur_fils else None,
+                    layer_height_mm=float(getattr(self.project, "layer_height_mm", 0.12) or 0.12),
+                )
+        except Exception as exc:
+            QMessageBox.warning(self, "Analisi Palette Fallita", f"Errore durante l'analisi immagine: {exc}")
+            return
+
+        cur_m = report.get("current_metrics_simulated") or {}
+        sug_m = report["suggested_metrics_simulated"]
+        lines = [f"{s['slot']}. {s['name']} RGB{tuple(s['rgb'])} (TD {s['td_mm']:.2f} mm)" for s in report["suggested_specs"]]
+        msg = (
+            "Analisi cromatica SIMULATED da prior PLA di letteratura (non calibrata fisicamente):\n\n"
+            f"- Palette attuale ΔE2000 medio stimato: {cur_m.get('mean_delta_e_2000', 'n/a')}\n"
+            f"- Palette suggerita (candidati PLA reali): {sug_m['mean_delta_e_2000']} "
+            f"(miglioramento: {report.get('delta_e_improvement')})\n\n"
+            "Combinazione suggerita:\n" + "\n".join(lines) + "\n\nApplicare questi filamenti agli slot 1..8?"
+        )
+        ans = QMessageBox.question(
+            self,
+            "Suggerisci Palette da Immagine (Conferma Utente)",
+            msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self._push_undo_snapshot()
+        self.project.filaments = [
+            FilamentSlotConfig(
+                slot=int(s["slot"]),
+                name=str(s["name"]),
+                rgb=[int(c) for c in s["rgb"]],
+                td_mm=float(s["td_mm"]),
+                material="PLA",
+                brand="Candidate/Simulated",
+                calibration_source="simulated",
+            )
+            for s in report["suggested_specs"]
+        ]
+        self._refresh_filament_table()
+        self._save_autosave()
 
     def _browse_model(self) -> None:
         p, _ = QFileDialog.getOpenFileName(
