@@ -645,6 +645,88 @@ def _aabbs_disjoint(bb_a: tuple[float, ...] | np.ndarray | None, bb_b: tuple[flo
     )
 
 
+def _resolve_compose_scaling_artifacts(
+    by_fil_tier_quad_constituents: dict[tuple[int, str, int], list[tuple[m3d.Manifold, tuple[float, ...] | None]]],
+    by_fil_tier_quads: dict[int, dict[str, dict[int, m3d.Manifold]]],
+) -> tuple[set[tuple[int, str, int]], list[dict[str, object]]]:
+    """Detect composed multi-tile buckets whose false-positive overlap vanishes at constituent tile scale.
+
+    When Manifold.compose merges distant tiles into one multi-component Manifold, the larger bounding box
+    coarsens Manifold's grid tolerance and can synthesize degenerate coplanar overlap tetrahedra between
+    different layers/slots even though every constituent tile pair is disjoint (<= 1e-6 mm3).
+    Only uncomposes buckets proven disjoint at constituent-tile scale; real overlaps fail closed.
+    """
+    uncompose_buckets: set[tuple[int, str, int]] = set()
+    compose_unmerged_audit: list[dict[str, object]] = []
+    bucket_keys = sorted(by_fil_tier_quad_constituents.keys())
+
+    def _bucket_label(k: tuple[int, str, int]) -> str:
+        f_i, n_tag, q_c = k
+        return f"F{f_i}_{n_tag}_q{q_c}"
+
+    for idx_a, k_a in enumerate(bucket_keys):
+        const_a = by_fil_tier_quad_constituents[k_a]
+        subs_a = [bb for _, bb in const_a if bb is not None]
+        umf_a = by_fil_tier_quads[k_a[0]][k_a[1]][k_a[2]]
+        for k_b in bucket_keys[idx_a + 1 :]:
+            const_b = by_fil_tier_quad_constituents[k_b]
+            if len(const_a) <= 1 and len(const_b) <= 1:
+                continue
+            subs_b = [bb for _, bb in const_b if bb is not None]
+            if subs_a and subs_b and all(_aabbs_disjoint(ba, bb) for ba in subs_a for bb in subs_b):
+                continue
+            umf_b = by_fil_tier_quads[k_b[0]][k_b[1]][k_b[2]]
+            ov_comp = umf_a ^ umf_b
+            comp_valid = ov_comp.status() == m3d.Error.NoError
+            if comp_valid:
+                comp_abs = abs(float(ov_comp.volume())) if not ov_comp.is_empty() else 0.0
+                if comp_abs <= 1e-4:
+                    continue
+            else:
+                comp_abs = 1e6
+
+            const_max_abs = 0.0
+            const_all_valid = True
+            for mf_ai, bb_ai in const_a:
+                for mf_bj, bb_bj in const_b:
+                    if bb_ai is not None and bb_bj is not None and _aabbs_disjoint(bb_ai, bb_bj):
+                        continue
+                    ov_ij = mf_ai ^ mf_bj
+                    if ov_ij.status() != m3d.Error.NoError:
+                        const_all_valid = False
+                        const_max_abs = max(const_max_abs, 1e6)
+                        break
+                    if not ov_ij.is_empty():
+                        const_max_abs = max(const_max_abs, abs(float(ov_ij.volume())))
+                if not const_all_valid:
+                    break
+
+            if const_all_valid and const_max_abs <= 1e-6:
+                if len(const_a) > 1:
+                    uncompose_buckets.add(k_a)
+                if len(const_b) > 1:
+                    uncompose_buckets.add(k_b)
+                reason = "compose_bbox_scaling_artifact"
+            else:
+                reason = "real_constituent_overlap_fail_closed"
+
+            compose_unmerged_audit.append({
+                "bucket_a": _bucket_label(k_a),
+                "bucket_b": _bucket_label(k_b),
+                "composed_valid": bool(comp_valid),
+                "composed_overlap_mm3": round(float(comp_abs), 6) if comp_valid else None,
+                "constituent_valid": bool(const_all_valid),
+                "constituent_max_overlap_mm3": round(float(const_max_abs), 8) if const_all_valid else None,
+                "tiles_a": len(const_a),
+                "tiles_b": len(const_b),
+                "uncomposed_a": len(const_a) > 1 and reason == "compose_bbox_scaling_artifact",
+                "uncomposed_b": len(const_b) > 1 and reason == "compose_bbox_scaling_artifact",
+                "reason": reason,
+            })
+
+    return uncompose_buckets, compose_unmerged_audit
+
+
 def verify_nondestructive_complementary(
     orig_mf: m3d.Manifold,
     core_mf: m3d.Manifold,
@@ -765,14 +847,23 @@ def verify_nondestructive_complementary(
         if st != m3d.Error.NoError:
             pairwise_overlaps_valid = False
             failures.append(f"pairwise_overlap_{pair_label} returned invalid manifold status: {st}.")
-            pairwise_overlap_pairs.append({
+            inv_entry: dict[str, object] = {
                 "pair": pair_label,
                 "status": str(st),
                 "raw_vol_mm3": None,
                 "sanitized_vol_mm3": None,
                 "valid": False,
                 "triangles": int(inter.num_tri()) if not inter.is_empty() else 0,
-            })
+            }
+            if not inter.is_empty():
+                bb_inv = _safe_bbox(inter)
+                if bb_inv is not None:
+                    inv_entry["bbox"] = [round(float(x), 4) for x in bb_inv]
+                try:
+                    inv_entry["components"] = int(len(inter.decompose()))
+                except Exception:
+                    pass
+            pairwise_overlap_pairs.append(inv_entry)
             return 0.0, 0.0, False
         if inter.is_empty():
             return 0.0, 0.0, True
@@ -786,24 +877,41 @@ def verify_nondestructive_complementary(
         )
         if not ok_v or san_v is None:
             pairwise_overlaps_valid = False
-            pairwise_overlap_pairs.append({
+            bad_entry: dict[str, object] = {
                 "pair": pair_label,
                 "status": str(st),
                 "raw_vol_mm3": raw_v,
                 "sanitized_vol_mm3": None,
                 "valid": False,
                 "triangles": int(inter.num_tri()),
-            })
+            }
+            bb_bad = _safe_bbox(inter)
+            if bb_bad is not None:
+                bad_entry["bbox"] = [round(float(x), 4) for x in bb_bad]
+            try:
+                bad_entry["components"] = int(len(inter.decompose()))
+            except Exception:
+                pass
+            pairwise_overlap_pairs.append(bad_entry)
             return raw_v, 0.0, False
         if abs(raw_v) > 1e-9 or int(inter.num_tri()) > 0:
-            pairwise_overlap_pairs.append({
+            ok_entry: dict[str, object] = {
                 "pair": pair_label,
                 "status": str(st),
                 "raw_vol_mm3": raw_v,
                 "sanitized_vol_mm3": san_v,
                 "valid": True,
                 "triangles": int(inter.num_tri()),
-            })
+            }
+            if abs(raw_v) > 1e-6:
+                bb_ok = _safe_bbox(inter)
+                if bb_ok is not None:
+                    ok_entry["bbox"] = [round(float(x), 4) for x in bb_ok]
+                try:
+                    ok_entry["components"] = int(len(inter.decompose()))
+                except Exception:
+                    pass
+            pairwise_overlap_pairs.append(ok_entry)
         return raw_v, san_v, True
 
     max_core_mat_overlap = 0.0
@@ -962,6 +1070,21 @@ def verify_nondestructive_complementary(
 
     gate_passed = len(failures) == 0
 
+    offending_pairs = [
+        p
+        for p in pairwise_overlap_pairs
+        if (not bool(p.get("valid", True))) or abs(float(p.get("raw_vol_mm3") or 0.0)) > 1e-6
+    ]
+    offending_pairs.sort(
+        key=lambda p: (bool(p.get("valid", True)), -abs(float(p.get("raw_vol_mm3") or 0.0)))
+    )
+    info_pairs = [
+        p
+        for p in pairwise_overlap_pairs
+        if bool(p.get("valid", True)) and abs(float(p.get("raw_vol_mm3") or 0.0)) <= 1e-6
+    ]
+    retained_overlap_pairs = offending_pairs + info_pairs[: max(0, 64 - len(offending_pairs))]
+
     return {
         "original_volume_cm3": round(orig_vol / 1000.0, 4),
         "structural_core_volume_cm3": round(core_vol / 1000.0, 4),
@@ -993,7 +1116,7 @@ def verify_nondestructive_complementary(
         "raw_total_material_material_overlap_mm3": raw_total_mat_mat_overlap,
         "raw_total_pairwise_overlap_mm3": raw_total_pairwise_overlap,
         "min_raw_pairwise_overlap_mm3": min_raw_pairwise_overlap,
-        "pairwise_overlap_pairs": pairwise_overlap_pairs[:64],
+        "pairwise_overlap_pairs": retained_overlap_pairs,
         "min_protected_region_retention_pct": min_retention_pct,
         "protected_regions": protected_retention,
         "all_watertight": all_watertight,
@@ -3688,6 +3811,7 @@ def _split_pocket_canonically_world(
     overshoot: float = 0.80,
     collapse_single_tier: bool = True,
     force_two_tier_labels: bool = False,
+    intra_tile_align_audit_out: list[dict[str, object]] | None = None,
 ) -> tuple[dict[int, dict[str, m3d.Manifold]], m3d.Manifold]:
     """Partition pocket_in into disjoint (filament, tier) solids via exact Manifold.split().
 
@@ -3812,7 +3936,15 @@ def _split_pocket_canonically_world(
     else:
         top_pocket, bot_pocket = pocket_in, m3d.Manifold()
 
-    def _split_tier(tier_mf: m3d.Manifold, assign_map: np.ndarray, valid_carve: np.ndarray, *, tier_label: str) -> None:
+    def _split_tier(
+        tier_mf: m3d.Manifold,
+        assign_map: np.ndarray,
+        valid_carve: np.ndarray,
+        *,
+        tier_label: str,
+        target_dict: dict[int, dict[str, m3d.Manifold]] | None = None,
+    ) -> None:
+        out_map = pieces_by_fil if target_dict is None else target_dict
         if tier_mf.is_empty() or float(tier_mf.volume()) <= 1e-6:
             return
         active_here = sorted(int(x) for x in set(assign_map[valid_carve].tolist()) if int(x) >= 0)
@@ -3820,10 +3952,10 @@ def _split_pocket_canonically_world(
             # Unassigned micro-border stays mapped to the primary active top filament inside this pocket
             fallback_f = sorted(int(x) for x in set(b_sub[carve_sub].tolist()) if int(x) >= 0)
             if fallback_f:
-                pieces_by_fil.setdefault(fallback_f[0], {})[tier_label] = tier_mf
+                out_map.setdefault(fallback_f[0], {})[tier_label] = tier_mf
             return
         if len(active_here) == 1:
-            pieces_by_fil.setdefault(active_here[0], {})[tier_label] = tier_mf
+            out_map.setdefault(active_here[0], {})[tier_label] = tier_mf
             return
         rem = tier_mf
         for idx_act, f_idx in enumerate(active_here[:-1]):
@@ -3838,9 +3970,9 @@ def _split_pocket_canonically_world(
                 rem, d_outside + 0.10, d_deep - 0.10, m_f, check_b_drift=is_last_split
             )
             if not piece_f.is_empty() and float(piece_f.volume()) > 1e-6:
-                pieces_by_fil.setdefault(f_idx, {})[tier_label] = piece_f
+                out_map.setdefault(f_idx, {})[tier_label] = piece_f
         if not rem.is_empty() and float(rem.volume()) > 1e-6:
-            pieces_by_fil.setdefault(active_here[-1], {})[tier_label] = rem
+            out_map.setdefault(active_here[-1], {})[tier_label] = rem
 
     top_assign_strict = np.where(b_sub == 0, np.where(t_sub >= 0, t_sub, 0), np.where(t_sub >= 0, t_sub, b_sub))
     top_assign_padded = np.where(carve_sub, top_assign_strict, top_assign_all)
@@ -3852,6 +3984,88 @@ def _split_pocket_canonically_world(
         bot_assign_strict = np.where(two_layer_nc, b_sub, -1)
         bot_assign_padded = np.where(two_layer_nc, bot_assign_strict, np.where(bot_assign_all > 0, bot_assign_all, fallback_b))
         _split_tier(bot_pocket, bot_assign_padded, two_layer_nc, tier_label="bot")
+
+        # Bounded intra-tile coplanar d_mid alignment: only runs when an intra-tile top^bot pair shows a sliver
+        top_list = [tdict["top"] for tdict in pieces_by_fil.values() if "top" in tdict and not tdict["top"].is_empty()]
+        bot_list = [tdict["bot"] for tdict in pieces_by_fil.values() if "bot" in tdict and not tdict["bot"].is_empty()]
+        if top_list and bot_list:
+            top_bbs = [_safe_bbox(m) for m in top_list]
+            bot_bbs = [_safe_bbox(m) for m in bot_list]
+            orig_max_abs = 0.0
+            orig_any_invalid = False
+            for idx_t, tmf in enumerate(top_list):
+                tbb = top_bbs[idx_t]
+                for idx_b, bmf in enumerate(bot_list):
+                    if _aabbs_disjoint(tbb, bot_bbs[idx_b]):
+                        continue
+                    ov_tb = tmf ^ bmf
+                    if ov_tb.status() != m3d.Error.NoError:
+                        orig_any_invalid = True
+                        orig_max_abs = max(orig_max_abs, 1e6)
+                    elif not ov_tb.is_empty():
+                        orig_max_abs = max(orig_max_abs, abs(float(ov_tb.volume())))
+            if orig_any_invalid or orig_max_abs > 1e-5:
+                top_union = _balanced_union_manifolds(top_list) if len(top_list) > 1 else top_list[0]
+                if top_union.status() == m3d.Error.NoError and not top_union.is_empty():
+                    bot_aligned = pocket_in - top_union
+                    p_vol = float(pocket_in.volume())
+                    t_vol = float(top_union.volume())
+                    b_al_vol = float(bot_aligned.volume()) if not bot_aligned.is_empty() else 0.0
+                    if (
+                        not bot_aligned.is_empty()
+                        and bot_aligned.status() == m3d.Error.NoError
+                        and b_al_vol > 1e-6
+                        and abs((t_vol + b_al_vol) - p_vol) <= 1e-4
+                    ):
+                        bot_tmp: dict[int, dict[str, m3d.Manifold]] = {}
+                        _split_tier(
+                            bot_aligned,
+                            bot_assign_padded,
+                            two_layer_nc,
+                            tier_label="bot",
+                            target_dict=bot_tmp,
+                        )
+                        new_bot_items = [
+                            (fi, td["bot"])
+                            for fi, td in bot_tmp.items()
+                            if "bot" in td and not td["bot"].is_empty() and float(td["bot"].volume()) > 1e-6
+                        ]
+                        new_bot_vol_sum = sum(float(bmf.volume()) for _, bmf in new_bot_items)
+                        new_max_abs = 0.0
+                        new_all_valid = abs(new_bot_vol_sum - b_al_vol) <= 1e-4 and len(new_bot_items) > 0
+                        if new_all_valid:
+                            for _, bmf in new_bot_items:
+                                if bmf.status() != m3d.Error.NoError:
+                                    new_all_valid = False
+                                    break
+                                bbb = _safe_bbox(bmf)
+                                for idx_t, tmf in enumerate(top_list):
+                                    if _aabbs_disjoint(top_bbs[idx_t], bbb):
+                                        continue
+                                    ov_new = tmf ^ bmf
+                                    if ov_new.status() != m3d.Error.NoError:
+                                        new_all_valid = False
+                                        new_max_abs = max(new_max_abs, 1e6)
+                                        break
+                                    if not ov_new.is_empty():
+                                        new_max_abs = max(new_max_abs, abs(float(ov_new.volume())))
+                                if not new_all_valid:
+                                    break
+                        applied_align = bool(new_all_valid and new_max_abs < orig_max_abs and new_max_abs <= 1e-5)
+                        if applied_align:
+                            for tdict in pieces_by_fil.values():
+                                tdict.pop("bot", None)
+                            for fi, bmf in new_bot_items:
+                                pieces_by_fil.setdefault(fi, {})["bot"] = bmf
+                        if intra_tile_align_audit_out is not None:
+                            intra_tile_align_audit_out.append({
+                                "orig_max_abs_overlap_mm3": round(orig_max_abs, 8),
+                                "new_max_abs_overlap_mm3": round(new_max_abs, 8),
+                                "applied": applied_align,
+                                "pocket_vol_mm3": round(p_vol, 6),
+                                "top_union_vol_mm3": round(t_vol, 6),
+                                "bot_aligned_vol_mm3": round(b_al_vol, 6),
+                            })
     else:
         _split_tier(top_pocket, top_assign_padded, carve_sub, tier_label="top" if force_two_tier_labels else "")
 
@@ -4851,6 +5065,8 @@ def _compute_region_solids_world(
 
     region_piece_sub_aabbs: dict[tuple[int, str], list[tuple[float, ...]]] = {}
     phantom_cleanup_audit: list[dict[str, object]] = []
+    compose_unmerged_audit: list[dict[str, object]] = []
+    intra_tile_tier_align_audit: list[dict[str, object]] = []
 
     if not use_tiled_streaming:
         t_mono0 = time.perf_counter()
@@ -4868,6 +5084,7 @@ def _compute_region_solids_world(
             build_cutter_fn=_build_world_cutter_sub,
             fallback_cutter_fns=fallback_cutter_subs,
             overshoot=overshoot,
+            intra_tile_align_audit_out=intra_tile_tier_align_audit,
         )
         del pocket_in_global
         if not core_ret.is_empty() and float(core_ret.volume()) > 1e-7:
@@ -4971,6 +5188,7 @@ def _compute_region_solids_world(
                             overshoot=overshoot,
                             collapse_single_tier=False,
                             force_two_tier_labels=has_global_two_layer,
+                            intra_tile_align_audit_out=intra_tile_tier_align_audit,
                         )
                         for f_idx, tdict in pieces_tile.items():
                             for ttag, pmf in tdict.items():
@@ -5003,6 +5221,7 @@ def _compute_region_solids_world(
         # Combine strictly non-touching 4-color checkerboard tiles via Manifold.compose (zero boolean, zero reload drift)
         by_fil_tier_quads: dict[int, dict[str, dict[int, m3d.Manifold]]] = defaultdict(lambda: defaultdict(dict))
         by_fil_tier_quad_aabbs: dict[int, dict[str, dict[int, list[tuple[float, ...]]]]] = defaultdict(lambda: defaultdict(dict))
+        by_fil_tier_quad_constituents: dict[tuple[int, str, int], list[tuple[m3d.Manifold, tuple[float, ...] | None]]] = {}
         for (f_idx, ttag, q_color), plist in sorted(tiled_buckets.items()):
             valid_pairs = [
                 (m, tiled_sub_aabbs[(f_idx, ttag, q_color)][idx_m] if idx_m < len(tiled_sub_aabbs[(f_idx, ttag, q_color)]) else _safe_bbox(m))
@@ -5017,34 +5236,58 @@ def _compute_region_solids_world(
                 norm_tag = "top" if ttag in {"top", ""} else "bot"
                 by_fil_tier_quads[int(f_idx)][norm_tag][int(q_color)] = umf
                 by_fil_tier_quad_aabbs[int(f_idx)][norm_tag][int(q_color)] = [bb for _, bb in valid_pairs if bb is not None]
+                by_fil_tier_quad_constituents[(int(f_idx), norm_tag, int(q_color))] = valid_pairs
         del tiled_buckets, tiled_sub_aabbs
-        gc.collect()
+
+        uncompose_buckets, compose_unmerged_audit = _resolve_compose_scaling_artifacts(
+            by_fil_tier_quad_constituents,
+            by_fil_tier_quads,
+        )
+
+        def _append_bucket_export_pieces(
+            export_list_out: list[tuple[str, m3d.Manifold]],
+            f_idx_k: int,
+            norm_tag_k: str,
+            q_k: int,
+            mf_k: m3d.Manifold,
+            base_tag: str,
+        ) -> None:
+            bkey = (int(f_idx_k), str(norm_tag_k), int(q_k))
+            if bkey in uncompose_buckets:
+                for idx_t, (m_i, bb_i) in enumerate(by_fil_tier_quad_constituents[bkey]):
+                    t_piece_tag = f"{base_tag}_t{idx_t}" if base_tag else f"q{q_k}_t{idx_t}"
+                    export_list_out.append((t_piece_tag, m_i))
+                    if bb_i is not None:
+                        region_piece_sub_aabbs[(f_idx_k, t_piece_tag)] = [bb_i]
+            else:
+                export_list_out.append((base_tag, mf_k))
+                region_piece_sub_aabbs[(f_idx_k, base_tag)] = list(by_fil_tier_quad_aabbs[f_idx_k][norm_tag_k].get(q_k, []))
 
         for f_idx, tdict in sorted(by_fil_tier_quads.items()):
             top_quads = sorted(tdict.get("top", {}).items())
             bot_quads = sorted(tdict.get("bot", {}).items())
+            export_list: list[tuple[str, m3d.Manifold]] = []
             if top_quads and bot_quads:
-                export_list = [(f"top_q{q}", mf) for q, mf in top_quads] + [(f"bot_q{q}", mf) for q, mf in bot_quads]
-                for q, _ in top_quads:
-                    region_piece_sub_aabbs[(f_idx, f"top_q{q}")] = list(by_fil_tier_quad_aabbs[f_idx]["top"].get(q, []))
-                for q, _ in bot_quads:
-                    region_piece_sub_aabbs[(f_idx, f"bot_q{q}")] = list(by_fil_tier_quad_aabbs[f_idx]["bot"].get(q, []))
+                for q, mf in top_quads:
+                    _append_bucket_export_pieces(export_list, f_idx, "top", q, mf, f"top_q{q}")
+                for q, mf in bot_quads:
+                    _append_bucket_export_pieces(export_list, f_idx, "bot", q, mf, f"bot_q{q}")
             else:
                 only_tag = "top" if top_quads else "bot"
                 only_quads = top_quads or bot_quads
                 if len(only_quads) == 1:
-                    q0_k = only_quads[0][0]
-                    export_list = [("", only_quads[0][1])]
-                    region_piece_sub_aabbs[(f_idx, "")] = list(by_fil_tier_quad_aabbs[f_idx][only_tag].get(q0_k, []))
+                    q0_k, q0_mf = only_quads[0]
+                    _append_bucket_export_pieces(export_list, f_idx, only_tag, q0_k, q0_mf, "")
                 else:
-                    export_list = [(f"q{q}", mf) for q, mf in only_quads]
-                    for q, _ in only_quads:
-                        region_piece_sub_aabbs[(f_idx, f"q{q}")] = list(by_fil_tier_quad_aabbs[f_idx][only_tag].get(q, []))
+                    for q, mf in only_quads:
+                        _append_bucket_export_pieces(export_list, f_idx, only_tag, q, mf, f"q{q}")
             material_world_export_pieces[f_idx] = export_list
             all_q_mfs = [pmf for _, pmf in export_list]
             material_world_mfs[f_idx] = (
                 m3d.Manifold.compose(all_q_mfs) if len(all_q_mfs) > 1 else all_q_mfs[0]
             )
+        del by_fil_tier_quad_constituents, uncompose_buckets
+        gc.collect()
         _add_timing("compose_and_core_return", time.perf_counter() - t_comp0)
 
         # Global final residual core wall verification across full Core
@@ -5269,6 +5512,8 @@ def _compute_region_solids_world(
         "tiled_streaming_used": bool(use_tiled_streaming),
         "partitioning_mode": "tiled_partitioning_global_pocket" if use_tiled_streaming else "canonical_boolean_world",
         "phantom_cleanup_audit": phantom_cleanup_audit,
+        "compose_unmerged_audit": compose_unmerged_audit,
+        "intra_tile_tier_align_audit": intra_tile_tier_align_audit,
         "piece_sub_aabbs": region_piece_sub_aabbs,
     }
 
@@ -5535,6 +5780,8 @@ def apply_nondestructive_multi_region_painting(
                 "tiled_streaming_used": bool(out_r.get("tiled_streaming_used", False)),
                 "partitioning_mode": str(out_r.get("partitioning_mode", "canonical_boolean_world")),
                 "phantom_cleanup_audit": list(out_r.get("phantom_cleanup_audit") or []),
+                "compose_unmerged_audit": list(out_r.get("compose_unmerged_audit") or []),
+                "intra_tile_tier_align_audit": list(out_r.get("intra_tile_tier_align_audit") or []),
                 "smart_hybrid_stats": dict(out_r.get("smart_hybrid_stats") or {}),
                 "adaptive_wall_repair": awr_summary_r,
                 "post_clamp_mean_delta_e_2000": round(float(g_pc["mean_delta_e_2000"]), 4),
@@ -5614,6 +5861,7 @@ def apply_nondestructive_multi_region_painting(
         )
 
     strategies_tried: list[str] = ["s2pocket_bo_cutters"]
+    pass0_res = _run_regions_pass("s2pocket_bo_cutters", enable_profiler=True)
     (
         reg_outputs,
         region_audit,
@@ -5625,20 +5873,40 @@ def apply_nondestructive_multi_region_painting(
         extra_failures,
         unsel_ok,
         collision_audit,
-    ) = _run_regions_pass("s2pocket_bo_cutters", enable_profiler=True)
+    ) = pass0_res
     def _has_reload_drift(c_mf: m3d.Manifold, ep_list: list[tuple[str, m3d.Manifold, int]]) -> bool:
         for mf in [c_mf] + [pmf for _, pmf, _ in ep_list]:
             if not mf.is_empty() and _manifold_mesh64_reload_drift_mm3(mf) > 1e-4:
                 return True
         return False
 
+    def _strategy_audit_row(strat_name: str, res_tup: tuple[Any, ...], reload_drift_val: bool) -> dict[str, Any]:
+        ca_s: dict[str, Any] = res_tup[9]
+        return {
+            "strategy": strat_name,
+            "gate_passed": bool(ca_s.get("gate_passed", False)),
+            "unsel_ok": bool(res_tup[8]),
+            "reload_drift": bool(reload_drift_val),
+            "max_material_material_overlap_mm3": ca_s.get("max_material_material_overlap_mm3"),
+            "missing_from_orig_mm3": ca_s.get("missing_from_orig_mm3"),
+            "excess_over_orig_mm3": ca_s.get("excess_over_orig_mm3"),
+            "volume_delta_abs_mm3": ca_s.get("volume_delta_abs_mm3"),
+            "gate_failures": list(ca_s.get("gate_failures") or []),
+        }
+
     t_rd0 = time.perf_counter()
+    pass0_drift = _has_reload_drift(core_mf, material_export_parts)
+    per_strategy_audit: list[dict[str, Any]] = [
+        _strategy_audit_row("s2pocket_bo_cutters", pass0_res, pass0_drift)
+    ]
     all_planar_world = all(str(r.get("ray_mode_used", "+Z")) == "+Z" for r in reg_outputs)
-    if ((not collision_audit["gate_passed"]) or _has_reload_drift(core_mf, material_export_parts)) and (not extra_failures) and all_planar_world:
+    if ((not collision_audit["gate_passed"]) or pass0_drift) and (not extra_failures) and all_planar_world:
         for alt_strategy in ("stride2_world", "boundary_only", "boundary_only_alt_diag"):
             strategies_tried.append(alt_strategy)
             alt_res = _run_regions_pass(alt_strategy, enable_profiler=False)
-            if alt_res[9]["gate_passed"] and alt_res[8] and not _has_reload_drift(alt_res[2], alt_res[4]):
+            alt_drift = _has_reload_drift(alt_res[2], alt_res[4])
+            per_strategy_audit.append(_strategy_audit_row(alt_strategy, alt_res, alt_drift))
+            if alt_res[9]["gate_passed"] and alt_res[8] and not alt_drift:
                 (
                     reg_outputs,
                     region_audit,
@@ -5655,6 +5923,13 @@ def apply_nondestructive_multi_region_painting(
     stage_timings_s["reload_drift_and_strategy_retry"] = round(time.perf_counter() - t_rd0, 4)
     collision_audit["boolean_partition_strategy"] = strategies_tried[-1] if collision_audit["gate_passed"] else strategies_tried[0]
     collision_audit["boolean_partition_attempts"] = list(strategies_tried)
+    collision_audit["per_strategy_audit"] = per_strategy_audit
+    collision_audit["compose_unmerged_audit"] = [
+        item for r_a in region_audit for item in list(r_a.get("compose_unmerged_audit") or [])
+    ]
+    collision_audit["intra_tile_tier_align_audit"] = [
+        item for r_a in region_audit for item in list(r_a.get("intra_tile_tier_align_audit") or [])
+    ]
 
     # Layer Z cost in first region's Z-up frame (or original CAD Z)
     t_lc0 = time.perf_counter()
