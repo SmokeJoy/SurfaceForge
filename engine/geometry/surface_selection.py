@@ -175,6 +175,25 @@ def get_mesh_selection_index(mesh: trimesh.Trimesh) -> MeshSelectionIndex:
     return idx
 
 
+def clear_mesh_selection_index_cache(mesh: trimesh.Trimesh | None = None) -> int:
+    """Release cached CSR face-adjacency & BVH entries for a mesh (or all meshes); returns cleared count."""
+    removed = 0
+    if mesh is not None:
+        idx = _SELECTION_INDEX_CACHE.pop(mesh, None)
+        if idx is not None:
+            idx.raycaster.release_bvh()
+            removed = 1
+        return removed
+    for m_k, idx in list(_SELECTION_INDEX_CACHE.items()):
+        try:
+            idx.raycaster.release_bvh()
+        except Exception:
+            pass
+        _SELECTION_INDEX_CACHE.pop(m_k, None)
+        removed += 1
+    return removed
+
+
 def encode_face_ids_rle(face_ids: list[int] | np.ndarray) -> list[list[int]]:
     """Compress sorted unique triangle IDs into [[start, length], ...] RLE spans for lightweight project/undo I/O."""
     if len(face_ids) == 0:

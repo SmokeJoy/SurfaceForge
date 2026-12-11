@@ -68,9 +68,14 @@ from engine.compute.resource_monitor import (
     read_process_memory_mb,
     read_process_tree_memory_mb,
     read_system_memory_gb,
+    trim_process_working_set_best_effort,
 )
 from engine.geometry.raycast_accel import SharedMeshRaycaster
-from engine.geometry.surface_selection import compute_mesh_identity, select_faces_by_axis
+from engine.geometry.surface_selection import (
+    clear_mesh_selection_index_cache,
+    compute_mesh_identity,
+    select_faces_by_axis,
+)
 from engine.optics.quality_presets import get_quality_preset
 from engine.optics.smart_hybrid import SMART_HYBRID_CANDIDATES
 from engine.printability.printer_profile import BUILTIN_PRINTER_PROFILES
@@ -1779,7 +1784,11 @@ class MainWindow(QMainWindow):
         self._last_worker_isolation_mode = "isolated_subprocess" if isolate_proc else "in_process"
         self.viewport3d.clear_final_solid_meshes()
         self.viewport3d.set_problem_cells(None, None, None)
-        gc.collect()
+        trim_info: dict[str, object] | None = None
+        if isolate_proc:
+            trim_info = self.release_transient_caches_for_isolated_run()
+        else:
+            gc.collect()
         self.btn_split_plates.setEnabled(False)
         self._set_busy(True)
         self.progress.setValue(0)
@@ -1789,18 +1798,19 @@ class MainWindow(QMainWindow):
             if bool(getattr(r, "enabled", True))
         )
         LOGGER.info(
-            "Avvio EngineRunWorker (pid=%d, build=%s, isolated=%s, res=%s, backend=%s, sel_faces=%d)",
+            "Avvio EngineRunWorker (pid=%d, build=%s, isolated=%s, res=%s, backend=%s, sel_faces=%d, trim_info=%s)",
             os.getpid(),
             self.build_meta.get("build_sha", "unknown"),
             isolate_proc,
             getattr(self.project, "resolution_mm_per_px", None),
             getattr(self.project, "compute_backend", "gpu_auto"),
             sel_faces_total,
+            json.dumps(trim_info) if trim_info is not None else "none",
         )
         self._engine_worker = EngineRunWorker(
             self.project,
-            preloaded_mesh=self._loaded_mesh,
-            preloaded_raycaster=self._loaded_raycaster,
+            preloaded_mesh=None if isolate_proc else self._loaded_mesh,
+            preloaded_raycaster=None if isolate_proc else self._loaded_raycaster,
             conservative_extra_margin_mm=float(conservative_extra_margin_mm),
             isolate_process=isolate_proc,
             inject_fault_mode=str(inject_fault_mode or ""),
@@ -1855,6 +1865,33 @@ class MainWindow(QMainWindow):
         out_path = target_dir / "last_geometry_gate_diagnostic.json"
         out_path.write_text(json.dumps(self._last_failed_diagnostic, indent=2), encoding="utf-8")
         return out_path
+
+    def release_transient_caches_for_isolated_run(self) -> dict[str, object]:
+        """Release heavy CPU parent caches (BVH, CSR adjacency, viewport caches, undo bloat) before spawning child."""
+        pre_mem = read_process_memory_mb()
+        self.viewport3d.release_transient_caches(keep_gpu_visuals=True)
+        if self._loaded_raycaster is not None:
+            try:
+                self._loaded_raycaster.release_bvh()
+            except Exception:
+                pass
+        if self._loaded_mesh is not None:
+            clear_mesh_selection_index_cache(self._loaded_mesh)
+            if hasattr(self._loaded_mesh, "_cache"):
+                try:
+                    self._loaded_mesh._cache.clear()
+                except Exception:
+                    pass
+        if len(self._undo_stack) > 5:
+            self._undo_stack = self._undo_stack[-5:]
+        gc.collect()
+        trimmed_os = trim_process_working_set_best_effort()
+        return {
+            "pre_trim_mb": pre_mem,
+            "post_trim_mb": read_process_memory_mb(),
+            "os_ws_trimmed": bool(trimmed_os),
+            "system_memory_gb": read_system_memory_gb(),
+        }
 
     def release_final_result_memory(self) -> dict[str, object]:
         """Release cached final solids/meshes from GUI memory and report post-release tree RAM."""

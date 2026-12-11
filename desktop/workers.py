@@ -9,11 +9,13 @@ import gc
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import queue
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -39,9 +41,12 @@ from engine.compute.resource_monitor import (
     MemoryBudgetExceededError,
     ResourceBudget,
     StageProfiler,
+    estimate_nondestructive_run_memory_mb,
+    read_gpu_memory_mb,
     read_process_memory_mb,
     read_process_tree_memory_mb,
     read_system_memory_gb,
+    trim_process_working_set_best_effort,
 )
 from engine.export.threemf import MaterialSpec, export_multimaterial_3mf, validate_3mf_archive
 from engine.geometry.conformal_layers import _build_cell_mask_solid, _cell_thickness_to_nodal, compute_surface_normals
@@ -394,6 +399,56 @@ def write_crash_diagnostic(
     return out_p
 
 
+def _estimate_project_workload_dims(project: StudioProject) -> dict[str, int]:
+    """Estimate mesh face_count, optical grid_cells, and streaming tile_count without full STL load."""
+    raw_regions = [
+        r for r in list(getattr(project, "decor_regions", []) or [])
+        if bool(getattr(r, "enabled", True)) and list(getattr(r, "face_ids", []) or [])
+    ]
+    selected_faces = sum(len(list(getattr(r, "face_ids", []) or [])) for r in raw_regions)
+
+    face_count = 0
+    model_raw = str(getattr(project, "model_path", "") or "").strip()
+    if model_raw:
+        try:
+            model_p = resolve_resource_path(model_raw)
+            if model_p.is_file():
+                fsize = int(model_p.stat().st_size)
+                if model_p.suffix.lower() == ".stl" and fsize >= 84:
+                    with model_p.open("rb") as fh:
+                        hdr = fh.read(84)
+                    n_tris = int(struct.unpack("<I", hdr[80:84])[0])
+                    if fsize == 84 + 50 * n_tris:
+                        face_count = n_tris
+                    else:
+                        face_count = max(1, fsize // 250)
+                else:
+                    face_count = max(1, fsize // 50)
+        except Exception:
+            face_count = 0
+
+    if face_count <= 0:
+        face_count = max(selected_faces * 2, 1000)
+
+    raw_max_cells = getattr(project, "max_grid_cells", None)
+    max_cells = int(raw_max_cells) if raw_max_cells is not None else 120000
+    res_raw = getattr(project, "resolution_mm_per_px", None)
+    if res_raw is not None and float(res_raw) > 0.0:
+        ref_faces = max(selected_faces, min(face_count, max(selected_faces, face_count // 2)))
+        est_area_mm2 = max(1200.0, float(ref_faces) * 0.16)
+        grid_cells = max(256, min(max_cells, int(round(est_area_mm2 / max(0.09, float(res_raw) ** 2)))))
+    else:
+        grid_cells = min(max_cells, 84 * 64)
+
+    tile_count = max(1, int(math.ceil(float(grid_cells) / 3200.0))) if grid_cells >= 24000 else 1
+    return {
+        "face_count": int(face_count),
+        "selected_faces": int(selected_faces),
+        "grid_cells": int(grid_cells),
+        "tile_count": int(tile_count),
+    }
+
+
 def execute_engine_pipeline(
     project: StudioProject,
     *,
@@ -597,6 +652,7 @@ def execute_engine_pipeline(
                     memory_guard=budget,
                     profiler=profiler,
                     conservative_extra_margin_mm=float(conservative_extra_margin_mm),
+                    build_trimesh_outputs=not bool(worker_isolated),
                 )
             else:
                 nx = 84
@@ -691,6 +747,16 @@ def execute_engine_pipeline(
 
             export_mode = str(getattr(project, "export_mode", "integral") or "integral")
             use_bed_export = export_mode == "split_for_printer"
+            if worker_isolated:
+                try:
+                    orig_mesh._cache.clear()
+                except Exception:
+                    pass
+                try:
+                    raycaster.release_bvh()
+                except Exception:
+                    pass
+                gc.collect()
             profiler.begin("export_3mf", backend="cpu_streaming_xml")
             try:
                 if use_bed_export:
@@ -730,24 +796,33 @@ def execute_engine_pipeline(
             parts_preview: list[tuple[str, trimesh.Trimesh, MaterialSpec]] = []
             final_meshes: dict[str, trimesh.Trimesh] = {}
             filament_colors_rgb01: dict[str, tuple[float, float, float]] = {}
-            for mname, (mm, f_idx) in nd_res.meshes.items():
-                fil = filaments[f_idx]
-                final_meshes[mname] = mm
-                filament_colors_rgb01[mname] = (
-                    fil.rgb[0] / 255.0,
-                    fil.rgb[1] / 255.0,
-                    fil.rgb[2] / 255.0,
-                )
-                parts_preview.append((mname, mm, MaterialSpec(fil.name, fil.rgb, int(phys_slots[f_idx]))))
+            if nd_res.meshes:
+                for mname, (mm, f_idx) in nd_res.meshes.items():
+                    fil = filaments[f_idx]
+                    final_meshes[mname] = mm
+                    filament_colors_rgb01[mname] = (
+                        fil.rgb[0] / 255.0,
+                        fil.rgb[1] / 255.0,
+                        fil.rgb[2] / 255.0,
+                    )
+                    parts_preview.append((mname, mm, MaterialSpec(fil.name, fil.rgb, int(phys_slots[f_idx]))))
 
-            pts_3d, cols_3d, nrms_3d, layers = _sample_parts_for_viewport(parts_preview)
-            core_m = nd_res.meshes.get("StructuralCore_F0", next(iter(nd_res.meshes.values())))[0]
-            if len(core_m.vertices) > 0:
-                c_step = max(1, len(core_m.vertices) // 4000)
-                prot_pts = np.asarray(core_m.vertices, dtype=np.float64)[::c_step]
-                z_thresh = float(np.percentile(prot_pts[:, 2], 22))
-                prot_pts = prot_pts[prot_pts[:, 2] <= z_thresh]
+                pts_3d, cols_3d, nrms_3d, layers = _sample_parts_for_viewport(parts_preview)
+                core_m = nd_res.meshes.get("StructuralCore_F0", next(iter(nd_res.meshes.values())))[0]
+                if len(core_m.vertices) > 0:
+                    c_step = max(1, len(core_m.vertices) // 4000)
+                    prot_pts = np.asarray(core_m.vertices, dtype=np.float64)[::c_step]
+                    z_thresh = float(np.percentile(prot_pts[:, 2], 22))
+                    prot_pts = prot_pts[prot_pts[:, 2] <= z_thresh]
+                else:
+                    prot_pts = np.zeros((0, 3), dtype=np.float64)
             else:
+                # Isolated worker exports 3MF directly and skips redundant Trimesh viewport copies;
+                # the GUI parent reloads final_meshes from the exported 3MF archive.
+                pts_3d = np.zeros((0, 3), dtype=np.float64)
+                cols_3d = np.zeros((0, 3), dtype=np.float64)
+                nrms_3d = np.zeros((0, 3), dtype=np.float64)
+                layers = {}
                 prot_pts = np.zeros((0, 3), dtype=np.float64)
 
             if _is_can():
@@ -1104,7 +1179,36 @@ class EngineRunWorker(QThread):
                 emergency_system_free_gb=1.5,
                 process_tree_root_pid=os.getpid(),
             )
-            parent_budget.preflight_check("parent_before_spawn", estimated_mb=32.0, mode="final")
+            trim_process_working_set_best_effort()
+            mem_start_pm = read_process_memory_mb()
+            mem_start_sys = read_system_memory_gb()
+            mem_start_gpu = read_gpu_memory_mb(force=True)
+            memory_at_start: dict[str, object] = {
+                "parent_memory_mb": mem_start_pm,
+                "system_memory_gb": mem_start_sys,
+                "gpu_memory_mb": mem_start_gpu,
+            }
+            wdims = _estimate_project_workload_dims(self.project)
+            memory_plan = estimate_nondestructive_run_memory_mb(
+                wdims["face_count"],
+                wdims["grid_cells"],
+                wdims["tile_count"],
+                is_isolated_gui=True,
+                parent_private_mb=float(mem_start_pm.get("private_mb", 0.0)),
+                emergency_reserve_gb=float(parent_budget.emergency_system_free_gb),
+                available_gb=float(mem_start_sys.get("available_gb", 0.0)),
+                commit_avail_gb=float(mem_start_sys.get("commit_avail_gb", mem_start_sys.get("available_gb", 0.0))),
+            )
+            if not bool(memory_plan.get("feasible", True)):
+                raise MemoryBudgetExceededError(
+                    "Preflight memoria insufficiente prima dello spawn worker isolato: "
+                    + str(memory_plan.get("reason", "host_memory_shortfall"))
+                )
+            parent_budget.preflight_check(
+                "parent_before_spawn",
+                estimated_mb=float(memory_plan.get("estimated_incremental_ram_mb", 32.0)),
+                mode="final",
+            )
 
             if is_frozen():
                 cmd = [sys.executable, "--engine-worker-job", str(req_json)]
@@ -1157,6 +1261,8 @@ class EngineRunWorker(QThread):
                 "peak_tree_ws_mb": 0.0,
                 "peak_tree_private_mb": 0.0,
                 "min_sys_avail_gb": None,
+                "min_commit_avail_gb": None,
+                "peak_vram_used_mb": float(mem_start_gpu.get("used_mb", 0.0)),
                 "triggered": False,
                 "trigger_reason": None,
             }
@@ -1206,6 +1312,17 @@ class EngineRunWorker(QThread):
                             watchdog_stats["min_sys_avail_gb"] = round(
                                 avail_w if prev_min is None else min(float(prev_min), avail_w), 2
                             )
+                        comm_w = float(chk_wd.get("commit_avail_gb", avail_w))
+                        if comm_w > 0.0:
+                            prev_cmin = watchdog_stats["min_commit_avail_gb"]
+                            watchdog_stats["min_commit_avail_gb"] = round(
+                                comm_w if prev_cmin is None else min(float(prev_cmin), comm_w), 2
+                            )
+                        gm_w = read_gpu_memory_mb(min_interval_s=1.0)
+                        watchdog_stats["peak_vram_used_mb"] = round(
+                            max(float(watchdog_stats["peak_vram_used_mb"]), float(gm_w.get("used_mb", 0.0))),
+                            1,
+                        )
                     except MemoryBudgetExceededError as wd_exc:
                         watchdog_stats["samples"] = int(watchdog_stats["samples"]) + 1
                         watchdog_stats["triggered"] = True
@@ -1216,6 +1333,12 @@ class EngineRunWorker(QThread):
                             pass
                         _terminate_and_reap_child(proc)
                         _cleanup_staging_dirs(out_dir, run_id=self.run_id)
+                        post_reap_memory: dict[str, object] = {
+                            "parent_memory_mb": read_process_memory_mb(),
+                            "process_tree_mb": read_process_tree_memory_mb(root_pid=os.getpid()),
+                            "system_memory_gb": read_system_memory_gb(),
+                            "gpu_memory_mb": read_gpu_memory_mb(force=True),
+                        }
                         crash_p = write_crash_diagnostic(
                             run_id=self.run_id,
                             worker_name="EngineRunWorker[isolated_watchdog]",
@@ -1226,7 +1349,13 @@ class EngineRunWorker(QThread):
                             worker_pid=worker_pid,
                             isolate_process=True,
                             native_state_tainted=False,
-                            extra={"watchdog_triggered": True, "parent_watchdog": watchdog_stats},
+                            extra={
+                                "watchdog_triggered": True,
+                                "parent_watchdog": watchdog_stats,
+                                "memory_at_start": memory_at_start,
+                                "memory_plan": memory_plan,
+                                "post_reap_memory": post_reap_memory,
+                            },
                         )
                         self.last_crash_diagnostic_path = crash_p
                         LOGGER.error(
@@ -1323,7 +1452,13 @@ class EngineRunWorker(QThread):
                     if not isinstance(sp, dict):
                         sp = {}
                         res["stage_profile"] = sp
+                    sp["memory_at_start"] = memory_at_start
+                    sp["memory_plan"] = memory_plan
                     sp["parent_watchdog"] = dict(watchdog_stats)
+                    sp["post_reap_memory"] = {
+                        "pre_reload_tree_mb": pre_reload_tree,
+                        "pre_reload_sys_gb": pre_reload_sys,
+                    }
                     sp["parent_reload_memory"] = {
                         "estimated_reload_mb": round(float(est_reload_mb), 2),
                         "pre_reload_tree_mb": pre_reload_tree,
@@ -1418,6 +1553,17 @@ class EngineRunWorker(QThread):
             _terminate_and_reap_child(proc)
             _cleanup_staging_dirs(out_dir, run_id=self.run_id)
             tb = traceback.format_exc()
+            extra_sup: dict[str, object] = {}
+            if "memory_at_start" in locals():
+                extra_sup["memory_at_start"] = locals()["memory_at_start"]
+            if "memory_plan" in locals():
+                extra_sup["memory_plan"] = locals()["memory_plan"]
+            extra_sup["post_reap_memory"] = {
+                "parent_memory_mb": read_process_memory_mb(),
+                "process_tree_mb": read_process_tree_memory_mb(root_pid=os.getpid()),
+                "system_memory_gb": read_system_memory_gb(),
+                "gpu_memory_mb": read_gpu_memory_mb(force=True),
+            }
             crash_p = write_crash_diagnostic(
                 run_id=self.run_id,
                 worker_name="EngineRunWorker[isolated_supervisor]",
@@ -1427,6 +1573,7 @@ class EngineRunWorker(QThread):
                 project=self.project,
                 isolate_process=True,
                 native_state_tainted=False,
+                extra=extra_sup,
             )
             self.last_crash_diagnostic_path = crash_p
             LOGGER.exception("Errore supervisore worker isolato (run_id=%s, stage=%s, diag=%s)", self.run_id, last_stage, crash_p)

@@ -359,6 +359,28 @@ class Viewport3DWidget(QWidget):
     def set_shared_raycaster(self, raycaster) -> None:
         self._shared_raycaster = raycaster
 
+    def release_transient_caches(self, *, keep_gpu_visuals: bool = True) -> None:
+        """Release heavy CPU viewport caches (BVH, parameterization, PIL/texture caches, CPU staging arrays)."""
+        self._param_cache.clear()
+        self._gl_tex_cache.clear()
+        self._pil_image_cache.clear()
+        if self._shared_raycaster is not None:
+            try:
+                self._shared_raycaster.release_bvh()
+            except Exception:
+                pass
+        if self._mesh is not None and hasattr(self._mesh, "_cache"):
+            try:
+                self._mesh._cache.clear()
+            except Exception:
+                pass
+        if keep_gpu_visuals and self._gl_canvas is not None and self.is_gpu_rendering_active():
+            self._live_region_overlays = []
+            try:
+                self._gl_canvas.release_cpu_staging_buffers()
+            except Exception:
+                pass
+
     def _on_tool_changed(self, _idx: int) -> None:
         self._tool_mode = str(self.cb_tool.currentData() or "orbit")
         self._drag_artwork_mode = self._tool_mode == "move_artwork"

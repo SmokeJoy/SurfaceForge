@@ -94,6 +94,13 @@ def _init_win32_apis() -> dict[str, Any]:
         psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PMC), ctypes.c_ulong]
         psapi.GetProcessMemoryInfo.restype = ctypes.c_int
 
+        try:
+            psapi.EmptyWorkingSet.argtypes = [ctypes.c_void_p]
+            psapi.EmptyWorkingSet.restype = ctypes.c_int
+            has_empty_ws = True
+        except AttributeError:
+            has_empty_ws = False
+
         _WIN32_APIS = {
             "k32": k32,
             "psapi": psapi,
@@ -101,8 +108,23 @@ def _init_win32_apis() -> dict[str, Any]:
             "PE32": _PE32,
             "MEMORYSTATUSEX": _MEMORYSTATUSEX,
             "INVALID_HANDLE": ctypes.c_void_p(-1).value,
+            "has_empty_ws": has_empty_ws,
         }
         return _WIN32_APIS
+
+
+def trim_process_working_set_best_effort() -> bool:
+    """Release trimmable clean pages from the current process working set (best-effort Windows helper)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        apis = _init_win32_apis()
+        if not apis.get("has_empty_ws"):
+            return False
+        ok = bool(apis["psapi"].EmptyWorkingSet(apis["k32"].GetCurrentProcess()))
+        return ok
+    except Exception:
+        return False
 
 
 class MemoryBudgetExceededError(RuntimeError):
@@ -292,7 +314,7 @@ def read_process_tree_memory_mb(root_pid: int | None = None) -> dict[str, Any]:
 
 
 def read_system_memory_gb() -> dict[str, float]:
-    """Return total, available physical RAM in GiB and OS memory load percentage."""
+    """Return total, available physical RAM, commit limits in GiB and OS memory load percentage."""
     if sys.platform == "win32":
         import ctypes
 
@@ -304,10 +326,12 @@ def read_system_memory_gb() -> dict[str, float]:
             return {
                 "total_gb": round(float(ms.ullTotalPhys) / gib, 2),
                 "available_gb": round(float(ms.ullAvailPhys) / gib, 2),
+                "commit_total_gb": round(float(ms.ullTotalPageFile) / gib, 2),
+                "commit_avail_gb": round(float(ms.ullAvailPageFile) / gib, 2),
                 "load_pct": float(ms.dwMemoryLoad),
             }
 
-    tot_gb, avail_gb = 0.0, 0.0
+    tot_gb, avail_gb, commit_tot_gb, commit_avail_gb = 0.0, 0.0, 0.0, 0.0
     try:
         vals: dict[str, float] = {}
         with open("/proc/meminfo", "r", encoding="utf-8") as fh:
@@ -317,10 +341,19 @@ def read_system_memory_gb() -> dict[str, float]:
                     vals[parts[0].rstrip(":")] = float(parts[1]) / (1024.0 * 1024.0)
         tot_gb = vals.get("MemTotal", 0.0)
         avail_gb = vals.get("MemAvailable", vals.get("MemFree", 0.0))
+        commit_tot_gb = vals.get("CommitLimit", tot_gb)
+        committed = vals.get("Committed_AS", 0.0)
+        commit_avail_gb = max(0.0, commit_tot_gb - committed) if commit_tot_gb > 0 else avail_gb
     except OSError:
         pass
     load_pct = round(100.0 * (1.0 - avail_gb / max(tot_gb, 1e-6)), 1) if tot_gb > 0 else 0.0
-    return {"total_gb": round(tot_gb, 2), "available_gb": round(avail_gb, 2), "load_pct": load_pct}
+    return {
+        "total_gb": round(tot_gb, 2),
+        "available_gb": round(avail_gb, 2),
+        "commit_total_gb": round(commit_tot_gb or tot_gb, 2),
+        "commit_avail_gb": round(commit_avail_gb or avail_gb, 2),
+        "load_pct": load_pct,
+    }
 
 
 def read_gpu_memory_mb(*, force: bool = False, min_interval_s: float = 1.5) -> dict[str, Any]:
@@ -335,6 +368,8 @@ def read_gpu_memory_mb(*, force: bool = False, min_interval_s: float = 1.5) -> d
         "used_mb": 0.0,
         "total_mb": 0.0,
         "free_mb": 0.0,
+        "dedicated_used_mb": 0.0,
+        "dedicated_total_mb": 0.0,
         "util_pct": 0.0,
     }
     try:
@@ -353,12 +388,16 @@ def read_gpu_memory_mb(*, force: bool = False, min_interval_s: float = 1.5) -> d
             line = res.stdout.strip().splitlines()[0]
             parts = [p.strip() for p in line.split(",")]
             if len(parts) >= 5:
+                u_mb = float(parts[1])
+                t_mb = float(parts[2])
                 out = {
                     "available": True,
                     "name": parts[0],
-                    "used_mb": float(parts[1]),
-                    "total_mb": float(parts[2]),
+                    "used_mb": u_mb,
+                    "total_mb": t_mb,
                     "free_mb": float(parts[3]),
+                    "dedicated_used_mb": u_mb,
+                    "dedicated_total_mb": t_mb,
                     "util_pct": float(parts[4]),
                 }
     except Exception:
@@ -367,6 +406,74 @@ def read_gpu_memory_mb(*, force: bool = False, min_interval_s: float = 1.5) -> d
     _GPU_CACHE["ts"] = now
     _GPU_CACHE["data"] = out
     return dict(out)
+
+
+def estimate_nondestructive_run_memory_mb(
+    face_count: int,
+    grid_cells: int,
+    tile_count: int = 1,
+    *,
+    is_isolated_gui: bool = False,
+    parent_private_mb: float = 0.0,
+    emergency_reserve_gb: float = 1.5,
+    available_gb: float | None = None,
+    commit_avail_gb: float | None = None,
+) -> dict[str, Any]:
+    """Compute realistic preflight peak RAM and commit-headroom plan BEFORE spawning heavy workers."""
+    n_faces = max(0, int(face_count))
+    n_cells = max(0, int(grid_cells))
+    n_tiles = max(1, int(tile_count))
+
+    mesh_mb = max(24.0, float(n_faces) * 0.00022)
+    bvh_mb = max(16.0, float(n_faces) * 0.00042)
+    tiled_work_mb = max(32.0, float(n_cells) * 0.016 + float(n_tiles) * 18.0)
+    child_base_mb = 280.0
+
+    est_child_peak_ws_mb = child_base_mb + mesh_mb + max(bvh_mb, tiled_work_mb) + 350.0
+    est_child_peak_private_mb = est_child_peak_ws_mb * 1.25
+    est_incremental_mb = est_child_peak_ws_mb
+
+    if available_gb is None or commit_avail_gb is None:
+        sm = read_system_memory_gb()
+        avail = float(sm["available_gb"]) if available_gb is None else float(available_gb)
+        comm_avail = float(sm.get("commit_avail_gb", avail)) if commit_avail_gb is None else float(commit_avail_gb)
+    else:
+        avail = float(available_gb)
+        comm_avail = float(commit_avail_gb)
+
+    parent_priv = max(0.0, float(parent_private_mb))
+    combined_proj_priv_gb = (parent_priv + est_child_peak_private_mb) / 1024.0
+    inc_gb = est_incremental_mb / 1024.0
+    priv_gb = est_child_peak_private_mb / 1024.0
+    reserve = max(0.0, float(emergency_reserve_gb))
+
+    reasons: list[str] = []
+    if avail > 0.0 and (avail - inc_gb) < reserve:
+        reasons.append(
+            f"available_ram_shortfall (avail={avail:.2f} GB, est_inc={inc_gb:.2f} GB, reserve={reserve:.2f} GB)"
+        )
+    if comm_avail > 0.0 and (comm_avail - priv_gb) < 0.5:
+        reasons.append(
+            f"commit_headroom_shortfall (commit_avail={comm_avail:.2f} GB, est_priv={priv_gb:.2f} GB)"
+        )
+
+    feasible = len(reasons) == 0
+    return {
+        "face_count": n_faces,
+        "grid_cells": n_cells,
+        "tile_count": n_tiles,
+        "is_isolated_gui": bool(is_isolated_gui),
+        "estimated_child_peak_ws_mb": round(est_child_peak_ws_mb, 1),
+        "estimated_child_peak_private_mb": round(est_child_peak_private_mb, 1),
+        "estimated_incremental_ram_mb": round(est_incremental_mb, 1),
+        "parent_retained_private_mb": round(parent_priv, 1),
+        "combined_projected_private_gb": round(combined_proj_priv_gb, 3),
+        "available_gb": round(avail, 2),
+        "commit_avail_gb": round(comm_avail, 2),
+        "emergency_reserve_gb": round(reserve, 2),
+        "feasible": bool(feasible),
+        "reason": "; ".join(reasons) if reasons else "feasible",
+    }
 
 
 @dataclass
@@ -510,6 +617,7 @@ class StageProfiler:
             "tree_private_mb": tree_pm["tree_private_mb"],
             "child_process_count": tree_pm["child_process_count"],
             "sys_avail_gb": sm["available_gb"],
+            "commit_avail_gb": sm.get("commit_avail_gb", sm["available_gb"]),
             "vram_used_mb": gm["used_mb"],
             "vram_total_mb": gm["total_mb"],
             "notes": notes,
@@ -534,6 +642,7 @@ class StageProfiler:
         peak_tree_ws = max([tree_pm["tree_working_set_mb"], *(s.get("tree_working_set_mb", 0.0) for s in self.stages)], default=tree_pm["tree_working_set_mb"])
         peak_tree_priv = max([tree_pm["tree_private_mb"], *(s.get("tree_private_mb", 0.0) for s in self.stages)], default=tree_pm["tree_private_mb"])
         min_avail = min([sm["available_gb"], *(s["sys_avail_gb"] for s in self.stages if s["sys_avail_gb"] > 0)], default=sm["available_gb"])
+        min_commit_avail = min([sm.get("commit_avail_gb", sm["available_gb"]), *(s.get("commit_avail_gb", 0.0) for s in self.stages if float(s.get("commit_avail_gb", 0.0)) > 0)], default=sm.get("commit_avail_gb", sm["available_gb"]))
         peak_vram = max([gm["used_mb"], *(s["vram_used_mb"] for s in self.stages)], default=gm["used_mb"])
         return {
             "total_elapsed_s": round(time.perf_counter() - self.t_init, 3),
@@ -549,7 +658,9 @@ class StageProfiler:
             "sampling_note": "sampled_at_stage_boundaries_plus_os_peak_ws",
             "per_stage_backends": {s["stage"]: s["backend"] for s in self.stages},
             "min_sys_avail_gb": round(float(min_avail), 2),
+            "min_commit_avail_gb": round(float(min_commit_avail), 2),
             "sys_total_gb": sm["total_gb"],
+            "commit_total_gb": sm.get("commit_total_gb", sm["total_gb"]),
             "gpu_name": gm["name"],
             "peak_vram_used_mb": round(float(peak_vram), 1),
             "vram_total_mb": round(float(gm["total_mb"]), 1),

@@ -46,6 +46,29 @@ class SharedMeshRaycaster:
             )
             self._bvh_warmed = True
 
+    def release_bvh(self) -> None:
+        """Release cached trimesh rtree BVH & derived triangle caches; lazily rebuilds on next raycast."""
+        with _RTREE_GLOBAL_LOCK:
+            try:
+                ray_obj = self.mesh.__dict__.get("ray")
+                ray_cache = getattr(ray_obj, "_cache", None)
+                if ray_cache is not None and hasattr(ray_cache, "clear"):
+                    ray_cache.clear()
+            except Exception:
+                pass
+            try:
+                cache_obj = getattr(self.mesh, "_cache", None)
+                cache_dict = getattr(cache_obj, "cache", None)
+                if isinstance(cache_dict, dict):
+                    cache_dict.pop("triangles_tree", None)
+                    cache_dict.pop("triangles", None)
+                    cache_dict.pop("face_normals", None)
+                elif cache_obj is not None and hasattr(cache_obj, "clear"):
+                    cache_obj.clear()
+            except Exception:
+                pass
+            self._bvh_warmed = False
+
     @staticmethod
     def transform_rays(
         origins: np.ndarray,

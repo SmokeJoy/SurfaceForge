@@ -2907,6 +2907,9 @@ def export_nondestructive_integral_3mf(
         out_file = stage_dir / filename
         # Keep bed_center_xy equal to current XY centroid so 3MF transform is exact identity (0, 0, 0)
         export_multimaterial_3mf(export_parts, out_file, bed_center_xy=(float(cur_cxy[0]), float(cur_cxy[1])))
+        export_parts.clear()
+        del export_parts
+        gc.collect()
 
         rt, rt_cad, reloaded_pts = _reload_3mf_dual_audit(
             out_file,
@@ -4183,7 +4186,7 @@ def _compute_region_solids_world(
         w2l_3x4 = prep["w2l_3x4"]
         l2w_3x4 = prep["l2w_3x4"]
         w2l_rot = prep["w2l_rot"]
-        rc_world = prep["rc_world"]
+        rc_world = None
         rc_prior_world = prep["rc_prior_world"]
         prior_world_mesh = prep["prior_world_mesh"]
         selected_set = prep["selected_set"]
@@ -4540,6 +4543,23 @@ def _compute_region_solids_world(
         ) if roi_defined else np.zeros((ny - 1, nx - 1), dtype=bool)
 
         _add_timing("parameterize_and_raycast", time.perf_counter() - t_param0)
+        # Release heavy BVH rtree caches right after initial raycasting so they don't stay resident during tile CSG
+        try:
+            rc_world.release_bvh()
+        except Exception:
+            pass
+        if (not has_prior_regions) and hasattr(mesh_for_ray_world, "_cache"):
+            try:
+                mesh_for_ray_world._cache.clear()
+            except Exception:
+                pass
+        if rc_prior_world is not None:
+            try:
+                rc_prior_world.release_bvh()
+            except Exception:
+                pass
+            rc_prior_world = None
+        prior_world_mesh = None
         _check_runtime_budget("optical_matching")
         t_opt0 = time.perf_counter()
         eff_layers = 0 if matching_mode == "direct" else max_top_layers
@@ -4669,9 +4689,8 @@ def _compute_region_solids_world(
                 "w2l_3x4": w2l_3x4,
                 "l2w_3x4": l2w_3x4,
                 "w2l_rot": w2l_rot,
-                "rc_world": rc_world,
-                "rc_prior_world": rc_prior_world,
-                "prior_world_mesh": prior_world_mesh,
+                "rc_prior_world": None,
+                "prior_world_mesh": None,
                 "selected_set": selected_set,
                 "zmax_l": zmax_l,
                 "u_grid": u_grid,
@@ -4867,7 +4886,7 @@ def _compute_region_solids_world(
             del p_raw
 
             core_tm_out = manifold_to_trimesh(core_out)
-            verify_mask_g = carve_cells if use_tiled_streaming else paint_cells
+            verify_mask_g = paint_cells
             if ray_mode_used == "+Z":
                 res_wall_stats, res_wall_failures = verify_residual_wall_thickness(
                     core_out,
@@ -4902,14 +4921,17 @@ def _compute_region_solids_world(
                     cylinder_center_xz_mm=param.cylinder_center_xz_mm,
                     cylinder_radius_mm=param.cylinder_radius_mm,
                 )
+            if hasattr(core_tm_out, "_cache"):
+                core_tm_out._cache.clear()
 
             n_v = int(res_wall_stats.get("violations", 0))
             prior_viols: list[dict[str, object]] = []
             if prior_ctxs and np.any(carve_cells):
                 core_tm_rc = SharedMeshRaycaster(core_tm_out, default_chunk_size=1024)
                 for p_ctx in prior_ctxs:
-                    p_stats, _ = _check_region_ctx_residual_wall(core_out, core_tm_rc.mesh if hasattr(core_tm_rc, "mesh") else core_tm_out, core_tm_rc, p_ctx)
+                    p_stats, _ = _check_region_ctx_residual_wall(core_out, core_tm_rc.mesh if hasattr(core_tm_rc, "mesh") else core_out, core_tm_rc, p_ctx)
                     prior_viols.extend(list(p_stats.get("violating_cells") or []))
+                core_tm_rc.release_bvh()
                 del core_tm_rc
 
             if it_g == 0:
@@ -4984,6 +5006,10 @@ def _compute_region_solids_world(
     _check_runtime_budget("global_pocket_carve")
     t_gp0 = time.perf_counter()
     pocket_in_global, next_core_world, core_world_tm = _run_global_pocket_carve_and_wall_repair()
+    if use_tiled_streaming:
+        del core_world_tm
+        core_world_tm = None  # type: ignore[assignment]
+        gc.collect()
     if not np.any(paint_cells):
         raise GeometryGateError(
             f"Regione '{region.name}' non decorabile: nessuna cella rimasta dopo la correzione adattiva dello spessore."
@@ -5110,13 +5136,15 @@ def _compute_region_solids_world(
 
         total_tiles = ntx * nty
         done_tiles = 0
-        for tx_idx, strip_mf in enumerate(u_strips):
-            if strip_mf.is_empty():
+        for tx_idx in range(len(u_strips)):
+            strip_mf = u_strips[tx_idx]
+            u_strips[tx_idx] = None  # type: ignore[call-overload]
+            if strip_mf is None or strip_mf.is_empty():
                 done_tiles += nty
                 continue
             t_vp0 = time.perf_counter()
             rem_v = strip_mf
-            v_tiles: list[m3d.Manifold] = []
+            v_tiles: list[m3d.Manifold | None] = []
             for idx_j in j_cuts[1:-1]:
                 rem_v, lo_tile = rem_v.split_by_plane(n_v.tolist(), float(vs[idx_j] + off_v0))
                 v_tiles.append(lo_tile)
@@ -5125,12 +5153,14 @@ def _compute_region_solids_world(
             _add_timing("tile_plane_splitting", time.perf_counter() - t_vp0)
 
             i0, i1 = i_cuts[tx_idx], i_cuts[tx_idx + 1]
-            for ty_idx, tile_mf in enumerate(v_tiles):
+            for ty_idx in range(len(v_tiles)):
+                tile_mf = v_tiles[ty_idx]
+                v_tiles[ty_idx] = None
                 _check_runtime_budget(f"tile_{done_tiles + 1}_{total_tiles}")
                 j0, j1 = j_cuts[ty_idx], j_cuts[ty_idx + 1]
                 q_color = (tx_idx % 2) * 2 + (ty_idx % 2)
                 t_tile0 = time.perf_counter()
-                if not tile_mf.is_empty() and float(tile_mf.volume()) > 1e-6:
+                if tile_mf is not None and not tile_mf.is_empty() and float(tile_mf.volume()) > 1e-6:
                     crv_s = carve_cells[j0:j1, i0:i1]
                     if not np.any(crv_s):
                         core_ret_buckets.append(tile_mf)
@@ -5181,11 +5211,12 @@ def _compute_region_solids_world(
                 if progress_cb is not None:
                     pct_p = 60 + int(22 * done_tiles / max(total_tiles, 1))
                     progress_cb(pct_p, f"Partizione tiled '{region.name}': {done_tiles}/{total_tiles} blocchi...")
-                if done_tiles % 4 == 0:
+                if (memory_guard is not None and memory_guard.low_memory_mode) or (done_tiles % 2 == 0):
                     gc.collect()
         del u_strips
 
         t_comp0 = time.perf_counter()
+        core_returned_any = bool(core_ret_buckets)
         if core_ret_buckets:
             next_core_world = _balanced_union_manifolds([next_core_world, *core_ret_buckets])
             core_world_tm = manifold_to_trimesh(next_core_world)
@@ -5263,22 +5294,28 @@ def _compute_region_solids_world(
         gc.collect()
         _add_timing("compose_and_core_return", time.perf_counter() - t_comp0)
 
-        # Global final residual core wall verification across full Core
-        res_wall_stats, res_wall_failures = verify_residual_wall_thickness(
-            next_core_world,
-            None,
-            u_grid,
-            v_grid,
-            d_outer_g,
-            wall_perp_g,
-            ncos_g,
-            paint_cells,
-            min_wall,
-            "+Z",
-            core_world_mesh=core_world_tm,
-            local_to_world_4x4=param.local_to_world_4x4,
-            world_to_local_4x4=param.world_to_local_4x4,
-        )
+        # Global final residual core wall verification ONLY if Core actually changed by returning uncarved tiles
+        if core_returned_any:
+            res_wall_stats, res_wall_failures = verify_residual_wall_thickness(
+                next_core_world,
+                None,
+                u_grid,
+                v_grid,
+                d_outer_g,
+                wall_perp_g,
+                ncos_g,
+                paint_cells,
+                min_wall,
+                "+Z",
+                core_world_mesh=core_world_tm,
+                local_to_world_4x4=param.local_to_world_4x4,
+                world_to_local_4x4=param.world_to_local_4x4,
+            )
+            if core_world_tm is not None and hasattr(core_world_tm, "_cache"):
+                core_world_tm._cache.clear()
+            del core_world_tm
+            core_world_tm = None  # type: ignore[assignment]
+            gc.collect()
 
     # Strict geometric equivalence & volume-preserving cleanup for coplanar phantom edge tetrahedra vs next_core_world
     t_ph0 = time.perf_counter()
@@ -5358,12 +5395,14 @@ def _compute_region_solids_world(
 
     # Build lightweight local views ONLY on the final converged result for post-clamp optics
     t_pc0 = time.perf_counter()
-    if len(core_world_tm.vertices) > 0:
+    if core_world_tm is not None and len(core_world_tm.vertices) > 0:
         core_local_tm = trimesh.Trimesh(
             vertices=trimesh.transformations.transform_points(core_world_tm.vertices, param.world_to_local_4x4),
             faces=core_world_tm.faces,
             process=False,
         )
+    elif not next_core_world.is_empty():
+        core_local_tm = manifold_to_trimesh(next_core_world.transform(w2l_3x4))
     else:
         core_local_tm = trimesh.Trimesh()
     mat_local_tms = {
@@ -5436,6 +5475,11 @@ def _compute_region_solids_world(
         "failed_cells_world_xyz": failed_xyz,
     }
 
+    if hasattr(core_local_tm, "_cache"):
+        core_local_tm._cache.clear()
+    for tm_m in mat_local_tms.values():
+        if hasattr(tm_m, "_cache"):
+            tm_m._cache.clear()
     del core_local_tm, core_world_tm, mat_local_tms, prior_world_mesh, rc_prior_world
     gc.collect()
 
@@ -5585,6 +5629,7 @@ def apply_nondestructive_multi_region_painting(
     conservative_extra_margin_mm: float = 0.0,
     checkpoint_path: str | Path | None = None,
     max_runtime_s: float | None = None,
+    build_trimesh_outputs: bool = True,
 ) -> NonDestructiveResult:
     """Apply 1..N independent artwork regions onto selected 3D mesh patches with explicit overlap handling."""
     from engine.optics.smart_hybrid import analyze_layer_cross_sections
@@ -5765,14 +5810,18 @@ def apply_nondestructive_multi_region_painting(
         core_mf = cur_core_mf
         material_manifolds: dict[int, m3d.Manifold] = {}
         core_final_tm = manifold_to_trimesh(core_mf)
-        meshes: dict[str, tuple[trimesh.Trimesh, int]] = {"StructuralCore_F0": (core_final_tm, 0)}
+        meshes: dict[str, tuple[trimesh.Trimesh, int]] = (
+            {"StructuralCore_F0": (core_final_tm, 0)} if build_trimesh_outputs else {}
+        )
         used_fils = {0}
         for f_idx, plist in sorted(merged_mat_pieces.items()):
             mf_f = m3d.Manifold.batch_boolean(plist, m3d.OpType.Add) if len(plist) > 1 else plist[0]
             if not mf_f.is_empty() and float(mf_f.volume()) > 1e-6:
                 material_manifolds[f_idx] = mf_f
-                meshes[f"Decor_F{f_idx}"] = (manifold_to_trimesh(mf_f), f_idx)
+                if build_trimesh_outputs:
+                    meshes[f"Decor_F{f_idx}"] = (manifold_to_trimesh(mf_f), f_idx)
                 used_fils.add(f_idx)
+        del merged_mat_pieces
 
         extra_failures = list(all_res_wall_failures)
         if len(reg_outputs) > 1:
@@ -5806,6 +5855,11 @@ def apply_nondestructive_multi_region_painting(
         stage_timings_s["unselected_faces_check"] = round(
             float(stage_timings_s.get("unselected_faces_check", 0.0)) + (time.perf_counter() - t_unsel0), 4
         )
+        if hasattr(core_final_tm, "_cache"):
+            core_final_tm._cache.clear()
+        if not build_trimesh_outputs:
+            del core_final_tm
+            gc.collect()
         if not unsel_ok:
             extra_failures.append(f"Non-selected faces carved unexpectedly: {unsel_audit['carved_violations']} violations.")
 

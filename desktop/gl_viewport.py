@@ -483,6 +483,14 @@ class GLMeshCanvas(QtOpenGLWidgets.QOpenGLWidget):
         self._material_parts_dirty = True
         self.update()
 
+    def release_cpu_staging_buffers(self) -> None:
+        """Drop CPU staging arrays after GPU VBO/texture uploads while preserving GPU visuals."""
+        self._pending_overlays = []
+        self._pending_material_parts = []
+        if self._base_gpu is not None:
+            self._base_normals = None
+            self._base_colors = None
+
     def set_problem_markers(
         self,
         reduced_xyz: np.ndarray | list[list[float]] | None = None,
@@ -869,6 +877,7 @@ class GLMeshCanvas(QtOpenGLWidgets.QOpenGLWidget):
                     vram_bytes=len(v_bytes) + (w * h * 4),
                 )
             )
+        self._pending_overlays = []
 
     def _upload_material_parts_if_dirty(self) -> None:
         if not self._material_parts_dirty:
@@ -899,6 +908,8 @@ class GLMeshCanvas(QtOpenGLWidgets.QOpenGLWidget):
                         rgb01=(float(rgb[0]), float(rgb[1]), float(rgb[2])),
                     )
                 )
+        if self._gl is not None:
+            self._pending_material_parts = []
 
     def _sync_dirty_uploads(self) -> None:
         if self._base_dirty:
@@ -917,6 +928,9 @@ class GLMeshCanvas(QtOpenGLWidgets.QOpenGLWidget):
                     self._base_colors,
                     self._base_faces,
                 )
+                if self._base_gpu is not None:
+                    self._base_normals = None
+                    self._base_colors = None
             self._highlight_dirty = True
             self._hover_dirty = True
             self._pick_cache_valid = False

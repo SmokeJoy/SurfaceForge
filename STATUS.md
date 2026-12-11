@@ -1,12 +1,24 @@
 # STATUS — NoLimits3D SurfaceForge
 
-**Versione corrente**: `0.7.1b1` (`Studio v0.2 Beta Candidate` — **P7-UAT-R11 Stabilità Partizione Materiali & Verifica Post-Compose per Tile**, branch `phase7/uat-r3-perf-gpu-usability`)
+**Versione corrente**: `0.7.1b1` (`Studio v0.2 Beta Candidate` — **P7-UAT-R11-RAM Ottimizzazione Memoria GUI+Worker & Preflight Headroom**, branch `phase7/uat-r3-perf-gpu-usability`)
 **Repository GitHub**: `SmokeJoy/SurfaceForge`
 **Ambito revisione corrente**:
 - **PR #2 (`phase7/p0-geometry-gates` -> `673df1a`)**: P0 generic engine accettato tecnicamente (Draft aperto, CI GREEN `#46161278802`).
 - **PR #3 (`phase7/p1-smart-hybrid` -> `a61d45a`)**: P1-Core SMART HYBRID + correzioni P7-P1-R1 (Draft aperto, CI GREEN `#46383197824`).
 - **PR #4 (`phase7/beta-windows-candidate`)**: Packaging Windows Beta Candidate + Decoratore 3D Universale.
 - **Branch `phase7/uat-r3-perf-gpu-usability` (risposta tecnica a P7-UAT-R3..R11, Beta pubblica ancora CONGELATA)**:
+  - **UAT-R11-RAM Riduzione Consumo Combinato GUI+Worker, Preflight Realistico & Telemetria Commit/VRAM**:
+    - **Rilascio cache GUI padre durante l'esecuzione isolata (`desktop/main_window.py`, `desktop/viewport3d.py`, `desktop/gl_viewport.py`, `engine/geometry/raycast_accel.py`, `engine/geometry/surface_selection.py`, `desktop/workers.py`)**:
+      - `SharedMeshRaycaster.release_bvh()` svuota `ray._cache` e `mesh._cache.cache['triangles_tree'/'triangles'/'face_normals']` preservando `Trimesh.ray` per la ricostruzione lazy al successivo raycast.
+      - `clear_mesh_selection_index_cache()` rilascia i buffer CSR/adiacenza; `GLMeshCanvas.release_cpu_staging_buffers()` svuota gli array CPU staging (`_pending_overlays`, `_pending_material_parts`, `_base_normals`/`_base_colors`) dopo upload su GPU mantenendo intatto il render.
+      - `MainWindow.release_transient_caches_for_isolated_run()` invoca il rilascio cache + `trim_process_working_set_best_effort()` (`EmptyWorkingSet`) prima dello spawn isolato e passa `preloaded_mesh=None`/`preloaded_raycaster=None` al worker.
+    - **Riduzione ritenzione nel motore non-distruttivo & worker (`engine/geometry/nondestructive_engine.py`, `desktop/workers.py`)**:
+      - Rilascio di `rc_world`, `mesh_for_ray_world._cache`, `prior_world_mesh` dopo il raycasting iniziale, pulizia `export_parts` prima del dual roundtrip reload 3MF e verifica wall-repair mirata alle sole `paint_cells`.
+      - Nel tiled streaming, rilascio di `core_world_tm` prima del loop tile, sgombero progressivo di `u_strips`/`v_tiles` con `gc.collect()` cadenzato e ricostruzione finale di `core_world_tm` solo se qualche materiale ha restituito celle core.
+      - Nuovo flag `build_trimesh_outputs=False` per il worker isolato: evita la duplicazione in memoria di un dizionario `Trimesh` separato quando la GUI padre ricarica le parti direttamente dal `.3mf` esportato.
+    - **Telemetria Commit/VRAM & Preflight Fail-Closed (`engine/compute/resource_monitor.py`, `desktop/workers.py`)**:
+      - `read_system_memory_gb()` espone `commit_total_gb` / `commit_avail_gb`; `read_gpu_memory_mb()` espone `dedicated_used_mb` / `dedicated_total_mb`.
+      - `_estimate_project_workload_dims()` + `estimate_nondestructive_run_memory_mb()` stimano il picco incrementale atteso e la headroom di commit prima dello spawn del processo isolato (mantenendo invariata la riserva minima `1.50 GB`), registrando `memory_at_start`, `memory_plan`, `post_reap_memory`, `min_commit_avail_gb` e `peak_vram_used_mb`.
   - **UAT-R11 Stabilità Partizione Materiali, Allineamento Locale Intra-Tile & Uncompose Post-Compose Proven Disjoint (`engine/geometry/nondestructive_engine.py`)**:
     - **Causa radice riprodotta su asset curvo denso (`1.634.390` triangoli, patch selezionata a `1,50 mm/px`)**:
       1. `Manifold.compose` combinava più tile dello stesso quadrante `q0` (distanti ~250 mm tra loro) in un unico `Manifold` multi-componente: l'ampliamento del bounding box ~4× riduceva la precisione della griglia interna `manifold3d`, generando 3 tetraedri degeneri (`12` triangoli = `0,030655 mm³`) su una singola coppia `Decor_*_bot_q0 ^ Decor_*_top_q0`, nonostante i singoli tile costituenti `0..14` fossero tutti strettamente disgiunti (`0,000000 mm³`) all'interno di ciascun tile. Questo singolo falso positivo disabilitava il bound esatto di teoria della misura causando il fallback sull'unione a 61 parti (`1,240068 mm³` sliver coplanari).
