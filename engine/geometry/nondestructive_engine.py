@@ -3981,22 +3981,53 @@ def _split_pocket_canonically_world(
         if len(active_here) == 1:
             out_map.setdefault(active_here[0], {})[tier_label] = tier_mf
             return
-        rem = tier_mf
-        for idx_act, f_idx in enumerate(active_here[:-1]):
-            if rem.is_empty() or float(rem.volume()) <= 1e-6:
-                break
-            # Strictly disjoint on carved cells, padded only into ~valid_carve border
-            m_f = np.where(valid_carve, assign_map == f_idx, (assign_map == f_idx) & ext_mask)
-            if not np.any(m_f):
-                continue
-            is_last_split = idx_act == (len(active_here) - 2)
-            piece_f, rem = _split_exact_clean(
-                rem, d_outside + 0.10, d_deep - 0.10, m_f, check_b_drift=is_last_split
-            )
-            if not piece_f.is_empty() and float(piece_f.volume()) > 1e-6:
-                out_map.setdefault(f_idx, {})[tier_label] = piece_f
-        if not rem.is_empty() and float(rem.volume()) > 1e-6:
-            out_map.setdefault(active_here[-1], {})[tier_label] = rem
+        tier_vol = float(tier_mf.volume())
+
+        def _run_order(order_fils: list[int], *, always_check_b_drift: bool) -> dict[int, m3d.Manifold]:
+            order_pieces: dict[int, m3d.Manifold] = {}
+            rem_cur = tier_mf
+            for idx_act, f_idx in enumerate(order_fils[:-1]):
+                if rem_cur.is_empty() or float(rem_cur.volume()) <= 1e-6:
+                    break
+                # Strictly disjoint on carved cells, padded only into ~valid_carve border
+                m_f = np.where(valid_carve, assign_map == f_idx, (assign_map == f_idx) & ext_mask)
+                if not np.any(m_f):
+                    continue
+                is_last_split = idx_act == (len(order_fils) - 2)
+                piece_f, rem_cur = _split_exact_clean(
+                    rem_cur,
+                    d_outside + 0.10,
+                    d_deep - 0.10,
+                    m_f,
+                    check_b_drift=(always_check_b_drift or is_last_split),
+                )
+                if not piece_f.is_empty() and float(piece_f.volume()) > 1e-6:
+                    order_pieces[f_idx] = piece_f
+            if not rem_cur.is_empty() and float(rem_cur.volume()) > 1e-6:
+                order_pieces[order_fils[-1]] = rem_cur
+            return order_pieces
+
+        best_pieces = _run_order(active_here, always_check_b_drift=False)
+        best_drift = max((_manifold_mesh64_reload_drift_mm3(m) for m in best_pieces.values()), default=0.0)
+        if best_drift > 1e-4:
+            for cand_order in (active_here, list(reversed(active_here))):
+                cand_pieces = _run_order(cand_order, always_check_b_drift=True)
+                if not cand_pieces:
+                    continue
+                if any(m.status() != m3d.Error.NoError for m in cand_pieces.values()):
+                    continue
+                cand_vol_err = abs(sum(float(m.volume()) for m in cand_pieces.values()) - tier_vol)
+                if cand_vol_err > 1e-4:
+                    continue
+                cand_drift = max((_manifold_mesh64_reload_drift_mm3(m) for m in cand_pieces.values()), default=0.0)
+                if cand_drift < best_drift:
+                    best_pieces = cand_pieces
+                    best_drift = cand_drift
+                if best_drift <= 1e-4:
+                    break
+
+        for f_idx, pmf in best_pieces.items():
+            out_map.setdefault(f_idx, {})[tier_label] = pmf
 
     top_assign_strict = np.where(b_sub == 0, np.where(t_sub >= 0, t_sub, 0), np.where(t_sub >= 0, t_sub, b_sub))
     top_assign_padded = np.where(carve_sub, top_assign_strict, top_assign_all)
@@ -5837,6 +5868,7 @@ def apply_nondestructive_multi_region_painting(
         }
 
     t_rd0 = time.perf_counter()
+    selected_strategy = "s2pocket_bo_cutters"
     pass0_drift = _has_reload_drift(core_mf, material_export_parts)
     per_strategy_audit: list[dict[str, Any]] = [
         _strategy_audit_row("s2pocket_bo_cutters", pass0_res, pass0_drift)
@@ -5849,6 +5881,7 @@ def apply_nondestructive_multi_region_painting(
             alt_drift = _has_reload_drift(alt_res[2], alt_res[4])
             per_strategy_audit.append(_strategy_audit_row(alt_strategy, alt_res, alt_drift))
             if alt_res[9]["gate_passed"] and alt_res[8] and not alt_drift:
+                selected_strategy = alt_strategy
                 (
                     reg_outputs,
                     region_audit,
@@ -5863,7 +5896,7 @@ def apply_nondestructive_multi_region_painting(
                 ) = alt_res
                 break
     stage_timings_s["reload_drift_and_strategy_retry"] = round(time.perf_counter() - t_rd0, 4)
-    collision_audit["boolean_partition_strategy"] = strategies_tried[-1] if collision_audit["gate_passed"] else strategies_tried[0]
+    collision_audit["boolean_partition_strategy"] = selected_strategy
     collision_audit["boolean_partition_attempts"] = list(strategies_tried)
     collision_audit["per_strategy_audit"] = per_strategy_audit
     collision_audit["compose_unmerged_audit"] = [
