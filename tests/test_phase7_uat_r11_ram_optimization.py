@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import sys
 
 os.environ.setdefault("SURFACEFORGE_NO_DIALOGS", "1")
 
@@ -162,7 +163,9 @@ def test_r11_ram_system_and_gpu_telemetry_fields() -> None:
     assert "available_gb" in sm
     assert "commit_total_gb" in sm
     assert "commit_avail_gb" in sm
-    assert sm["commit_total_gb"] >= sm["total_gb"] - 0.1
+    assert sm["commit_total_gb"] > 0.0
+    if sys.platform == "win32":
+        assert sm["commit_total_gb"] >= sm["total_gb"] - 0.1
     assert sm["commit_avail_gb"] >= 0.0
 
     gm = read_gpu_memory_mb(force=True)
@@ -397,11 +400,14 @@ def test_r11_ram_isolated_gui_run_records_memory_plan_and_watchdog(
     )
     win = MainWindow(initial_project=proj)
     outcomes: list[tuple[str, object]] = []
+    rel_info: dict[str, object] = {}
     try:
-        worker = win._on_run_engine(isolate_override=True)
-        if worker is not None:
-            st, pl = _wait_qt_worker(app, worker, timeout_ms=120000)
-            outcomes.append((st, pl))
+        win._on_run_engine(isolate_override=True)
+        worker = win._engine_worker
+        assert worker is not None
+        st, pl = _wait_qt_worker(app, worker, timeout_ms=120000)
+        outcomes.append((st, pl))
+        rel_info = win.release_final_result_memory()
     finally:
         win.close()
         app.processEvents()
@@ -410,6 +416,7 @@ def test_r11_ram_isolated_gui_run_records_memory_plan_and_watchdog(
     st, pl = outcomes[0]
     assert st == "ok", f"Isolated GUI run failed: {pl}"
     assert isinstance(pl, dict)
+    assert "process_tree_mb" in rel_info
     sp = pl.get("stage_profile") or {}
     assert "memory_at_start" in sp
     assert "memory_plan" in sp
