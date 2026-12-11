@@ -724,6 +724,30 @@ def _resolve_compose_scaling_artifacts(
                 "reason": reason,
             })
 
+    # Also detect Manifold.compose Mesh64 reload-drift artifacts caused solely by enlarged multi-tile bboxes
+    for k_a in bucket_keys:
+        if k_a in uncompose_buckets:
+            continue
+        const_a = by_fil_tier_quad_constituents[k_a]
+        if len(const_a) <= 1:
+            continue
+        umf_a = by_fil_tier_quads[k_a[0]][k_a[1]][k_a[2]]
+        comp_drift = _manifold_mesh64_reload_drift_mm3(umf_a)
+        if comp_drift <= 1e-4:
+            continue
+        const_max_drift = max(_manifold_mesh64_reload_drift_mm3(mf_i) for mf_i, _ in const_a)
+        if const_max_drift <= 1e-4:
+            uncompose_buckets.add(k_a)
+            compose_unmerged_audit.append({
+                "bucket_a": _bucket_label(k_a),
+                "bucket_b": None,
+                "composed_reload_drift_mm3": round(float(comp_drift), 8),
+                "constituent_max_reload_drift_mm3": round(float(const_max_drift), 8),
+                "tiles_a": len(const_a),
+                "uncomposed_a": True,
+                "reason": "compose_bbox_reload_drift_artifact",
+            })
+
     return uncompose_buckets, compose_unmerged_audit
 
 
@@ -3984,88 +4008,6 @@ def _split_pocket_canonically_world(
         bot_assign_strict = np.where(two_layer_nc, b_sub, -1)
         bot_assign_padded = np.where(two_layer_nc, bot_assign_strict, np.where(bot_assign_all > 0, bot_assign_all, fallback_b))
         _split_tier(bot_pocket, bot_assign_padded, two_layer_nc, tier_label="bot")
-
-        # Bounded intra-tile coplanar d_mid alignment: only runs when an intra-tile top^bot pair shows a sliver
-        top_list = [tdict["top"] for tdict in pieces_by_fil.values() if "top" in tdict and not tdict["top"].is_empty()]
-        bot_list = [tdict["bot"] for tdict in pieces_by_fil.values() if "bot" in tdict and not tdict["bot"].is_empty()]
-        if top_list and bot_list:
-            top_bbs = [_safe_bbox(m) for m in top_list]
-            bot_bbs = [_safe_bbox(m) for m in bot_list]
-            orig_max_abs = 0.0
-            orig_any_invalid = False
-            for idx_t, tmf in enumerate(top_list):
-                tbb = top_bbs[idx_t]
-                for idx_b, bmf in enumerate(bot_list):
-                    if _aabbs_disjoint(tbb, bot_bbs[idx_b]):
-                        continue
-                    ov_tb = tmf ^ bmf
-                    if ov_tb.status() != m3d.Error.NoError:
-                        orig_any_invalid = True
-                        orig_max_abs = max(orig_max_abs, 1e6)
-                    elif not ov_tb.is_empty():
-                        orig_max_abs = max(orig_max_abs, abs(float(ov_tb.volume())))
-            if orig_any_invalid or orig_max_abs > 1e-5:
-                top_union = _balanced_union_manifolds(top_list) if len(top_list) > 1 else top_list[0]
-                if top_union.status() == m3d.Error.NoError and not top_union.is_empty():
-                    bot_aligned = pocket_in - top_union
-                    p_vol = float(pocket_in.volume())
-                    t_vol = float(top_union.volume())
-                    b_al_vol = float(bot_aligned.volume()) if not bot_aligned.is_empty() else 0.0
-                    if (
-                        not bot_aligned.is_empty()
-                        and bot_aligned.status() == m3d.Error.NoError
-                        and b_al_vol > 1e-6
-                        and abs((t_vol + b_al_vol) - p_vol) <= 1e-4
-                    ):
-                        bot_tmp: dict[int, dict[str, m3d.Manifold]] = {}
-                        _split_tier(
-                            bot_aligned,
-                            bot_assign_padded,
-                            two_layer_nc,
-                            tier_label="bot",
-                            target_dict=bot_tmp,
-                        )
-                        new_bot_items = [
-                            (fi, td["bot"])
-                            for fi, td in bot_tmp.items()
-                            if "bot" in td and not td["bot"].is_empty() and float(td["bot"].volume()) > 1e-6
-                        ]
-                        new_bot_vol_sum = sum(float(bmf.volume()) for _, bmf in new_bot_items)
-                        new_max_abs = 0.0
-                        new_all_valid = abs(new_bot_vol_sum - b_al_vol) <= 1e-4 and len(new_bot_items) > 0
-                        if new_all_valid:
-                            for _, bmf in new_bot_items:
-                                if bmf.status() != m3d.Error.NoError:
-                                    new_all_valid = False
-                                    break
-                                bbb = _safe_bbox(bmf)
-                                for idx_t, tmf in enumerate(top_list):
-                                    if _aabbs_disjoint(top_bbs[idx_t], bbb):
-                                        continue
-                                    ov_new = tmf ^ bmf
-                                    if ov_new.status() != m3d.Error.NoError:
-                                        new_all_valid = False
-                                        new_max_abs = max(new_max_abs, 1e6)
-                                        break
-                                    if not ov_new.is_empty():
-                                        new_max_abs = max(new_max_abs, abs(float(ov_new.volume())))
-                                if not new_all_valid:
-                                    break
-                        applied_align = bool(new_all_valid and new_max_abs < orig_max_abs and new_max_abs <= 1e-5)
-                        if applied_align:
-                            for tdict in pieces_by_fil.values():
-                                tdict.pop("bot", None)
-                            for fi, bmf in new_bot_items:
-                                pieces_by_fil.setdefault(fi, {})["bot"] = bmf
-                        if intra_tile_align_audit_out is not None:
-                            intra_tile_align_audit_out.append({
-                                "orig_max_abs_overlap_mm3": round(orig_max_abs, 8),
-                                "new_max_abs_overlap_mm3": round(new_max_abs, 8),
-                                "applied": applied_align,
-                                "pocket_vol_mm3": round(p_vol, 6),
-                                "top_union_vol_mm3": round(t_vol, 6),
-                                "bot_aligned_vol_mm3": round(b_al_vol, 6),
-                            })
     else:
         _split_tier(top_pocket, top_assign_padded, carve_sub, tier_label="top" if force_two_tier_labels else "")
 
