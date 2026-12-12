@@ -419,19 +419,26 @@ def estimate_nondestructive_run_memory_mb(
     available_gb: float | None = None,
     commit_avail_gb: float | None = None,
 ) -> dict[str, Any]:
-    """Compute realistic preflight peak RAM and commit-headroom plan BEFORE spawning heavy workers."""
+    """Compute workload-calibrated preflight physical & commit RAM plan BEFORE spawning heavy workers.
+
+    Anchored to live measurements (e.g. ~3,569 MB PeakWS / ~4,204 MB Private on 1.634M faces,
+    47.7k-58k cells, 15-19 tiles) while keeping linear scaling across small and large workloads.
+    Reports uncertainty bands explicitly and avoids hard physical-RAM guarantees.
+    """
     n_faces = max(0, int(face_count))
     n_cells = max(0, int(grid_cells))
     n_tiles = max(1, int(tile_count))
 
-    mesh_mb = max(24.0, float(n_faces) * 0.00022)
-    bvh_mb = max(16.0, float(n_faces) * 0.00042)
-    tiled_work_mb = max(32.0, float(n_cells) * 0.016 + float(n_tiles) * 18.0)
+    mesh_mb = max(24.0, float(n_faces) * 0.00072)
+    bvh_mb = max(16.0, float(n_faces) * 0.00048)
+    tiled_work_mb = max(32.0, float(n_cells) * 0.024 + float(n_tiles) * 28.0)
     child_base_mb = 280.0
 
-    est_child_peak_ws_mb = child_base_mb + mesh_mb + max(bvh_mb, tiled_work_mb) + 350.0
-    est_child_peak_private_mb = est_child_peak_ws_mb * 1.25
+    est_child_peak_ws_mb = child_base_mb + mesh_mb + max(bvh_mb, tiled_work_mb) + 180.0
+    est_child_peak_private_mb = est_child_peak_ws_mb * 1.20
     est_incremental_mb = est_child_peak_ws_mb
+    uncertainty_margin_pct = 15.0 if (n_faces >= 200_000 or n_cells >= 20_000) else 10.0
+    unc_factor = 1.0 + (uncertainty_margin_pct / 100.0)
 
     if available_gb is None or commit_avail_gb is None:
         sm = read_system_memory_gb()
@@ -447,15 +454,28 @@ def estimate_nondestructive_run_memory_mb(
     priv_gb = est_child_peak_private_mb / 1024.0
     reserve = max(0.0, float(emergency_reserve_gb))
 
+    req_avail_gb = inc_gb + reserve
+    req_avail_cons_gb = inc_gb * unc_factor + reserve
+    req_commit_gb = priv_gb + 0.50
+    req_commit_cons_gb = priv_gb * unc_factor + 0.50
+
     reasons: list[str] = []
     if avail > 0.0 and (avail - inc_gb) < reserve:
         reasons.append(
-            f"available_ram_shortfall (avail={avail:.2f} GB, est_inc={inc_gb:.2f} GB, reserve={reserve:.2f} GB)"
+            f"available_ram_shortfall (avail={avail:.2f} GB, est_inc={inc_gb:.2f} GB, req>={req_avail_gb:.2f} GB, reserve={reserve:.2f} GB)"
         )
     if comm_avail > 0.0 and (comm_avail - priv_gb) < 0.5:
         reasons.append(
-            f"commit_headroom_shortfall (commit_avail={comm_avail:.2f} GB, est_priv={priv_gb:.2f} GB)"
+            f"commit_headroom_shortfall (commit_avail={comm_avail:.2f} GB, est_priv={priv_gb:.2f} GB, req>={req_commit_gb:.2f} GB)"
         )
+
+    guidance_it = (
+        f"Stima per questo modello (~{n_faces:,} tri, ~{n_cells:,} celle, {n_tiles} blocchi): "
+        f"picco worker atteso ~{inc_gb:.2f} GB WS / ~{priv_gb:.2f} GB Private (±{uncertainty_margin_pct:.0f}% incertezza); "
+        f"servono almeno ~{req_avail_gb:.2f} GB RAM fisica libera (prudenziale ~{req_avail_cons_gb:.2f} GB inclusa riserva {reserve:.2f} GB) "
+        f"e ~{req_commit_gb:.2f} GB commit disponibile (prudenziale ~{req_commit_cons_gb:.2f} GB); "
+        "stima indicativa calibrata sul carico, non garanzia assoluta."
+    )
 
     feasible = len(reasons) == 0
     return {
@@ -466,11 +486,20 @@ def estimate_nondestructive_run_memory_mb(
         "estimated_child_peak_ws_mb": round(est_child_peak_ws_mb, 1),
         "estimated_child_peak_private_mb": round(est_child_peak_private_mb, 1),
         "estimated_incremental_ram_mb": round(est_incremental_mb, 1),
+        "estimated_incremental_physical_mb": round(est_incremental_mb, 1),
+        "estimated_incremental_commit_mb": round(est_child_peak_private_mb, 1),
+        "uncertainty_margin_pct": uncertainty_margin_pct,
+        "required_available_gb": round(req_avail_gb, 2),
+        "required_available_conservative_gb": round(req_avail_cons_gb, 2),
+        "required_commit_avail_gb": round(req_commit_gb, 2),
+        "required_commit_avail_conservative_gb": round(req_commit_cons_gb, 2),
         "parent_retained_private_mb": round(parent_priv, 1),
         "combined_projected_private_gb": round(combined_proj_priv_gb, 3),
         "available_gb": round(avail, 2),
         "commit_avail_gb": round(comm_avail, 2),
         "emergency_reserve_gb": round(reserve, 2),
+        "calibration_basis": "workload_scaled_from_1_63m_live_measurement_not_hard_guarantee",
+        "guidance_it": guidance_it,
         "feasible": bool(feasible),
         "reason": "; ".join(reasons) if reasons else "feasible",
     }

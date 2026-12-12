@@ -176,42 +176,49 @@ def test_r11_ram_system_and_gpu_telemetry_fields() -> None:
 
 
 def test_r11_ram_preflight_memory_plan_feasibility() -> None:
-    """estimate_nondestructive_run_memory_mb enforces the unrelaxed 1.50 GB reserve and commit headroom."""
+    """estimate_nondestructive_run_memory_mb is calibrated to dense runs, keeps 1.50 GB reserve & commit headroom."""
     dense_plan_low_avail = estimate_nondestructive_run_memory_mb(
         1_634_390,
-        47_700,
-        15,
+        58_112,
+        19,
         is_isolated_gui=True,
-        parent_private_mb=650.0,
+        parent_private_mb=1465.0,
         emergency_reserve_gb=1.5,
-        available_gb=2.2,
+        available_gb=3.8,
         commit_avail_gb=12.0,
     )
-    assert dense_plan_low_avail["estimated_incremental_ram_mb"] > 1500.0
+    assert 3300.0 <= dense_plan_low_avail["estimated_child_peak_ws_mb"] <= 4000.0
+    assert 4000.0 <= dense_plan_low_avail["estimated_child_peak_private_mb"] <= 4800.0
     assert dense_plan_low_avail["feasible"] is False
     assert "available_ram_shortfall" in dense_plan_low_avail["reason"]
+    assert dense_plan_low_avail["required_available_gb"] > 4.5
+    assert dense_plan_low_avail["required_available_conservative_gb"] > dense_plan_low_avail["required_available_gb"]
+    assert dense_plan_low_avail["uncertainty_margin_pct"] == 15.0
+    assert dense_plan_low_avail["calibration_basis"] == "workload_scaled_from_1_63m_live_measurement_not_hard_guarantee"
+    assert "stima indicativa" in dense_plan_low_avail["guidance_it"].lower()
 
     dense_plan_low_commit = estimate_nondestructive_run_memory_mb(
         1_634_390,
-        47_700,
-        15,
+        58_112,
+        19,
         is_isolated_gui=True,
-        parent_private_mb=650.0,
+        parent_private_mb=1465.0,
         emergency_reserve_gb=1.5,
         available_gb=12.0,
-        commit_avail_gb=1.2,
+        commit_avail_gb=3.8,
     )
     assert dense_plan_low_commit["feasible"] is False
     assert "commit_headroom_shortfall" in dense_plan_low_commit["reason"]
+    assert dense_plan_low_commit["required_commit_avail_gb"] > 4.2
 
     dense_plan_ok = estimate_nondestructive_run_memory_mb(
         1_634_390,
-        47_700,
-        15,
+        58_112,
+        19,
         is_isolated_gui=True,
-        parent_private_mb=650.0,
+        parent_private_mb=1465.0,
         emergency_reserve_gb=1.5,
-        available_gb=12.0,
+        available_gb=10.0,
         commit_avail_gb=12.0,
     )
     assert dense_plan_ok["feasible"] is True

@@ -1200,9 +1200,11 @@ class EngineRunWorker(QThread):
                 commit_avail_gb=float(mem_start_sys.get("commit_avail_gb", mem_start_sys.get("available_gb", 0.0))),
             )
             if not bool(memory_plan.get("feasible", True)):
+                guidance_s = str(memory_plan.get("guidance_it", "") or "").strip()
                 raise MemoryBudgetExceededError(
                     "Preflight memoria insufficiente prima dello spawn worker isolato: "
                     + str(memory_plan.get("reason", "host_memory_shortfall"))
+                    + (f" — {guidance_s}" if guidance_s else "")
                 )
             parent_budget.preflight_check(
                 "parent_before_spawn",
