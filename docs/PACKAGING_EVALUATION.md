@@ -1,33 +1,39 @@
-# Valutazione Packaging Windows — NoLimits3D SurfaceForge Studio v0.2 Alpha
+# Valutazione & Stato Packaging Windows — NoLimits3D SurfaceForge Studio
+
+**Versione corrente pacchetto Windows Beta Candidate**: `0.7.1b1` (`Studio v0.2 Beta Candidate`, branch `phase7/uat-r3-perf-gpu-usability`)
 
 ## Obiettivo
-Distribuire `SurfaceForge Studio v0.2 Alpha` su Windows 10/11 (x64, senza richiedere un setup manuale Python all'utente finale), mantenendo compatibilità con:
-- `PySide6` (`>=6.12.0`),
-- `manifold3d` (`3.5.5`, estensione C++ `.pyd`),
+Distribuire `SurfaceForge Studio` su Windows 10/11 (x64, avviabile senza terminale né installazione Python manuale), mantenendo compatibilità completa con:
+- `PySide6` (`>=6.12.0`, LGPL-3.0-only linking dinamico documentato in `LICENSING_OPTIONS.md`),
+- `manifold3d` (`>=3.5.5`, estensione C++ `.pyd`),
 - `trimesh`, `scipy`, `numpy`, `Pillow`, `lxml`, `rtree`,
-- CLI locale `AnycubicSlicerNext` (opzionale sul PC dell'utente per lo slicing offline).
+- CLI locale `AnycubicSlicerNext.exe` (rilevata opzionalmente tramite `ANYCUBIC_SLICER_EXE` o percorso standard Windows senza richiedere `research/repositories/anycubic-slicer-mcp` né modificare preset globali).
 
 ## Confronto Opzioni
 
-| Criterio | `uv` Launcher / Portable Venv | PyInstaller (`--onedir`) | Nuitka (`--standalone`) | Inno Setup + `--onedir` |
+| Criterio | `uv` Launcher / Portable Venv | PyInstaller (`--onedir --windowed`) | Nuitka (`--standalone`) | Inno Setup 6 + `--onedir` |
 |---|---|---|---|---|
-| **Supporto `manifold3d` C++ `.pyd`** | Nativo (`100%`) | Richiede `--collect-binaries manifold3d` | Possibile, build lento (~12–20 min MSVC) | Basato su PyInstaller `--onedir` |
-| **Supporto `PySide6` Qt6 Plugins** | Nativo (`100%`) | Supportato con hook Qt6 | Buono | Ottimo (installer `.exe` classico) |
-| **Dimensione Distribuzione** | ~280 MB + `.venv` | ~320–380 MB non compresso | ~250–310 MB | ~140 MB installer compresso LZMA2 |
-| **Tempo di Build CI** | `< 10 s` | ~90–150 s | ~15–25 min | ~3 min totali |
-| **Debug & Aggiornamento Alpha** | Immediato (`scripts/launch_studio.bat`) | Medio (rebuild richiesto) | Basso | Adatto a v0.2 Beta / v1.0 |
+| **Supporto `manifold3d` C++ `.pyd`** | Nativo (`100%`) | Verificato con `collect_all("manifold3d")` | Possibile, build lento (~12–20 min MSVC) | Basato su PyInstaller `--onedir` |
+| **Supporto `PySide6` Qt6 Plugins** | Nativo (`100%`) | Verificato con hook Qt6 | Buono | Ottimo (installer `.exe` per-utente) |
+| **Avvio senza terminale** | Via `.bat`/PowerShell | Nativo (`console=False`, bootloader `runw.exe`) | Nativo | Nativo |
+| **Stato attuale** | Mantenuto per sviluppo locale | **IMPLEMENTATO & VERIFICATO su Windows** (`654` file, `SurfaceForgeStudio.exe`) | Scartato per ora | **Template pronto (`packaging/surfaceforge_beta.iss`)** (`iscc` opzionale) |
 
-## Decisione Raccomandata per v0.2 Alpha (`0.6.0-alpha`)
-1. **Immediato (Alpha locale Windows)**:
-   - Launcher diretto senza terminale visibile tramite **`scripts/launch_studio.bat`** / **`scripts/setup_windows.ps1`** (crea collegamento Desktop + menu Start con icona `desktop/assets/surfaceforge_icon.ico`) appoggiato a `uv run surfaceforge-studio`.
-2. **Prossimo passo Release Candidate (`v0.2 Beta`)**:
-   - **PyInstaller `--onedir` + Inno Setup 6**, con comando di build dedicato:
-     ```powershell
-     uv run pyinstaller --noconfirm --windowed --name SurfaceForgeStudio `
-       --icon desktop/assets/surfaceforge_icon.ico `
-       --collect-binaries manifold3d --collect-submodules engine `
-       --add-data "examples;examples" --add-data "assets;assets" `
-       --add-data "calibration/coupon_v2;calibration/coupon_v2" `
-       desktop/app.py
-     ```
-   - Si sconsiglia `--onefile` in quanto l'estrazione temporanea di Qt6 + `manifold3d` rallenterebbe l'avvio di ~4–7 secondi su Windows Defender.
+## Architettura Implementata in `0.7.1b1` (`phase7/beta-windows-candidate`)
+1. **Risoluzione percorsi frozen-safe (`desktop/runtime_paths.py`)**:
+   - `get_bundle_root()` risolve `sys._MEIPASS` in modalità frozen e la root repository in modalità sorgente.
+   - `get_user_data_dir()` usa `%LOCALAPPDATA%\SurfaceForge` (con override `SURFACEFORGE_USER_DATA_DIR` per isolare test e installazioni pulite) per log (`logs/surfaceforge_studio.log`), `autosave.sfproj.json` ed `exports/`.
+   - `engine/slicer/anycubic_profiles.py` include discovery di `AnycubicSlicerNext.exe` e wrapper `subprocess.run` nativo (`_run_anycubic_cli`), consentendo lo slicing offline dal pacchetto EXE senza includere `research/`.
+2. **Spec & Script Windows**:
+   - `packaging/surfaceforge_studio.spec`: build `--onedir --windowed` (`console=False`) con `examples/`, `profiles/anycubic_kobra3_dual_ace_v1/`, `desktop/assets/`, `calibration/coupon_v2/`, moduli `engine`/`desktop`/`calibration` e `collect_all` per `manifold3d`/`trimesh`/`rtree`.
+   - `scripts/build_windows_beta.ps1`: sincronizza extra opzionale `packaging = ["pyinstaller>=6.10"]` via `uv sync --extra dev --extra packaging` (non aggiunto alle dipendenze base/CI), genera `dist/SurfaceForgeStudio/SurfaceForgeStudio.exe`, compila il setup con `iscc` se presente su `PATH` e stampa conteggio file e SHA256.
+   - `scripts/install_windows_beta_local.ps1`: installa il bundle locale in `%LOCALAPPDATA%\Programs\SurfaceForgeStudio` e crea i collegamenti Start Menu / Desktop senza terminale.
+   - `packaging/surfaceforge_beta.iss`: script Inno Setup 6 (`PrivilegesRequired=lowest`, nessun privilegio amministratore richiesto).
+   - Nota licenza build-tool: `PyInstaller` (GPLv2 con eccezione bootloader) viene utilizzato esclusivamente come strumento di build in `[project.optional-dependencies].packaging` per impacchettare il binario con distribuzione distribuita secondo `LICENSING_OPTIONS.md`.
+
+## Verifica Eseguita su Binario Compilato Windows (`SurfaceForgeStudio.exe`)
+- **Build (`scripts/build_windows_beta.ps1`)**: `dist/SurfaceForgeStudio/SurfaceForgeStudio.exe` (`654` file, SHA256 `994BC44FB7A12DC8E1569CAD5154A16ED06C8B33BD4F23195E096E091991A5B1`).
+- **Auto-isolamento dati utente & Test in directory temporanea pulita** (fuori dal repo):
+  - Avvio `--uat-r3-smoke-dir <temp_dir>` **senza** `SURFACEFORGE_USER_DATA_DIR` impostata: `_resolve_smoke_isolated_user_data_dir()` crea automaticamente `<temp_dir>/_smoke_userdata` prima di `setup_studio_logging()`, lasciando inalterati byte/timestamp di eventuali file AppData reali dell'utente (exit code `0`).
+  - E2E `--uat-r3-smoke-dir` (`is_frozen=true`, native Segoe UI + `NVIDIA GeForce RTX 4060/PCIe/SSE2`, `total_elapsed_s=3.851 s`, `7` solidi colorati, export `studio_integral_design.3mf`), zero path utente esposti (`audit_public_release.py --strict` = `0` violazioni).
+  - E2E precedenti P1 & Universale in `evidence/phase7_beta_candidate/` e `evidence/phase7_universal_beta/`.
+- **Limite esplicito**: nessun installer firmato né GitHub Release pubblica rilasciata (release pubblica congelata); nessuna stampa fisica eseguita (`PHYSICAL NOT RUN`); Gate 5 (`MACHINE COMPATIBILITY`) resta **`CONDIZIONATO (NON CERTIFICATO)`**.

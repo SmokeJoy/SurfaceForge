@@ -143,38 +143,97 @@ def build_multifilament_gamut(
     )
 
 
+_LAST_OPTICAL_BACKEND_INFO: dict[str, object] = {
+    "requested": "cpu_numpy",
+    "actual_backend": "cpu_numpy",
+    "fallback_triggered": False,
+    "reason": "default",
+}
+
+
+def get_last_optical_backend_info() -> dict[str, object]:
+    """Return telemetry about the actual backend used by the most recent optical gamut match."""
+    return dict(_LAST_OPTICAL_BACKEND_INFO)
+
+
 def match_image_to_gamut(
     target_srgb: np.ndarray,
     gamut: MultiFilamentGamut,
     top_k_ciede2000: int = 8,
     selective_dither_de_threshold: float = 0.0,
+    compute_backend: str = "cpu",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Match an (H, W, 3) sRGB image to the optical LUT using CIELAB k-NN + CIEDE2000 refinement.
 
-    If ``selective_dither_de_threshold > 0``, applies ordered Bayer 4x4 micro-dithering
-    between the 1st and 2nd best states ONLY where Delta E2000 exceeds the threshold.
+    When ``compute_backend`` is ``"gpu_auto"`` or ``"gpu_force"``, uses OpenGL 4.3 Compute CIEDE2000
+    above the measured workload crossover with automatic CPU fallback and honest backend telemetry.
     Returns ``(state_indices (H, W), simulated_srgb (H, W, 3))``.
     """
+    global _LAST_OPTICAL_BACKEND_INFO
     h, w, _ = target_srgb.shape
+    k = min(top_k_ciede2000, len(gamut.lab))
+    req_b = str(compute_backend or "cpu").strip().lower()
+    use_gpu_path = req_b in {"gpu_auto", "gpu_force", "gpu", "gpu_opengl_compute"}
+
+    if use_gpu_path and selective_dither_de_threshold <= 0.0:
+        from engine.compute.gpu_backend import gpu_match_srgb_to_gamut_ciede2000
+
+        best_state, actual_be, be_info = gpu_match_srgb_to_gamut_ciede2000(
+            np.clip(target_srgb, 0.0, 1.0).reshape(-1, 3),
+            gamut.lab,
+            top_k=k,
+            requested_backend=req_b,
+        )
+        _LAST_OPTICAL_BACKEND_INFO = dict(be_info)
+        state_grid = best_state.reshape(h, w)
+        return state_grid, gamut.srgb[state_grid]
+
     t_lin = srgb_to_linear(np.clip(target_srgb, 0.0, 1.0))
     t_lab = linear_rgb_to_lab(t_lin).reshape(-1, 3)
 
-    k = min(top_k_ciede2000, len(gamut.lab))
-    _, cand_idx = gamut.tree.query(t_lab, k=k, workers=-1)
-    if k == 1:
-        cand_idx = cand_idx[:, None]
+    if use_gpu_path:
+        from engine.compute.gpu_backend import gpu_match_lab_to_gamut, resolve_compute_backend
 
-    # Refine with exact CIEDE2000 across top-K candidates
-    cand_lab = gamut.lab[cand_idx]  # (N, K, 3)
-    de00 = delta_e_2000(t_lab[:, None, :], cand_lab)  # (N, K)
-    order = np.argsort(de00, axis=1)
-    best_pos = order[:, 0]
-    best_state = cand_idx[np.arange(len(t_lab)), best_pos]
-    best_de = de00[np.arange(len(t_lab)), best_pos]
+        decision = resolve_compute_backend(req_b, workload_ops=len(t_lab) * len(gamut.lab))
+        if decision["backend"] == "gpu_opengl_compute":
+            cand_idx, actual_be, gpu_info = gpu_match_lab_to_gamut(t_lab, gamut.lab, top_k=k, prefer_gpu=True)
+            _LAST_OPTICAL_BACKEND_INFO = {**decision, "actual_backend": actual_be, **gpu_info}
+        else:
+            _, cand_idx = gamut.tree.query(t_lab, k=k, workers=-1)
+            if k == 1:
+                cand_idx = cand_idx[:, None]
+            _LAST_OPTICAL_BACKEND_INFO = dict(decision)
+    else:
+        _, cand_idx = gamut.tree.query(t_lab, k=k, workers=-1)
+        if k == 1:
+            cand_idx = cand_idx[:, None]
+        _LAST_OPTICAL_BACKEND_INFO = {
+            "requested": req_b,
+            "actual_backend": "cpu_numpy",
+            "fallback_triggered": False,
+            "reason": "Selezionato manualmente CPU NumPy",
+        }
 
-    if selective_dither_de_threshold > 0.0 and k >= 2:
-        second_pos = order[:, 1]
-        second_state = cand_idx[np.arange(len(t_lab)), second_pos]
+    # Refine with exact CIEDE2000 across top-K candidates in bounded chunks to avoid large RAM spikes
+    n_px = len(t_lab)
+    chunk_px = 65536
+    best_state = np.empty(n_px, dtype=np.int64)
+    best_de = np.empty(n_px, dtype=np.float64)
+    second_state = np.empty(n_px, dtype=np.int64) if (selective_dither_de_threshold > 0.0 and k >= 2) else None
+    for s0 in range(0, n_px, chunk_px):
+        s1 = min(n_px, s0 + chunk_px)
+        c_chunk = cand_idx[s0:s1]
+        cand_lab = gamut.lab[c_chunk]  # (C, K, 3)
+        de00 = delta_e_2000(t_lab[s0:s1, None, :], cand_lab)  # (C, K)
+        order = np.argsort(de00, axis=1)
+        rows = np.arange(s1 - s0)
+        best_pos = order[:, 0]
+        best_state[s0:s1] = c_chunk[rows, best_pos]
+        best_de[s0:s1] = de00[rows, best_pos]
+        if second_state is not None:
+            second_state[s0:s1] = c_chunk[rows, order[:, 1]]
+
+    if second_state is not None:
         # Compute projection blend weight alpha along Lab segment [best, second]
         lab_a = gamut.lab[best_state]
         lab_b = gamut.lab[second_state]
@@ -346,6 +405,7 @@ def match_image_adaptive_swap_budget(
     bg_max_top_layers: int = 3,
     bg_swap_budget_penalty: float = 2.2,
     max_bg_active_states: int = 24,
+    compute_backend: str = "cpu",
 ) -> tuple[np.ndarray, np.ndarray, dict[str, object]]:
     """Adaptive hybrid color matcher (Strategy D): protects facial/subject ROI at full precision
     while aggressively pruning rare optical states outside the ROI to reduce filament swaps.
@@ -364,6 +424,7 @@ def match_image_adaptive_swap_budget(
         gamut,
         top_k_ciede2000=top_k_ciede2000,
         selective_dither_de_threshold=roi_dither_de_threshold,
+        compute_backend=compute_backend,
     )
     if np.all(roi):
         return full_state, full_sim, {"roi_fraction": 1.0, "unique_states_total": int(len(np.unique(full_state))), "unique_states_bg": 0}
@@ -431,6 +492,7 @@ def match_image_direct_bg_optical_roi(
     roi_mask: np.ndarray | None = None,
     top_k_ciede2000: int = 8,
     roi_dither_de_threshold: float = 4.0,
+    compute_backend: str = "cpu",
 ) -> tuple[np.ndarray, np.ndarray, dict[str, object]]:
     """Hybrid ROI + Direct-Color Background (Phase 5 Strategy D):
 
@@ -446,6 +508,7 @@ def match_image_direct_bg_optical_roi(
         gamut,
         top_k_ciede2000=top_k_ciede2000,
         selective_dither_de_threshold=roi_dither_de_threshold,
+        compute_backend=compute_backend,
     )
     solid_ids = np.where(gamut.top_idx < 0)[0]
     t_lin = srgb_to_linear(np.clip(target_srgb, 0.0, 1.0))
@@ -469,3 +532,80 @@ def match_image_direct_bg_optical_roi(
         "unique_states_bg": int(len(np.unique(bg_states))) if len(bg_states) else 0,
         "bg_mode": "direct_solid_only",
     }
+
+
+def compute_state_required_carve_mm(
+    gamut: MultiFilamentGamut,
+    *,
+    core_idx: int = 0,
+    base_min_mm: float = 0.24,
+) -> np.ndarray:
+    """Return required perpendicular carve depth (mm) for each gamut optical state."""
+    is_solid = gamut.top_idx < 0
+    is_core_base = gamut.base_idx == int(core_idx)
+    req = np.empty(len(gamut.base_idx), dtype=np.float64)
+    # Solid StructuralCore_F0 requires zero carving
+    m_core_solid = is_solid & is_core_base
+    # Translucent overlay directly on StructuralCore_F0 only carves the overlay depth
+    m_core_over = (~is_solid) & is_core_base
+    # Solid non-core direct color needs >= 1 layer thickness
+    m_noncore_solid = is_solid & (~is_core_base)
+    # 2-layer non-core stack needs top_mm + structural substrate thickness (base_min_mm)
+    m_noncore_stack = (~is_solid) & (~is_core_base)
+    req[m_core_solid] = 0.0
+    req[m_core_over] = np.maximum(gamut.top_mm[m_core_over], gamut.layer_height_mm)
+    req[m_noncore_solid] = max(float(gamut.layer_height_mm), float(base_min_mm))
+    req[m_noncore_stack] = gamut.top_mm[m_noncore_stack] + float(base_min_mm)
+    return req
+
+
+def apply_clamp_aware_state_selection(
+    target_srgb: np.ndarray,
+    state_grid: np.ndarray,
+    gamut: MultiFilamentGamut,
+    avail_perp_mm: np.ndarray,
+    paint_cells: np.ndarray,
+    *,
+    core_idx: int = 0,
+    base_min_mm: float = 0.24,
+) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
+    """Re-select only infeasible cells onto the lowest-CIEDE2000 state physically fitting avail_perp_mm.
+
+    Instead of a binary thin-wall cliff dropping all cells below ~1.09 mm onto 1-filament solids,
+    preserves 1..K translucent layers wherever local structural wall budget permits.
+    """
+    req_mm = compute_state_required_carve_mm(gamut, core_idx=core_idx, base_min_mm=base_min_mm)
+    cur_req = req_mm[state_grid]
+    need_fix = np.asarray(paint_cells, dtype=bool) & (cur_req > np.asarray(avail_perp_mm, dtype=np.float64) + 1e-6)
+    out_states = state_grid.copy()
+    n_reselected = 0
+
+    if np.any(need_fix):
+        fix_ys, fix_xs = np.where(need_fix)
+        t_fix = np.clip(target_srgb[fix_ys, fix_xs], 0.0, 1.0)
+        t_lab = linear_rgb_to_lab(srgb_to_linear(t_fix))
+        avail_fix = np.asarray(avail_perp_mm[fix_ys, fix_xs], dtype=np.float64)
+        # Fallback mask: core solid (req=0) is ALWAYS feasible even at zero budget
+        always_ok = req_mm <= 1e-9
+        chunk = 4096
+        chosen = np.empty(len(t_lab), dtype=np.int64)
+        for s0 in range(0, len(t_lab), chunk):
+            s1 = min(len(t_lab), s0 + chunk)
+            de = delta_e_2000(t_lab[s0:s1, None, :], gamut.lab[None, :, :])
+            feasible = (req_mm[None, :] <= avail_fix[s0:s1, None] + 1e-6) | always_ok[None, :]
+            de_masked = np.where(feasible, de, 1e9)
+            chosen[s0:s1] = np.argmin(de_masked, axis=1)
+        out_states[fix_ys, fix_xs] = chosen
+        n_reselected = int(len(chosen))
+
+    active_states = out_states[np.asarray(paint_cells, dtype=bool)]
+    is_core_solid = (gamut.base_idx[active_states] == int(core_idx)) & (gamut.top_idx[active_states] < 0)
+    is_2layer = gamut.top_idx[active_states] >= 0
+    is_noncore_solid = (gamut.base_idx[active_states] != int(core_idx)) & (gamut.top_idx[active_states] < 0)
+    stats = {
+        "reselected_clamp_aware_cells": n_reselected,
+        "feasible_2layer_retained_cells": int(np.sum(is_2layer)),
+        "fallback_1layer_solid_cells": int(np.sum(is_noncore_solid)),
+        "core_color_0carve_cells": int(np.sum(is_core_solid)),
+    }
+    return out_states, gamut.srgb[out_states], stats
